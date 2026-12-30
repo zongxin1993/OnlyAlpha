@@ -267,6 +267,32 @@ fn paged_minute_sources_bind_the_original_configuration_and_visibility() {
     config["perpetual"]["source_rows"] = EconomicPages::encode(rows.clone());
     let mut market = Components::new(config.clone()).unwrap();
     assert_eq!(market.configuration_fingerprint().unwrap(), original);
+    let initial = market.margin_owner().unwrap().checkpoint();
+    assert_eq!(initial["schema_version"], 3);
+    assert_eq!(
+        initial["config"]["minute_input_pin"],
+        config["minute_input_pin"]
+    );
+    for limit in [0, 513] {
+        let mut invalid = config.clone();
+        invalid["margin_observation_capacity"] = json!(limit);
+        assert_eq!(
+            Components::new(invalid).err().unwrap().0,
+            "EXECUTION_MARGIN_OBSERVATION_CAPACITY"
+        );
+    }
+    for limit in [1, 512] {
+        let mut explicit = config.clone();
+        explicit["margin_observation_capacity"] = json!(limit);
+        let limited = Components::new(explicit)
+            .unwrap()
+            .margin_owner()
+            .unwrap()
+            .checkpoint();
+        assert_eq!(limited["schema_version"], 2);
+        assert_eq!(limited["config"]["observation_capacity"], limit);
+        assert!(limited["config"].get("minute_input_pin").is_none());
+    }
     let scope = market.transcript_scope().unwrap();
     assert_eq!(
         scope["perpetual"]["source_rows"],

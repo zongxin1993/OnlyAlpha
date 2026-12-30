@@ -71,6 +71,8 @@ pub struct Manager {
     pub(crate) checkpoint_version: u8,
     pub(crate) position_prefix: Option<onlyalpha_position::PositionPrefix>,
     matched_trades: TradeRelationMatch,
+    // 由装配方传入，恢复时不能从首笔保证金原件反选历史模式。
+    minute_margin_pin: Option<Value>,
     // Rebuildable canonical byte count; neither state nor source authority.
     pub(crate) journal_bytes: usize,
     // Pure canonical encoding of this immutable state, never a source proof.
@@ -115,6 +117,7 @@ impl Manager {
             checkpoint_version,
             position_prefix: None,
             matched_trades: TradeRelationMatch::default(),
+            minute_margin_pin: None,
             journal_bytes: 0,
             checkpoint_cache: std::sync::OnceLock::new(),
         })
@@ -138,7 +141,20 @@ impl Manager {
             CommandJournal::Segmented(ExecutionHistory::new("ACCOUNT", &owner.config));
         Ok(owner)
     }
+    /// 仅供已绑定冻结输入、按页保留维持保证金记录的分钟永续回放。
+    pub fn new_minute_perpetual(config: Value, pin: &Value) -> Result<Self, Error> {
+        fingerprint(pin)?;
+        let mut owner = Self::new_minute_replay(config)?;
+        if !owner.state.perpetual {
+            return Err(err("ACCOUNT_MINUTE_CONFIGURATION"));
+        }
+        owner.minute_margin_pin = Some(pin.clone());
+        Ok(owner)
+    }
     pub(crate) fn fresh(&self) -> Result<Self, Error> {
+        if let Some(pin) = &self.minute_margin_pin {
+            return Self::new_minute_perpetual(self.config.clone(), pin);
+        }
         if self.checkpoint_version == 5 && self.state.journal.is_segmented() {
             return Self::new_minute_replay(self.config.clone());
         }
@@ -226,7 +242,7 @@ impl Manager {
             "reservations":self.state.reservations.iter().chain(self.state.terminal_reservations.iter())
                 .map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<BTreeMap<_,_>>(),
             "receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<BTreeMap<_,_>>(),
-            "margin":self.state.margin, "margin_owner":self.state.margin_owner,
+            "margin":self.state.margin, "margin_owner":self.state.margin_owner.as_ref().map(|owner| owner.checkpoint()),
             "position_trades":self.trade_lineage(),
             "semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<BTreeMap<_,_>>(),
             "broker":self.state.broker, "broker_sequence":self.state.broker_sequence,
@@ -580,6 +596,7 @@ impl Manager {
             checkpoint_version: self.checkpoint_version,
             position_prefix: self.position_prefix.clone(),
             matched_trades: self.matched_trades.clone(),
+            minute_margin_pin: self.minute_margin_pin.clone(),
             journal_bytes: self.journal_bytes,
             checkpoint_cache: std::sync::OnceLock::new(),
         };
@@ -884,28 +901,29 @@ impl Manager {
 
 impl Manager {
     fn margin_effect(&mut self, proof: &Value) -> Result<(), Error> {
-        if proof["config"].get("observation_capacity").is_some() != self.state.perpetual {
+        if proof["config"].get("observation_capacity").is_some() != self.state.perpetual
+            || proof["config"].get("minute_input_pin") != self.minute_margin_pin.as_ref()
+        {
             return Err(err("ACCOUNT_MARGIN_CONFIGURATION"));
         }
-        let mut owner = onlyalpha_margin::Manager::new(
-            proof["config"].clone(),
-            usize::try_from(uint(&proof["capacity"])?)
-                .map_err(|_| err("ACCOUNT_MARGIN_CAPACITY"))?,
-        )
-        .map_err(|e| err(&e.to_string()))?;
-        if !self.state.margin_owner.is_null() {
-            let cp = &self.state.margin_owner;
-            owner
-                .restore(cp, &onlyalpha_margin::digest(cp))
-                .map_err(|e| err(&e.to_string()))?;
+        let capacity = usize::try_from(uint(&proof["capacity"])?)
+            .map_err(|_| err("ACCOUNT_MARGIN_CAPACITY"))?;
+        let initial = onlyalpha_margin::Manager::new(proof["config"].clone(), capacity)
+            .map_err(|e| err(&e.to_string()))?;
+        // 只从本账户的已验证状态继续。冷恢复仍从空账户按原命令重建，
+        // 不能直接采用提交方提供的保证金快照或计算结果。
+        let previous = self.state.margin_owner.as_deref().unwrap_or(&initial);
+        if !previous.matches_context(&proof["config"], capacity) {
+            return Err(err("MARGIN_CHECKPOINT_CONTEXT"));
         }
-        if proof["before_hash"] != onlyalpha_margin::digest(&owner.checkpoint()) {
+        if proof["before_hash"] != previous.checkpoint_digest() {
             return Err(err("ACCOUNT_MARGIN_PRODUCER_BEFORE"));
         }
+        let mut owner = previous.clone();
         let effect = owner
             .apply(&proof["command"])
             .map_err(|e| err(&e.to_string()))?;
-        if proof["after_hash"] != onlyalpha_margin::digest(&owner.checkpoint()) {
+        if proof["after_hash"] != owner.checkpoint_digest() {
             return Err(err("ACCOUNT_MARGIN_PRODUCER_AFTER"));
         }
         let result = effect.record();
@@ -945,7 +963,7 @@ impl Manager {
                 self.state.last_confirmed_maintenance = json!({"amount":formatted(&self.state.margin_total("maintenance"),self.precision),"time":proof["command"]["time"],"source_ref":proof["command"]["source_ref"]});
             }
         }
-        self.state.margin_owner = owner.checkpoint();
+        self.state.margin_owner = Some(std::sync::Arc::new(owner));
         Ok(())
     }
     // Only called with a projection re-derived by the canonical Margin producer.

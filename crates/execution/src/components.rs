@@ -16,6 +16,7 @@ std::thread_local! {
     pub(crate) static PROJECTION_RESTORES: std::cell::Cell<[u64;6]> = const { std::cell::Cell::new([0;6]) };
     pub(crate) static METADATA_CHECKPOINT_DECODERS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
     pub(crate) static SETTLEMENT_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static MARGIN_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 /// Unpublished whole-fill owners. Their complete records are materialized at
 /// observation and reconciliation, never restored from a previous event's JSON.
@@ -203,7 +204,7 @@ pub struct Components {
     pub(crate) meta: Arc<Value>,
     // Only a finite cash session keeps the last owner and its exact record.
     pub(crate) working_settlement: Option<(Value, onlyalpha_settlement::Authority)>,
-    // 只在当前投影内复用估值时核实的保证金管理器。候选和恢复各自从原件开始。
+    // 仅当前投影及其分钟候选可复用匹配原件的独立副本。普通分叉和恢复从原件开始。
     pub(crate) working_margin: Option<(Value, onlyalpha_margin::Manager)>,
     pub(crate) minute_marks: Option<Arc<crate::perpetual::MinuteMarks>>,
     pub(crate) cash_owners: Option<CashOwners>,
@@ -566,6 +567,10 @@ impl Components {
             })?),
             account: Arc::new(boundary(match account_version {
                 6 => onlyalpha_account::Manager::new_checkpoint6(ac),
+                5 if paged_margin(&config) => onlyalpha_account::Manager::new_minute_perpetual(
+                    ac,
+                    &config["minute_input_pin"],
+                ),
                 5 if minute => onlyalpha_account::Manager::new_minute_replay(ac),
                 5 => onlyalpha_account::Manager::new_checkpoint5(ac),
                 _ => onlyalpha_account::Manager::new(ac),
@@ -1613,9 +1618,18 @@ impl Components {
     }
 }
 
+pub(crate) fn paged_margin(config: &Value) -> bool {
+    config["schema_version"] == 3
+        && config.get("minute_input_pin").is_some()
+        && config.get("margin_observation_capacity").is_none()
+}
+
 pub(crate) fn margin_config(config: &Value) -> Value {
     let mut v = settlement_config(config);
     if config["schema_version"] == 3 {
+        if paged_margin(config) {
+            v["minute_input_pin"] = config["minute_input_pin"].clone();
+        }
         v["entry_profile"] = json!("LINEAR_NETTING_CROSS");
         v["model_notional_limit"] = config["perpetual"]["margin_segments"]
             .as_array()

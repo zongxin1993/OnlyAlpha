@@ -2833,17 +2833,30 @@ class HostTarget:
             raise ValueError("宿主测试构建配置已改变")
         self.verify_file()
 
-    def run(self, env, *, selected=None, threads=None):
+    def run(self, env, *, selected=None, threads=None, timeout=None):
         if selected is not None and (not selected or not selected <= self.found):
             raise ValueError("指定用例不属于实际测试目标")
+        if timeout is not None and (not selected or len(selected) != 1):
+            raise ValueError("限时验证只能选择一个用例")
         filters = () if selected is None else ("--exact", *sorted(selected))
         started = time.monotonic()
         self.verify()
         ready = time.monotonic()
         status = None
         try:
-            result = run_libtest([str(self.path)], filters, ROOT, env, default_threads=threads)
+            try:
+                result = run_libtest([str(self.path)], filters, ROOT, env,
+                                     default_threads=threads, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                if timeout is None:
+                    raise
+                result = None
             finished = time.monotonic()
+            if result is None or (timeout is not None and finished - ready > timeout):
+                status = 124
+                print(f"三日分钟回测超过 {timeout} 秒，开发验证失败 {next(iter(selected))}",
+                      file=sys.stderr, flush=True)
+                return status
             print(result.stdout, end="", flush=True)
             status = named_result(result.stdout, result.returncode, selected or self.found, self.found)
             return status
@@ -3465,6 +3478,15 @@ def verify_backend_targets(metadata):
         raise ValueError(f"Backend 测试目标缺失或未归类 {sorted(found ^ expected)}")
 
 
+THREE_DAY_LIMIT_SECONDS = 60
+THREE_DAY_BACKTESTS = frozenset({
+    "admission::strategy::minute::tests::official_three_day_spot_reports_compare_frozen_quantities",
+    "admission::strategy::minute::tests::official_three_day_weighted_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm",
+    "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm_expires_unfilled_buy",
+})
+
+
 USDM_HISTORY_CASE = ("runtime_generation::minute::probe::tests::"
                      "official_usdm_five_days_settle_the_position_at_the_precise_midnight_cutoff")
 USDM_SLICES_CASE = "runtime_generation::minute::probe::tests::official_usdm_sliced_holding_reopens_each_day"
@@ -3519,7 +3541,7 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
             passed += len(LOCAL_PREFLIGHT_CASES)
             continue
         with backend_output():
-            optimized = usdm_history is not None and not usdm_history[1].startswith("debug-")
+            optimized = (name == "lib" and case in THREE_DAY_BACKTESTS) or (usdm_history is not None and not usdm_history[1].startswith("debug-"))
             host = HostTarget(name, required.get(name), local=True, usdm_history=optimized)
             selected = local_backend_selection(name, host.found, case)
             if lib_cases is not None:
@@ -3533,9 +3555,20 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
                     raise ValueError("扩窗原件仅供指定的永续回测单测读取")
                 test_env["ONLYALPHA_TEST_USDM_HISTORY"] = usdm_history[0]
                 test_env["ONLYALPHA_TEST_USDM_WINDOW"] = usdm_history[1].removeprefix("debug-")
-            status = host.run(test_env, selected=selected)
-            if status:
-                return status
+            timed = selected & THREE_DAY_BACKTESTS if name == "lib" else set()
+            if ordinary := selected - timed:
+                status = host.run(test_env, selected=ordinary)
+                if status:
+                    return status
+            if timed:
+                # 混合批次仍按原配置运行普通用例。回测逐项计时，排除编译、发现和工件核验。
+                if not optimized:
+                    host = HostTarget(name, required.get(name), local=True, usdm_history=True)
+                for single in sorted(timed):
+                    print(f"三日分钟回测 {single}，test opt-level=3，上限 {THREE_DAY_LIMIT_SECONDS} 秒", flush=True)
+                    status = host.run(test_env, selected={single}, timeout=THREE_DAY_LIMIT_SECONDS)
+                    if status:
+                        return status
             passed += len(selected)
     if verification_source_sha256(ROOT) != source:
         raise ValueError("Backend 测试期间源码已变化")

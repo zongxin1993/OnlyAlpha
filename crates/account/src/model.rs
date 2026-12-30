@@ -217,7 +217,8 @@ pub(crate) struct State {
     pub terminal_reservations: Arc<ReceiptIndex<String, Reservation>>,
     pub reservation_orders: Arc<ReceiptIndex<String>>,
     pub margin: BTreeMap<String, Value>,
-    pub margin_owner: Value,
+    // 账户从自己的命令日志逐笔重建。候选分支共享已核验前缀，不能改写已提交状态。
+    pub margin_owner: Option<Arc<onlyalpha_margin::Manager>>,
     pub position_trades: ReceiptIndex<String, Value>,
     pub receivables: BTreeMap<String, D>,
     pub receipts: ReceiptIndex<String>,
@@ -251,7 +252,7 @@ impl State {
             terminal_reservations: Arc::default(),
             reservation_orders: Arc::default(),
             margin: BTreeMap::new(),
-            margin_owner: Value::Null,
+            margin_owner: None,
             position_trades: ReceiptIndex::default(),
             receivables: BTreeMap::new(),
             receipts: ReceiptIndex::default(),

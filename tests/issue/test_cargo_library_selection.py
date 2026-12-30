@@ -293,7 +293,11 @@ def check_rust_entries(workspace, records):
                     "0 measured; 0 filtered out; finished in 0.01s\n")
         return subprocess.CompletedProcess(command, 0, text)
 
-    def host(name, required, *, local):
+    host_type = backend.HostTarget
+
+    def host(name, required, *, local, **profile):
+        if not local or tuple(profile.values()) != (False,):
+            raise ValueError("常规根包测试不应启用分钟扩窗构建")
         seen.append(name)
         return SimpleNamespace(found=required or {"same"}, run=lambda *a, **kw: 0)
 
@@ -320,7 +324,8 @@ def check_rust_entries(workspace, records):
           patch.object(libraries, "workspace_libraries", return_value=(workspace, {}, set(workspace))),
           patch.object(backend, "check_local_inputs"), patch.object(backend, "verification_source_sha256"),
           patch.object(backend, "verify_backend_targets"), patch.object(backend, "backend_output", nullcontext),
-          patch.object(backend, "HostTarget", host), patch.object(backend, "linux_test", linux)):
+          patch.object(backend, "HostTarget", autospec=True, side_effect=host) as builds,
+          patch.object(backend, "linux_test", linux)):
         for entry in (unit, func):
             if not invoke(entry, ("--list",)).strip():
                 raise ValueError("只读清单为空")
@@ -349,6 +354,75 @@ def check_rust_entries(workspace, records):
         invoke(func, package, crates=("onlyalpha-a.lifecycle", "doc"))
         invoke(func, (*package, "--doc"), crates=("doc",))
         invoke(func, (*package, "--test", "lifecycle"), crates=("onlyalpha-a.lifecycle",))
+        check_three_day_dispatch(unit, invoke, builds, host_type)
+
+
+def check_three_day_dispatch(unit, invoke, builds, host_type):
+    """保留实际的根库选择、HostTarget.run、libtest 命令和逐项结果核验。"""
+    timed = (
+        "admission::strategy::minute::tests::official_three_day_spot_reports_compare_frozen_quantities",
+        "admission::strategy::minute::tests::official_three_day_weighted_spot",
+        "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm",
+        "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm_expires_unfilled_buy",
+    )
+    ordinary = ("ordinary", "same")
+    found = set(ordinary + timed)
+    args = ("--package", "onlyalpha", "--lib")
+    trace = []
+    clock = 0
+
+    def verify(*, final=False):
+        nonlocal clock
+        trace.append(("verify", final))
+        clock += 90  # 工件核对耗时不计入单项回测。
+
+    def build(name, required, *, local, **profile):
+        if name != "lib" or required is not None or not local:
+            raise ValueError("三日回测必须单独构建本机根库")
+        trace.append(("build", tuple(profile.values())))
+        target = host_type.__new__(host_type)
+        target.name, target.path, target.found, target.verify = name, Path("root-lib"), found.copy(), verify
+        return target
+
+    def run(command, *, timeout, **kwargs):
+        nonlocal clock
+        names = tuple(command[command.index("--exact") + 1:])
+        trace.append(("run", names, timeout))
+        if "--test-threads=1" not in command or kwargs["env"] != {"RUST_TEST_THREADS": "1"}:
+            raise ValueError("三日单测必须隔离并保留单线程")
+        if timeout is not None and failure == "expired":
+            raise subprocess.TimeoutExpired(command, timeout)
+        clock += 61 if timeout is None or failure == "late" else 60
+        count = len(names)
+        output = (f"running {count} test{'s' if count != 1 else ''}\n"
+                  + "".join(f"test {name} ... ok\n" for name in names)
+                  + f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; "
+                    f"{len(found) - count} filtered out; finished in 0.01s\n")
+        return subprocess.CompletedProcess(command, 0, output)
+
+    def batch(names, limit):
+        return [("verify", False), ("run", names, limit), ("verify", True)]
+
+    regular = [("build", (False,)), *batch(ordinary, None)]
+    optimized = ("build", (True,))
+    single = ("--case", timed[0])
+    first = [optimized, *batch((timed[0],), 60)]
+    complete = [*regular, optimized]
+    for name in timed:
+        complete.extend(batch((name,), 60))
+    builds.side_effect = build
+    with (patch.object(subprocess, "run", run), patch.object(backend, "time", SimpleNamespace(monotonic=lambda: clock))):
+        for flags, failure, expected in (
+            (single, None, first),
+            (single, "expired", first),
+            (single, "late", first),
+            ((), None, complete),
+            ((), "expired", [*regular, *first]),
+        ):
+            trace.clear()
+            invoke(unit, (*args, *flags), 124 if failure else 0)
+            if trace != expected:
+                raise ValueError(f"根库回测分派、超时或工件复核不符 {flags} {failure} {trace}")
 
 
 def check_linux_library_schedule():

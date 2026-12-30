@@ -714,6 +714,11 @@ mod tests {
         assert_eq!(account["fees"], "0.17940000");
         assert_eq!(account["cash"], "999.19843012");
         assert_eq!(account["equity"], "965.54323012");
+        // 末分钟 0.002 × 43072.40 × 0.004，须有当期维护证明。
+        assert_eq!(account["status"], "ACTIVE");
+        assert_eq!(account["maintenance_status"], "CURRENT");
+        assert_eq!(account["maintenance_required"], "0.34457920");
+        assert_eq!(account["reserved_margin"], "0.00000000");
         let flows = result["execution_facts"]["funding"].as_object().unwrap();
         assert_eq!(flows.len(), 9);
         for slot in result["close_curve"]["benchmark"]["funding"]["slots"]

@@ -415,10 +415,10 @@ def libtest_command(command, filters, env, *, default_threads=None):
             *libtest_threads(env, filters, default=default_threads), *filters]
 
 
-def run_libtest(command, filters, cwd, env, *, default_threads=None):
+def run_libtest(command, filters, cwd, env, *, default_threads=None, timeout=None):
     return subprocess.run(
         libtest_command(command, filters, env, default_threads=default_threads),
-        cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, check=False,
+        cwd=cwd, env=env, stdout=subprocess.PIPE, text=True, check=False, timeout=timeout,
     )
 
 

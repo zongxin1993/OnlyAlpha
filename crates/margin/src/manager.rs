@@ -1,9 +1,13 @@
 use crate::model::*;
 use bigdecimal::{BigDecimal, Zero};
 use num_bigint::BigInt;
-use onlyalpha_domain::base::OnlyDomainModel;
+use onlyalpha_domain::{
+    base::OnlyDomainModel,
+    execution_history::{CommandJournal, ExecutionHistory, ReceiptIndex},
+};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use sha2::{Digest, Sha256};
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Clone, Debug)]
 pub struct Effect {
@@ -19,13 +23,23 @@ impl Effect {
         self.value.clone()
     }
 }
+const PAGE_ROWS: usize = 512;
+
 #[derive(Clone)]
 pub struct Manager {
     config: Value,
     capacity: usize,
     observation_capacity: Option<usize>,
     states: BTreeMap<String, Value>,
-    records: Vec<Value>,
+    records: CommandJournal,
+    instructions: ReceiptIndex<String, usize>,
+    sources: ReceiptIndex<String, usize>,
+    lifecycle_count: usize,
+    maintenance_count: usize,
+    // 只由本实例已接受的记录派生，恢复时从空历史重建。
+    prefix: Sha256,
+    record_bytes: usize,
+    record_nodes: usize,
 }
 impl Manager {
     pub fn new(config: Value, capacity: usize) -> Result<Self, Error> {
@@ -65,6 +79,20 @@ impl Manager {
                 return Err(err("MARGIN_ENTRY_PROFILE"));
             }
         }
+        let records = if let Some(pin) = config.get("minute_input_pin") {
+            keys.push("minute_input_pin");
+            fingerprint(pin)?;
+            if capacity != PAGE_ROWS
+                || observation_capacity != Some(PAGE_ROWS)
+                || config.get("entry_profile").is_none()
+                || config.get("model_notional_limit").is_none()
+            {
+                return Err(err("MARGIN_MINUTE_CONFIGURATION"));
+            }
+            CommandJournal::Segmented(ExecutionHistory::new("MARGIN", &config))
+        } else {
+            CommandJournal::Continuous(Vec::new())
+        };
         fields(&config, &keys)?;
         for k in OWNER {
             id(&config[k])?;
@@ -77,23 +105,32 @@ impl Manager {
         {
             return Err(err("MARGIN_CONFIG"));
         }
+        // 规范键序下，capacity、config 和只追加的 records 位于 schema_version、states 之前。
+        let head = onlyalpha_json::compact_bytes(
+            &json!({"capacity":capacity, "config":config, "records":[]}),
+        );
+        let prefix = Sha256::new_with_prefix(head.strip_suffix(b"]}").expect("empty records"));
         Ok(Self {
             config,
             capacity,
             observation_capacity,
             states: BTreeMap::new(),
-            records: vec![],
+            records,
+            instructions: ReceiptIndex::default(),
+            sources: ReceiptIndex::default(),
+            lifecycle_count: 0,
+            maintenance_count: 0,
+            prefix,
+            record_bytes: 0,
+            record_nodes: 0,
         })
     }
     /// 只读观测已有历史；到达上界的实例继续处理既有订单的成交及终态。
     pub fn observation_capacity_reached(&self) -> bool {
-        self.observation_capacity.is_some_and(|limit| {
-            self.records
-                .iter()
-                .filter(|r| r["command"]["action"] == "MARK_MAINTENANCE")
-                .count()
-                >= limit
-        })
+        !self.records.is_segmented()
+            && self
+                .observation_capacity
+                .is_some_and(|limit| self.maintenance_count >= limit)
     }
     /// 使用同一 instrument 实际已开仓数量和冻结的模型上界核对标记名义。
     pub fn covers_open_notional(
@@ -165,14 +202,97 @@ impl Manager {
         Ok(entry_maintenance <= occupied)
     }
     fn checkpoint_version(&self) -> u8 {
-        if self.observation_capacity.is_some() {
+        if self.records.is_segmented() {
+            3
+        } else if self.observation_capacity.is_some() {
             2
         } else {
             1
         }
     }
+    /// 验证已有管理器是否属于同一完整配置和容量。
+    pub fn matches_context(&self, config: &Value, capacity: usize) -> bool {
+        &self.config == config && self.capacity == capacity
+    }
+    /// 返回与 digest(&self.checkpoint()) 一致的完整检查点摘要。
+    pub fn checkpoint_digest(&self) -> String {
+        let mut hash = self.prefix.clone();
+        let tail = onlyalpha_json::compact_bytes(
+            &json!({"schema_version":self.checkpoint_version(),"states":self.states}),
+        );
+        if self.records.is_segmented() && !self.records.is_empty() {
+            hash.update(b"]");
+        }
+        hash.update(b"],");
+        hash.update(tail.strip_prefix(b"{").expect("checkpoint suffix"));
+        onlyalpha_domain::execution_history::digest_hex(&hash.finalize())
+    }
+    fn empty_history_checkpoint(&self) -> Value {
+        json!({"schema_version":self.checkpoint_version(),"config":self.config,"capacity":self.capacity,"states":self.states,"records":[]})
+    }
+    /// 按原始入账顺序借用已验证的保证金指令及结果，包括此前各页。
+    pub fn records(&self) -> impl Iterator<Item = &Value> {
+        self.records.iter().map(Arc::as_ref)
+    }
     pub fn checkpoint(&self) -> Value {
-        json!({"schema_version":self.checkpoint_version(),"config":self.config,"capacity":self.capacity,"states":self.states,"records":self.records})
+        let mut checkpoint = self.empty_history_checkpoint();
+        let mut rows = self.records().cloned();
+        checkpoint["records"] = if self.records.is_segmented() {
+            Value::Array(
+                (0..self.records.len().div_ceil(PAGE_ROWS))
+                    .map(|_| Value::Array(rows.by_ref().take(PAGE_ROWS).collect()))
+                    .collect(),
+            )
+        } else {
+            Value::Array(rows.collect())
+        };
+        checkpoint
+    }
+    fn append_record(&mut self, record: Value) -> Result<(), Error> {
+        // 按最终检查点的实际深度、页节点和分隔符计量。翻页只切分原件，不重置经济历史。
+        let index = self.records.len();
+        let paged = self.records.is_segmented();
+        let start = paged && index.is_multiple_of(PAGE_ROWS);
+        if (!paged && index >= 4096) || (start && index / PAGE_ROWS >= 4096) {
+            return Err(err("MARGIN_ARRAY_BOUND"));
+        }
+        self.record_nodes = checked_nodes(
+            &record,
+            if paged { 3 } else { 2 },
+            self.record_nodes + usize::from(start),
+        )?;
+        let command = &record["command"];
+        self.instructions
+            .bind(id(&command["id"])?.to_owned(), index)
+            .map_err(|_| err("MARGIN_INSTRUCTION_CONFLICT"))?;
+        self.sources
+            .bind(id(&command["source_ref"])?.to_owned(), index)
+            .map_err(|_| err("MARGIN_SOURCE_ALIAS"))?;
+        match command["action"].as_str() {
+            Some("MARK_MAINTENANCE") => self.maintenance_count += 1,
+            Some("MARK_UNAVAILABLE" | "MARK_OUTSIDE_MODEL") => (),
+            _ => self.lifecycle_count += 1,
+        }
+        let bytes = onlyalpha_json::compact_bytes(&record);
+        if index != 0 {
+            self.prefix
+                .update(if start { b"],[".as_slice() } else { b"," });
+            self.record_bytes += 1;
+        } else if start {
+            self.prefix.update(b"[");
+        }
+        self.prefix.update(&bytes);
+        self.record_bytes += bytes.len() + if start { 2 } else { 0 };
+        self.records
+            .try_push(Arc::new(record), None, (index + 1) as u64)
+            .map_err(|_| err("MARGIN_CHECKPOINT_RECORDS"))?;
+        self.check_budget()?;
+        bounded_with_prefix(
+            &self.empty_history_checkpoint(),
+            33554432,
+            self.record_nodes,
+            self.record_bytes,
+        )
     }
     pub fn apply(&mut self, input: &Value) -> Result<Effect, Error> {
         bounded(input, 8192)?;
@@ -296,38 +416,16 @@ impl Manager {
         if action == "RESERVE" {
             replay_command["reservation"] = Value::Null;
         }
-        if let Some(row) = self
-            .records
-            .iter()
-            .find(|r| r["command"]["id"] == command["id"])
-        {
-            return if row["command"] == command {
-                Ok(Effect {
-                    value: row["result"].clone(),
-                    replay: {
-                        let index = self
-                            .records
-                            .iter()
-                            .position(|r| r["command"]["id"] == command["id"])
-                            .expect("found record");
-                        let mut prior = Self::new(self.config.clone(), self.capacity)?;
-                        for entry in &self.records[..index] {
-                            let mut c = entry["command"].clone();
-                            if c["action"] == "RESERVE" {
-                                c["reservation"] = Value::Null;
-                            }
-                            prior.apply(&c)?;
-                        }
-                        let mut c = command.clone();
-                        if c["action"] == "RESERVE" {
-                            c["reservation"] = Value::Null;
-                        }
-                        prior.apply(&c)?.replay_input()
-                    },
-                })
-            } else {
-                Err(err("MARGIN_INSTRUCTION_CONFLICT"))
-            };
+        if let Some(&index) = self.instructions.get(id(&command["id"])?) {
+            let row = &self.records[index];
+            if row["command"] != command {
+                return Err(err("MARGIN_INSTRUCTION_CONFLICT"));
+            }
+            let mut prior = Self::new(self.config.clone(), self.capacity)?;
+            for entry in self.records.iter().take(index) {
+                prior.replay_row(entry)?;
+            }
+            return prior.apply(&replay_command);
         }
         if matches!(action, "RESERVE" | "MARK_MAINTENANCE") && self.observation_capacity_reached() {
             return Err(err("MARGIN_OBSERVATION_HISTORY_LIMIT"));
@@ -356,25 +454,26 @@ impl Manager {
         if !old.is_null() && at < time(&old["time"])? {
             return Err(err("MARGIN_TIME_REGRESSION"));
         }
-        for row in &self.records {
-            let c = &row["command"];
-            if c["source_ref"] == command["source_ref"] {
-                return Err(err("MARGIN_SOURCE_ALIAS"));
-            }
-            if !command["source_trade"].is_null()
-                && c["source_trade"] == command["source_trade"]
-                && (c["action"] != command["action"]
-                    || c["source_order"] != command["source_order"]
-                    || c["scope"]["cluster"] != command["scope"]["cluster"]
-                    || c["scope"]["revision"] != command["scope"]["revision"]
-                    || c["scope"]["instrument"] != command["scope"]["instrument"]
-                    || c["mode"] != command["mode"]
-                    || c["isolation"] != command["isolation"]
-                    || c["position_side"] != command["position_side"]
-                    || c["reservation"] == command["reservation"]
-                    || action != "RELEASE_OCCUPIED")
-            {
-                return Err(err("MARGIN_TRADE_ALIAS"));
+        if self.sources.get(id(&command["source_ref"])?).is_some() {
+            return Err(err("MARGIN_SOURCE_ALIAS"));
+        }
+        if !command["source_trade"].is_null() {
+            for row in self.records.iter() {
+                let c = &row["command"];
+                if c["source_trade"] == command["source_trade"]
+                    && (c["action"] != command["action"]
+                        || c["source_order"] != command["source_order"]
+                        || c["scope"]["cluster"] != command["scope"]["cluster"]
+                        || c["scope"]["revision"] != command["scope"]["revision"]
+                        || c["scope"]["instrument"] != command["scope"]["instrument"]
+                        || c["mode"] != command["mode"]
+                        || c["isolation"] != command["isolation"]
+                        || c["position_side"] != command["position_side"]
+                        || c["reservation"] == command["reservation"]
+                        || action != "RELEASE_OCCUPIED")
+                {
+                    return Err(err("MARGIN_TRADE_ALIAS"));
+                }
             }
         }
         let amount = number(&command["amount"])?;
@@ -606,10 +705,8 @@ impl Manager {
         bounded(&record, 32768)?;
         let mut candidate = self.clone();
         candidate.states.insert(key.into(), state);
-        candidate.records.push(record);
-        candidate.check_budget()?;
-        bounded(&candidate.checkpoint(), 33554432)?;
-        let replay = json!({"schema_version":1,"config":self.config,"capacity":self.capacity,"before_hash":digest(&self.checkpoint()),"command":replay_command,"after_hash":digest(&candidate.checkpoint())});
+        candidate.append_record(record)?;
+        let replay = json!({"schema_version":1,"config":self.config,"capacity":self.capacity,"before_hash":self.checkpoint_digest(),"command":replay_command,"after_hash":candidate.checkpoint_digest()});
         *self = candidate;
         Ok(Effect {
             value: result,
@@ -617,16 +714,7 @@ impl Manager {
         })
     }
     fn check_budget(&self) -> Result<(), Error> {
-        let mut budget = self
-            .records
-            .iter()
-            .filter(|r| {
-                !matches!(
-                    r["command"]["action"].as_str(),
-                    Some("MARK_MAINTENANCE" | "MARK_UNAVAILABLE" | "MARK_OUTSIDE_MODEL")
-                )
-            })
-            .count() as u64;
+        let mut budget = self.lifecycle_count as u64;
         for state in self.states.values() {
             let p = u8::try_from(uint(&state["quantity_precision"])?)
                 .map_err(|_| err("MARGIN_QUANTITY_PRECISION"))?;
@@ -641,6 +729,19 @@ impl Manager {
             if budget > self.capacity as u64 {
                 return Err(err("MARGIN_ADMISSION_CAPACITY"));
             }
+        }
+        Ok(())
+    }
+    fn replay_row(&mut self, row: &Value) -> Result<(), Error> {
+        fields(row, &["command", "result"])?;
+        let mut input = row["command"].clone();
+        if input["action"] == "RESERVE" {
+            input["reservation"] = Value::Null;
+        }
+        if self.instructions.get(id(&input["id"])?).is_some()
+            || self.apply(&input)?.record() != row["result"]
+        {
+            return Err(err("MARGIN_CHECKPOINT_RESULT"));
         }
         Ok(())
     }
@@ -666,28 +767,36 @@ impl Manager {
         }
         let rows = v["records"]
             .as_array()
-            .filter(|a| {
-                a.len()
-                    <= self
-                        .observation_capacity
-                        .map_or(self.capacity, |observations| {
-                            2 * self.capacity + 2 * observations
-                        })
-            })
             .ok_or_else(|| err("MARGIN_CHECKPOINT_RECORDS"))?;
         let mut fresh = Self::new(self.config.clone(), self.capacity)?;
-        for row in rows {
-            fields(row, &["command", "result"])?;
-            let mut input = row["command"].clone();
-            if input["action"] == "RESERVE" {
-                input["reservation"] = Value::Null;
+        if self.records.is_segmented() {
+            for (i, page) in rows.iter().enumerate() {
+                let entries = page
+                    .as_array()
+                    .filter(|a| {
+                        (1..=PAGE_ROWS).contains(&a.len())
+                            && (i + 1 == rows.len() || a.len() == PAGE_ROWS)
+                    })
+                    .ok_or_else(|| err("MARGIN_CHECKPOINT_RECORDS"))?;
+                for row in entries {
+                    fresh.replay_row(row)?;
+                }
             }
-            let effect = fresh.apply(&input)?;
-            if effect.record() != row["result"] {
-                return Err(err("MARGIN_CHECKPOINT_RESULT"));
+        } else {
+            if rows.len()
+                > self
+                    .observation_capacity
+                    .map_or(self.capacity, |observations| {
+                        2 * self.capacity + 2 * observations
+                    })
+            {
+                return Err(err("MARGIN_CHECKPOINT_RECORDS"));
+            }
+            for row in rows {
+                fresh.replay_row(row)?;
             }
         }
-        if fresh.checkpoint() != *v {
+        if fresh.checkpoint() != *v || fresh.checkpoint_digest() != expected {
             return Err(err("MARGIN_CHECKPOINT_NONCANONICAL"));
         }
         *self = fresh;

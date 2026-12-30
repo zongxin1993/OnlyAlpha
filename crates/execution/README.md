@@ -150,6 +150,8 @@ cargo doc -p onlyalpha-execution --no-deps
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。
 
-显式 BACKTEST 配置 3 的 margin_observation_capacity 默认 512，可冻结为 1 至 512 的整数。达到上界后拒绝新风险；已接纳委托的成交、终态及随后仍发生的标记价、资金费继续由各自所有者记账。账户维护额缺证可从 maintenance_status 以及 last_confirmed_maintenance 查询。
+BACKTEST 配置 3 的 `margin_observation_capacity` 可显式冻结为 1 至 512 的总额度，普通配置缺省 512。仅[未指定总额度的冻结分钟永续回测](../../docs/execution.md#backtest-线性永续净仓)按页延续维护记录，每页最多 512 条。工作态保留可独立复核的原件，读取和完成时还原完整保证金检查点，仍受 32 MiB 总上限约束。
+
+使用总额度时，达到上界后拒绝新风险；已接纳委托的成交、终态及随后仍发生的标记价、资金费继续由各自所有者记账。账户维护额缺证可从 maintenance_status 以及 last_confirmed_maintenance 查询。
 
 性能基准入口与口径见 [BENCHMARK.md](BENCHMARK.md)。

@@ -1699,12 +1699,7 @@ impl Components {
         // 开仓、成交和撤单也会更新记录。即使数量相同，原文变化也要重新恢复。
         let record = &self.meta["margin_authority"];
         let (mut checkpoint, mut owner) = match self.working_margin.take() {
-            Some((saved, owner))
-                if saved == *record
-                    && saved["config"] == crate::components::margin_config(&self.config) =>
-            {
-                (saved, owner)
-            }
+            Some((saved, owner)) if self.matches_margin(&saved, &owner) => (saved, owner),
             _ => (record.clone(), self.margin_owner()?),
         };
         let effects = self.mark_margin_effects(input, &mut owner)?;
@@ -1712,7 +1707,7 @@ impl Components {
             for effect in &effects {
                 self.project_margin(input, effect)?;
             }
-            checkpoint = owner.checkpoint();
+            checkpoint = self.margin_record(&owner);
             Arc::make_mut(&mut self.meta)["margin_authority"] = checkpoint.clone();
         }
         self.working_margin = Some((checkpoint, owner));

@@ -36,6 +36,8 @@
 
 配置 3 的 Margin 效果绑定显式 `LINEAR_NETTING_CROSS` profile。Account 从原 Margin 历史重推入场占用、实平释放和当前维护额。恢复须校验原抵押配置、历史和效果关联。
 
+[`Manager::new_minute_perpetual`](src/manager.rs) 接收冻结分钟永续账户配置和输入指纹，仅用于按页延续的保证金观察。它独立保存装配时的指纹，消费和冷恢复都必须匹配同一份输入。普通账户与显式总额度账户拒绝带分页指纹的效果。
+
 配置 schema 3 的 `LINEAR_PERPETUAL` 使用 Position 成交证明核对已实现盈亏和开仓费用预留。多空平仓按已实现盈亏加返佣减收费更新现金，合约名义额保留为计算凭据。当前持仓的有符号未实现盈亏、资金费及 Margin 效果统一进入账户视图。抵押不足会阻止新增风险。
 
 Manager::new / apply 接收配置与规范输入，返回资金处理 Outcome。state / snapshot 输出可重放记录。Performance 与 equity_drawdown 提供权益及回撤计算。[`Performance::into_record`](src/performance.rs) 消费已核算的结果，将含完整时间线的记录移交给调用方，内容与 `record` 一致。
@@ -57,6 +59,8 @@ pub use performance::{Performance, equity_drawdown};
 [绩效复演](src/performance.rs)从初态独立应用命令。时间线接收本次复演事实随附的账户快照，未产生应用事实时从当前候选投影。完成时仍核对候选与原账户的检查点全文和摘要。
 
 Manager 持有内存投影；恢复输入与检查点约束由所属实现校验，持久化及多组件原子提交由 Execution / Runtime 协调。
+
+[保证金入账](src/manager.rs)在账户内独立维护已核验的保证金状态。每笔核对配置、容量和前状态摘要，按原指令计算并核对后状态摘要和资金投影，整笔成功才更新账户。分支共享只读前缀。检查点仍导出完整保证金记录，冷恢复从空账户按原日志逐笔重建并核对结果。
 
 普通 checkpoint4/5 对新增资金预留、现货预留、保证金预留和 `CASH_CHANGE` 检查历史容量。计入新命令后，展开的规范命令合计最多 4 MiB、4,096 条，字节数扣除命令间的逗号。已受理订单的成交和释放不受这项新增准入检查限制。预检只测量规范化后的新命令，实际提交复用计算命令摘要时取得的长度。检查点和恢复仍核对完整原文，计数不作为恢复凭据。
 

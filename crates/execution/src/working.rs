@@ -742,6 +742,13 @@ impl WorkingState {
         view["perpetual"] = next;
         let mut candidate = self.owners.clone_data();
         candidate.meta = Arc::new(view);
+        // 资金费、回报仍从同一保证金前缀开始。独立复制，候选失败时不能改动原投影。
+        candidate.working_margin = self
+            .owners
+            .working_margin
+            .as_ref()
+            .filter(|(saved, owner)| candidate.matches_margin(saved, owner))
+            .cloned();
         Ok(candidate)
     }
 
@@ -926,6 +933,9 @@ impl WorkingState {
         self.ready()?;
         let mut data = self.owners.state_data();
         self.owners.expand_minute_marks(&mut data["execution"])?;
+        if let Some(record) = self.owners.expanded_margin()? {
+            data["execution"]["margin_authority"] = record;
+        }
         if let Some(cash) = &self.owners.cash_owners {
             cash.capture(&mut data["execution"]);
         }
@@ -1224,6 +1234,11 @@ impl WorkingState {
         }
         if self.owners.next_open_model.is_some() && (cuts.is_some() || observations.is_some()) {
             return Err(err("EXECUTION_NEXT_OPEN_ATTRIBUTION_UNSUPPORTED"));
+        }
+        if let Some(record) = self.owners.expanded_margin()? {
+            Arc::make_mut(&mut self.owners.meta)["margin_authority"] = record;
+            self.owners.working_margin = None;
+            self.owners.invalidate_payloads();
         }
         // No further preview or lookup is possible after this consuming barrier.
         self.position_order_book.take();
