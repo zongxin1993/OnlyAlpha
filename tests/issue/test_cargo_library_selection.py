@@ -343,6 +343,10 @@ def check_rust_entries(workspace, records):
         invoke(func, ("--linux",), backend_targets=(("linux", "func"),))
         roots, ordinary = ("lib", "bin"), ("cli", "preflight", "storage")
         invoke(unit, (), crates=tuple(workspace), backend_targets=roots)
+        invoke(unit, ("--libraries-only",), crates=tuple(workspace))
+        invoke(unit, ("--libraries-only", "--linux"), 2)
+        invoke(unit, ("--libraries-only", *root), 2)
+        invoke(func, ("--libraries-only",), 2)
         invoke(func, (), crates=("onlyalpha-a.lifecycle", "onlyalpha-b.lifecycle", "doc"), backend_targets=ordinary)
         invoke(unit, root, backend_targets=roots)
         invoke(func, root, backend_targets=ordinary)
@@ -360,6 +364,7 @@ def check_rust_entries(workspace, records):
 def check_three_day_dispatch(unit, invoke, builds, host_type):
     """保留实际的根库选择、HostTarget.run、libtest 命令和逐项结果核验。"""
     timed = (
+        "admission::research::official_days::three_official_days_keep_one_warmup_and_cross_midnight_labels",
         "admission::strategy::minute::tests::official_three_day_spot_reports_compare_frozen_quantities",
         "admission::strategy::minute::tests::official_three_day_weighted_spot",
         "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm",

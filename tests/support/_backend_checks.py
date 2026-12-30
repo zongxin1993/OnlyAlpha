@@ -3480,6 +3480,8 @@ def verify_backend_targets(metadata):
 
 THREE_DAY_LIMIT_SECONDS = 60
 THREE_DAY_BACKTESTS = frozenset({
+    # 研究到策略的衔接验证也会完整执行并独立复核三日现货分钟回测。
+    "admission::research::official_days::three_official_days_keep_one_warmup_and_cross_midnight_labels",
     "admission::strategy::minute::tests::official_three_day_spot_reports_compare_frozen_quantities",
     "admission::strategy::minute::tests::official_three_day_weighted_spot",
     "runtime_generation::minute::probe::tests::official_three_day_weighted_usdm",

@@ -22,6 +22,7 @@ def run_rust_tests(description, *, functional):
     else:
         target.add_argument("--lib", action="store_true", help="只运行指定包的库单元测试")
         target.add_argument("--bin", choices=("OnlyAlpha",), help="只运行根包的可执行程序单测")
+        selection.add_argument("--libraries-only", action="store_true", help="只运行 crates/ 下所有库的单元测试")
         selection.add_argument("--backtest-input", action="store_true", help="运行回测输入的 Runtime 具名单测")
         selection.add_argument("--completion-diagnostic", action="store_true", help="验证完成记录的精确编码长度")
         selection.add_argument("--usdm-history", nargs=2, metavar=("DIRECTORY", "DAYS"),
@@ -34,6 +35,8 @@ def run_rust_tests(description, *, functional):
     if len(set(flags)) != len(flags):
         parser.error("同一参数不可重复")
     args = parser.parse_args()
+    if not functional and args.libraries_only and len(flags) != 1:
+        parser.error("--libraries-only 只能单独使用")
     if args.usdm_history and flags != ["--usdm-history"]:
         parser.error("--usdm-history 只能单独使用")
     root = args.package == "onlyalpha" or args.usdm_history is not None

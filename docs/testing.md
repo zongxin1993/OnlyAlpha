@@ -89,11 +89,9 @@ MCP 默认使用实际回环监听器和 rmcp 客户端。用原始 POST 验证�
 
 **常规离线回归。** 分别运行 `python3 scripts/unit_tests.py` 和 `python3 scripts/func_tests.py`，再验证 Runtime 完成诊断、插件默认范围。两个默认入口已覆盖 Backend 的单元测试和常规功能测试。离线回归不执行实库、签发、接管、发行等专项，也不代表正式接口通过。
 
-**持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 异步执行常规离线回归。核对整次推送或 PR 合并结果，只有变更全部属于普通、不可执行的文档文件时才跳过上述回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行常规范围。单元测试作业运行 `scripts/unit_tests.py`，离线矩阵的 `func` 作业独立运行 `scripts/func_tests.py`，Backend 用例随对应任务运行。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动默认单元测试、功能测试、插件、HTTP、MCP 和已选的 issue 离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
-
 **持续集成。** [工作流](../.github/workflows/quality.yml)对推送到 `master` 的代码和面向 `master` 的 PR 执行 Rust 静态检查和常规离线回归。仅当整次推送或 PR 合并结果只改动普通、不可执行的文档文件时，才跳过这些检查和回归。范围包括 `docs/` 中的 Markdown、各级 `README.md`、各库的 `BENCHMARK.md` 和根目录的 `AGENTS.md`、`CONTEXT.md`。代码与文档混改、无法确定差异或手动触发时执行完整范围。
 
-必需作业 `unit-tests` 准备锁定依赖后，先按[本地提交检查](../.pre-commit-config.yaml)的命令运行 Rustfmt 和 Clippy。Rustfmt 检查整个工作区，Clippy 检查工作区默认特性下的全部目标。格式差异或 Clippy 警告会使该作业失败并阻止合并。两项通过后再运行 `scripts/unit_tests.py` 和 Runtime 完成诊断。
+`rust-checks` 准备锁定依赖后，按[本地提交检查](../.pre-commit-config.yaml)的命令运行全工作区 Rustfmt 和默认特性的全部目标 Clippy。通过后在独立运行器上并行执行 `scripts/unit_tests.py --libraries-only` 和 `scripts/unit_tests.py --package onlyalpha`。前者运行 `crates/` 所有库单测，随后单独运行 `--completion-diagnostic`。后者执行根包库与二进制单测，含研究向策略衔接的三日回测也逐例限时。两组均保留 30 分钟作业时限。必需检查 `unit-tests` 汇总范围判断、静态检查和两组执行结果，代码变更缺少任一成功结果即失败。无参数的 `scripts/unit_tests.py` 仍执行库和根包全部单测。
 
 离线矩阵的 `func` 作业独立运行 `scripts/func_tests.py`，Backend 用例随对应任务运行。HTTP/OpenAPI 与 MCP 分别执行非空的实际接口用例。CI 启动默认单元测试、功能测试、插件、HTTP、MCP 和离线回归入口时只继承标准输入、输出和错误流，保留入口原有的输入检查。
 

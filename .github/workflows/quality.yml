@@ -70,11 +70,10 @@ jobs:
                     check --warn unmaintained --deny index-failure --deny index-cache-load-failure \
                     advisories licenses sources
 
-    unit-tests:
+    rust-checks:
         needs: scope
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
-        # 包含冷构建、长历史交易回归和单独编译的完成诊断。
         timeout-minutes: 30
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -84,18 +83,49 @@ jobs:
               run: cargo fmt --all --check
             - name: Clippy 全工作区默认特性全部目标
               run: cargo clippy --workspace --all-targets --locked --offline -- -D warnings
-            - name: Rust 库和 Backend 单元测试
+
+    unit-suites:
+        needs: rust-checks
+        runs-on: ubuntu-latest
+        timeout-minutes: 30
+        strategy:
+            fail-fast: false
+            matrix:
+                suite: [libraries, backend]
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+            - name: 准备锁定的依赖
+              run: cargo fetch --locked
+            - name: 执行单元测试
               env:
+                  SUITE: ${{ matrix.suite }}
                   CARGO_NET_OFFLINE: "true"
               shell: python
               run: |
+                  import os
                   import subprocess
                   import sys
 
-                  status = subprocess.call([sys.executable, "scripts/unit_tests.py"], close_fds=True)
+                  suites = {"libraries": ["--libraries-only"], "backend": ["--package", "onlyalpha"]}
+                  command = [sys.executable, "scripts/unit_tests.py", *suites[os.environ["SUITE"]]]
+                  status = subprocess.call(command, close_fds=True)
                   sys.exit(status if status >= 0 else 128 - status)
             - name: Runtime 完成记录的诊断分支
+              if: ${{ matrix.suite == 'libraries' }}
               run: python3 scripts/unit_tests.py --completion-diagnostic
+
+    # 保留分支保护使用的检查名。上游失败或意外跳过时不能将合并检查报为成功。
+    unit-tests:
+        needs: [scope, rust-checks, unit-suites]
+        if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
+        runs-on: ubuntu-latest
+        steps:
+            - name: 核对静态检查和两组单元测试
+              env:
+                  SCOPE: ${{ needs.scope.result }}
+                  STATIC: ${{ needs.rust-checks.result }}
+                  SUITES: ${{ needs.unit-suites.result }}
+              run: test "$SCOPE" = success && test "$STATIC" = success && test "$SUITES" = success
 
     offline-tests:
         name: ${{ matrix.suite }} 离线测试
