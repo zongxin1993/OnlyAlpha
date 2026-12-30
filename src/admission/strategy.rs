@@ -30,6 +30,8 @@ use crate::{
 mod history;
 mod manual;
 mod minute;
+#[cfg(test)]
+pub(crate) use minute::official_signals;
 #[path = "../../examples/strategy/minute_round_trip.rs"]
 mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]

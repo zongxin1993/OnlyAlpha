@@ -9,10 +9,16 @@ use std::collections::BTreeMap;
 
 mod analysis;
 mod curve;
+mod daily;
+mod signals;
+mod study;
 pub(crate) use curve::CurveRisk;
+pub(crate) use study::Study;
+#[cfg(test)]
+pub(crate) use study::project;
 mod minute;
 #[cfg(test)]
-pub(crate) use minute::check_minute_report;
+pub(crate) use minute::{check_minute_report, check_signal_page};
 mod pages;
 mod payload;
 pub(crate) use payload::Payload;
@@ -21,12 +27,10 @@ mod spot;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) use spot::check_probe;
 mod query;
-#[cfg(test)]
-pub(crate) use query::comparison_identity;
 mod reader;
 pub(crate) use query::{
-    ResearchComparison, charge_report, read_backtest, read_member, read_statistics, report_frame,
-    report_manager, research_comparison, reserve_report, snapshot,
+    BacktestRead, ResearchComparison, charge_report, read_backtest, read_member, read_statistics,
+    read_study, report_frame, report_manager, research_comparison, reserve_report, snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]

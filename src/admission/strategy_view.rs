@@ -20,12 +20,12 @@ use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, Error>;
 
-struct Reference<'a> {
-    run: CommandId,
-    publication: &'a str,
+pub(super) struct Reference<'a> {
+    pub(super) run: CommandId,
+    pub(super) publication: &'a str,
 }
 
-fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>> {
+pub(super) fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>> {
     let rows = input["research"]
         .as_array()
         .filter(|r| (1..=2).contains(&r.len()))
@@ -159,7 +159,7 @@ impl View {
             "strategy":self.detail(origin),"strategy_parameters":parameters}))
     }
 
-    fn check_aliases(&self, refs: &BTreeMap<&str, Reference<'_>>) -> Result<()> {
+    pub(super) fn check_aliases(&self, refs: &BTreeMap<&str, Reference<'_>>) -> Result<()> {
         if !self
             .factors
             .keys()
@@ -169,6 +169,19 @@ impl View {
             return Err(Error::Invalid);
         }
         Ok(())
+    }
+
+    pub(super) fn compare_factor(
+        &self,
+        alias: &str,
+        actual: &ResearchComparison,
+    ) -> Result<[bool; 3]> {
+        let expected = self.factors.get(alias).ok_or(Error::Invalid)?;
+        Ok([
+            expected.factor == actual.factor,
+            expected.preview.effective.fingerprint == actual.parameters,
+            expected.preview.expression.fingerprint() == actual.graph,
+        ])
     }
 
     fn compare(
@@ -182,10 +195,7 @@ impl View {
             return Err(Error::Invalid);
         }
         for (alias, (reference, actual)) in results {
-            let expected = self.factors.get(alias).ok_or(Error::Invalid)?;
-            let same_factor = expected.factor == actual.factor;
-            let same_parameters = expected.preview.effective.fingerprint == actual.parameters;
-            let same_graph = expected.preview.expression.fingerprint() == actual.graph;
+            let [same_factor, same_parameters, same_graph] = self.compare_factor(alias, &actual)?;
             all_matched &= same_factor && same_parameters && same_graph;
             comparisons.push(json!({"alias":alias,"run_id":reference.run.as_str(),
                 "publication_fingerprint":reference.publication,
@@ -427,11 +437,12 @@ pub(super) mod tests {
     // 已验证的研究绑定和计算值来自三日日档。这里只模拟发布回执，不生成回测资格。
     pub(crate) fn verify_event_handoff(
         closes: &[bigdecimal::BigDecimal],
-        mut evidence: BTreeMap<&str, (ResearchComparison, Value)>,
+        mut evidence: BTreeMap<&str, publication::Study>,
     ) {
         let (subject, record, factors) = strategy_fixture();
         let view = resolve(&subject, &record, factors.clone()).unwrap();
         let query = input();
+        crate::admission::report::verify_official(&view, &query, &mut evidence);
         let refs = references(&query).unwrap();
         let mut results = BTreeMap::new();
         let mut values = BTreeMap::new();
@@ -442,9 +453,9 @@ pub(super) mod tests {
             frozen[alias] = json!({"revision":factor.factor["revision_fingerprint"],
                 "expression":factor.preview.expression.canonical(),
                 "asset":crate::admission::frozen_asset(&factors[alias],&publication["parameters"])});
-            let (identity, rows) = evidence.remove(alias).unwrap();
-            values.insert(alias, rows);
-            results.insert(alias, (reference, identity));
+            let study = evidence.remove(alias).unwrap();
+            values.insert(alias, study.values.into_values().collect::<Vec<_>>());
+            results.insert(alias, (reference, study.identity));
         }
         assert_eq!(view.compare(&query, results).unwrap()["all_matched"], true);
         let loaded =
@@ -458,12 +469,12 @@ pub(super) mod tests {
                 view.factors[alias].preview.expression_sha256
             );
             let mut event = factor.expression.expr().event_executor().unwrap();
-            assert_eq!(expected.as_array().unwrap().len(), closes.len());
+            assert_eq!(expected.len(), closes.len());
             for (index, close) in closes.iter().enumerate() {
                 let cell = event
                     .step(&BTreeMap::from([("close".into(), Some(close.clone()))]))
                     .unwrap();
-                let vector = expected[index]["feature"]
+                let vector = expected[index]
                     .as_str()
                     .map(|v| v.parse::<bigdecimal::BigDecimal>().unwrap());
                 assert_eq!(cell, vector, "{alias} 第 {index} 根");

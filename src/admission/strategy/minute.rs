@@ -177,6 +177,9 @@ pub(crate) fn minute_callback(
 }
 
 #[cfg(test)]
+pub(crate) use tests::official_signals;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
@@ -923,6 +926,18 @@ mod tests {
         assert_eq!(account["asset_balances"]["BTC"]["available"], "0.00000000");
     }
 
+    // 研究对照使用同一批官方成交柱，按 0.003 BTC 的冻结双均线策略实际计算并复核。
+    pub(crate) fn official_signals() -> Vec<Value> {
+        use crate::worker::minute::{calculation, retained};
+        let (request, dataset) = mean_sample(4320, "59900", "59000", SpotSample::OfficialThreeDays);
+        let result = calculation::compute(&request).unwrap();
+        let submitted = submitted_window(&request, &dataset);
+        let (metadata, replay) = retained(&submitted).unwrap();
+        calculation::validate_verified(metadata, &result, replay, |_| ()).unwrap();
+        let (signals, _, _) = crate::publication::check_signal_page(&result, &submitted, false, 3);
+        signals
+    }
+
     #[test]
     fn official_three_day_spot_reports_compare_frozen_quantities() {
         use crate::{
@@ -984,11 +999,12 @@ mod tests {
                 }
             }
             assert_eq!(fills, 15);
-            let risk = crate::publication::check_minute_report(&result, false, 3, quantity);
             let pin = record_digest(&result["economic_result"]);
 
             let mut submitted = submitted_window(&request, &dataset);
             submitted["strategy_revision"] = parent.clone();
+            let risk =
+                crate::publication::check_minute_report(&result, &submitted, false, 3, quantity);
             let (metadata, _) = retained(&submitted).unwrap();
             let manifest = submitted["release"]["release_manifest_fingerprint"].clone();
             let dataset_id = record_digest(&submitted["minute"]["dataset"]);

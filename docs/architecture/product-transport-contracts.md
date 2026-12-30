@@ -100,11 +100,20 @@ CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt�
 | `/v1/backtests/curve` | `backtest_curve` | 发布引用加分页字段。按收盘时间返回权益、历史最高权益、回撤、账户序号和对应的执行前缀 |
 | `/v1/backtests/compare` | `compare_backtests` | `left`、`right` 各传一个发布引用。两侧均通过核验后返回两份详情、策略版本是否相同、交易参数和因子绑定的变化，以及输入差异和可比时的结果差额 |
 | `/v1/backtests/analysis` | `backtest_analysis` | 发布引用加分页字段。返回原统计、全部闭仓周期的交易分析、未平仓信息和当页闭仓明细 |
+| `/v1/backtests/positions` | `backtest_positions` | 发布引用加分页字段。按实际入账顺序返回成交、变动前后数量、带符号变动量和持仓周期序号 |
+| `/v1/backtests/daily` | `backtest_daily` | 发布引用加分页字段。返回原统计、基准类型、全窗汇总和按 UTC 交易日分页的收益与基准对照 |
+| `/v1/backtests/research` | `backtest_research` | 发布引用加分页字段及 `research` 数组。逐别名核对研究和回测，列出样本统计及当页逐柱信号、订单和成交 |
 | `/v1/backtests/comparison` | `backtest_comparison` | `runs` 按顺序传入 2 至 8 个不同 Run 的发布引用，加分页字段。返回各策略详情、完整窗口风险指标和当页逐时刻收盘曲线 |
 
 历史查询的 `limit` 为 1 至 32。显式传入 `strategy_id`、`strategy_revision_fingerprint`、`market`、`state`、`start_ns` 和 `end_ns`，未筛选的字段填 null。各条件同时生效。市场取 `BINANCE_SPOT` 或 `BINANCE_USDM`，状态取 `QUEUED`、`RUNNING`、`CANCEL_REQUESTED`、`COMPLETED`、`FAILED` 或 `CANCELLED`。时间按非负 UTC 纳秒字符串传入，单端可空。筛选与指定左闭右开区间相交的样本，按排队时间、Run ID 依次降序返回。首次 `cursor` 为 null，后续只传回上页的 `next_cursor`。主体、筛选、页长或匹配的可见记录发生变化时，旧游标冲突，应从首页重新查询。历史查询不删除、不重跑，未取得发布指纹时仍可查看当前状态。
 
 结果分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一有序发布引用、查询和页长返回的 `next_cursor`。当 `next_cursor` 为 null 时已读完。游标不授予权限。成交和资金曲线响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。无成交返回空数组。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。
+
+持仓和逐日报告都带原 `statistics`。持仓从第一轮开始编号，部分平仓沿用原编号。逐日报告的 `summary` 始终覆盖原样本，`items` 只列当页各日。首尾非完整交易日标记 `partial_day`。估值缺失时，相关日的基准权益及依赖它的收益率和超额收益返回 null。详见[持仓与日收益](../backtest_result.md#查询成交和收盘权益)。
+
+联合查询的 `research` 与[策略详情与研究对照](#策略详情与研究对照)使用同样的发布引用清单。每个冻结别名必须恰好对应一项，每份研究和回测均须通过本人权限与发布复核。任一引用失权、未发布或缺证均不返回部分结果。`comparisons` 按别名列出因子版本、有效参数、计算图、标的、原始窗口和逐段行情修订的核对结果，并区分开发样本及样本外统计。相关系数不可用时保留原状态，数值为 null。
+
+`all_matched` 表示上述六项对所有别名都一致。每行以回测收盘时刻为准。仅匹配的别名按同一时刻对照研究特征和回测值，分别返回 `research_value`、`backtest_value`、`same_value`。两侧均为空时不作数值判断，只有一侧为空时标为不等。未匹配的别名保留回测值，研究值和比较结果为 null。订单和成交只按回测原件关联，不按时间相近推断归因。该查询不返回研究标签，不评价因子贡献，也不改变回测准入。
 
 交易分析按闭仓顺序分页，`closed_count` 是全部已闭仓周期数。`statistics` 和汇总数值在每页保持一致。多策略对比的 `series` 和每行 `points` 均按请求顺序排列，每项 `input_differences` 相对首个 Run。任一项输入有差异时 `same_inputs` 为 false。`total` 是收盘时间并集的大小，窗口外留 null。两种查询的 `offset` 均从零起算。任一引用不可读时整次请求失败。统计口径见[回测结果](../backtest_result.md#查询成交和收盘权益)。
 

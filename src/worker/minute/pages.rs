@@ -32,7 +32,7 @@ pub(crate) fn rows<'a>(
 
 // 首轮已独立核对全数组摘要。重开时仍校验覆盖区间内的完整压缩页，
 // 包括与前后执行页相交的边缘行。Runtime 另核对每个交易页的原件身份。
-pub(super) fn range(
+pub(crate) fn range(
     pages: &[Value],
     count: usize,
     requested: std::ops::Range<usize>,

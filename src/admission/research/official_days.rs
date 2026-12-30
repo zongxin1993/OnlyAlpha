@@ -96,7 +96,7 @@ fn verify_publication(
     members: &Value,
     published: &PublishedFactor,
     run: &str,
-) -> crate::publication::ResearchComparison {
+) -> crate::publication::Study {
     let axis = market_axis(dataset).unwrap();
     let target = study_for(input).unwrap().target().unwrap();
     let prepared = json!({
@@ -117,7 +117,38 @@ fn verify_publication(
     let candidate = crate::publication::research_roundtrip(&binding, axis, members);
     assert_eq!(candidate.binding_fingerprint, pin);
     assert_eq!(candidate.members.len(), 4);
-    crate::publication::comparison_identity(&binding).unwrap()
+    let times = input["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row[0].as_i64().unwrap())
+        .collect();
+    let study = crate::publication::project(&binding, &candidate.members, &times).unwrap();
+    assert_eq!(study.values.len(), 4320);
+    for row in members["CALCULATION_VALUES"].as_array().unwrap() {
+        assert_eq!(
+            study.values[&row["timestamp_ns"].as_i64().unwrap()],
+            row["feature"]
+        );
+    }
+    for (index, role) in ["DEVELOPMENT", "OUT_OF_SAMPLE"].iter().enumerate() {
+        let sample = &study.summary["samples"][index];
+        assert_eq!(sample["role"], *role);
+        assert_eq!(
+            sample["complete_pairs"],
+            members["STATISTICS"][index]["diagnostics"]["complete_pairs"]
+                .as_u64()
+                .unwrap()
+                .to_string()
+        );
+        for key in ["pearson", "spearman"] {
+            assert_eq!(
+                sample[key],
+                members["STATISTICS"][index][key]["point"]["decimal_value"]
+            );
+        }
+    }
+    study
 }
 
 #[tokio::test]
@@ -188,9 +219,9 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             verify_values(&input, &members, period);
             let replay = research::compute(&input).unwrap();
             replay.verify_members(&members).unwrap();
-            let identity = verify_publication(&dataset, &input, &members, &published, run);
+            let study = verify_publication(&dataset, &input, &members, &published, run);
             if !perpetual {
-                by_alias.insert(alias, (identity, members["CALCULATION_VALUES"].clone()));
+                by_alias.insert(alias, study);
             }
             eprintln!(
                 "{instrument} SMA{period} rows=4320 pairs={pairs:?} members={}",

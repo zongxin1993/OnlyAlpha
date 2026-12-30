@@ -120,6 +120,11 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
         body[key] = value;
         invalid.push(body);
     }
+    invalid_research_references(wire, &mut invalid);
+    invalid
+}
+
+fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
     if let Some(pins) = wire.get("research") {
         let third = json!({"alias":"close","run_id":"34686ecf-57df-4735-9c63-78c061831fc5",
             "publication_fingerprint":"f".repeat(64)});
@@ -144,11 +149,10 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
             invalid.push(body);
         }
     }
-    invalid
 }
 
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 7] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 10] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -223,6 +227,43 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     point["timestamp_ns"] = json!("1796083260000000000");
     let aligned = json!({"same_inputs":false,"series":[first,second],"offset":"0","total":"1440",
         "next_cursor":cursor,"items":[{"timestamp_ns":point["timestamp_ns"],"points":[point,null]}]});
+    let paged = json!({"run_id":ID,"publication_fingerprint":pin,"limit":1,"cursor":null});
+    let positions = json!({"offset":"0","total":"1","next_cursor":null,"statistics":statistics,
+        "items":[{"trade":trades["items"][0],"before_quantity":"0","after_quantity":"0.00300",
+            "change":"0.003","cycle":"1"}]});
+    let period = json!({"start_ns":statistics["start_ns"],"end_ns":statistics["end_ns"],
+        "bar_count":statistics["bar_count"],"partial_day":false,"initial_equity":statistics["initial_equity"],
+        "final_equity":statistics["final_equity"],"net_pnl":statistics["net_pnl"],"return_rate":"0.00000000",
+        "benchmark_initial_equity":statistics["benchmark"]["initial_cash"],
+        "benchmark_final_equity":statistics["benchmark"]["final_equity"],
+        "benchmark_return":"0.00000000","excess_return":"0.00000000"});
+    let daily = json!({"statistics":statistics,"offset":"0","total":"1","next_cursor":null,
+        "benchmark_kind":statistics["benchmark"]["kind"],"summary":period,"items":[period]});
+    let mut joint = paged.clone();
+    let pins = [
+        json!({"alias":"fast","run_id":PREP,"publication_fingerprint":"e".repeat(64)}),
+        json!({"alias":"slow","run_id":"34686ecf-57df-4735-9c63-78c061831fc5","publication_fingerprint":"d".repeat(64)}),
+    ];
+    joint["research"] = json!([pins[1], pins[0]]);
+    let comparisons = pins.iter().map(|p| {
+        let matched = p["alias"] == "fast";
+        json!({"alias":p["alias"],"run_id":p["run_id"],"publication_fingerprint":p["publication_fingerprint"],
+            "instrument_id":statistics["instrument_id"],"start_ns":statistics["start_ns"],"end_ns":statistics["end_ns"],
+            "warmup_rows":"4","horizon_bars":"1","same_factor":true,"same_parameters":matched,
+            "same_graph":matched,"same_instrument":true,"same_window":true,"same_sources":true,
+            "samples":[{"role":"DEVELOPMENT","start_ns":statistics["start_ns"],"end_ns":"1796126400000000000",
+                "complete_pairs":"715","pearson_status":"VALID","pearson":"-0.000000000001",
+                "spearman_status":"VALID","spearman":"0.015"},
+                {"role":"OUT_OF_SAMPLE","start_ns":"1796126400000000000","end_ns":statistics["end_ns"],
+                "complete_pairs":"719","pearson_status":"ZERO_VARIANCE_TARGET","pearson":null,
+                "spearman_status":"ZERO_VARIANCE_TARGET","spearman":null}]})
+    }).collect::<Vec<_>>();
+    let signal = json!({"timestamp_ns":"1796085000000000000","reason":"TARGET","action":"BUY",
+        "target_quantity":"0.00300","order_id":"O1","order_status":"FILLED","trades":trades["items"],
+        "factors":[{"alias":"fast","backtest_value":"59900.00000000001","research_value":"59900.00000000001",
+            "same_value":true},{"alias":"slow","backtest_value":"59000","research_value":null,"same_value":null}]});
+    let research = json!({"details":details,"all_matched":false,"comparisons":comparisons,"offset":"0",
+        "total":"1440","next_cursor":cursor,"items":[signal]});
     [
         (
             "backtests/details",
@@ -261,6 +302,14 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
             group,
             aligned,
         ),
+        (
+            "backtests/positions",
+            "backtest_positions",
+            paged.clone(),
+            positions,
+        ),
+        ("backtests/daily", "backtest_daily", paged, daily),
+        ("backtests/research", "backtest_research", joint, research),
     ]
 }
 
@@ -332,6 +381,7 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
             invalid.push(body);
         }
     }
+    invalid_research_references(wire, &mut invalid);
     if wire.get("cursor").is_some() {
         for (key, value) in [
             ("limit", json!(0)),
@@ -439,6 +489,9 @@ fn check_report_responses() {
         (_, _, _, history_page),
         (_, _, _, mut analysis),
         (_, _, _, mut aligned),
+        (_, _, _, mut positions),
+        (_, _, _, mut daily),
+        (_, _, mut joint, mut research),
     ] = report_examples();
     assert!(decode::<BacktestDetails>(&detail).is_ok());
     detail["strategy"]["factors"][0]["source_text"] = json!("private");
@@ -495,6 +548,30 @@ fn check_report_responses() {
         .unwrap()
         .remove("worst_close_drawdown");
     assert!(decode::<BacktestComparisonPage>(&aligned).is_err());
+    assert!(decode::<BacktestPositions>(&positions).is_ok());
+    positions["items"][0]["before_quantity"] = json!(0);
+    assert!(decode::<BacktestPositions>(&positions).is_err());
+    assert!(decode::<BacktestDaily>(&daily).is_ok());
+    daily["items"][0]["partial_day"] = json!(true);
+    daily["items"][0]["excess_return"] = Value::Null;
+    assert!(decode::<BacktestDaily>(&daily).is_ok());
+    daily["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("excess_return");
+    assert!(decode::<BacktestDaily>(&daily).is_err());
+    joint["research"] = json!([joint["research"][0]]);
+    joint["research"][0]["alias"] = json!("close");
+    assert_eq!(
+        routes::input::<BacktestResearchQuery>(&joint).unwrap(),
+        joint
+    );
+    assert!(decode::<BacktestResearch>(&research).is_ok());
+    research["items"][0]["factors"][1]["same_value"] = json!("false");
+    assert!(decode::<BacktestResearch>(&research).is_err());
+    research["items"][0]["factors"][1]["same_value"] = Value::Null;
+    research["comparisons"][0]["samples"][0]["raw"] = json!("private");
+    assert!(decode::<BacktestResearch>(&research).is_err());
 }
 
 #[test]

@@ -755,7 +755,8 @@ mod tests {
         assert_eq!(account["cash"], "999.70851423");
         assert_eq!(account["equity"], account["cash"]);
         if matches!(days, 3 | 5) {
-            crate::publication::check_minute_report(&result, true, days, "0.002");
+            let input = json!({"minute":{"references":frozen.references().unwrap()}});
+            crate::publication::check_minute_report(&result, &input, true, days, "0.002");
         }
     }
 

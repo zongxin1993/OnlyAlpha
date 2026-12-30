@@ -384,6 +384,9 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                     | "backtest_history"
                     | "backtest_analysis"
                     | "backtest_comparison"
+                    | "backtest_positions"
+                    | "backtest_daily"
+                    | "backtest_research"
             ) && e["code"] == "MISSING_EVIDENCE"
             {
                 Fault(409, "MISSING_EVIDENCE")
@@ -510,6 +513,11 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "backtest_comparison" => {
             json!(decode::<BacktestComparisonPage>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
+        "backtest_positions" => {
+            json!(decode::<BacktestPositions>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "backtest_daily" => json!(decode::<BacktestDaily>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_research" => json!(decode::<BacktestResearch>(&v).map_err(|_| Fault::INTEGRITY)?),
         _ => return Err(Fault::DENIED),
     };
     payload(result, hold)

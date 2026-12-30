@@ -219,7 +219,7 @@ pub(in crate::admission) async fn report_strategy(
     run: &CommandId,
     binding: &Value,
     stats: &Value,
-) -> Result<Value> {
+) -> Result<(Value, crate::admission::strategy_view::View, Value)> {
     let namespace = settings.semantic_store();
     if !subject.requires_source_check()
         || binding["scope"]["owner"] != subject.id()
@@ -236,9 +236,9 @@ pub(in crate::admission) async fn report_strategy(
                 read_preparation_record(authority.sql(), subject, namespace, &future, KIND).await?;
             let spec = report_specification(&row, binding, stats)?;
             let origin = &row.accepted["input"]["origin"];
-            crate::admission::strategy_view::load(authority, subject, origin)
-                .await?
-                .backtest_detail(origin, &spec)
+            let view = crate::admission::strategy_view::load(authority, subject, origin).await?;
+            let detail = view.backtest_detail(origin, &spec)?;
+            Ok((detail, view, spec["source"].clone()))
         })
         .await
 }

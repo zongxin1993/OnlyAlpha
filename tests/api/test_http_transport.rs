@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 32);
+    assert_eq!(paths.len(), 35);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -192,6 +192,24 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "backtest_comparison",
             "BacktestComparisonQuery",
             "BacktestComparisonPage",
+        ),
+        (
+            "/v1/backtests/positions",
+            "backtest_positions",
+            "BacktestPositionsQuery",
+            "BacktestPositions",
+        ),
+        (
+            "/v1/backtests/daily",
+            "backtest_daily",
+            "BacktestDailyQuery",
+            "BacktestDaily",
+        ),
+        (
+            "/v1/backtests/research",
+            "backtest_research",
+            "BacktestResearchQuery",
+            "BacktestResearch",
         ),
     ] {
         let post = &paths[path]["post"];
@@ -532,10 +550,16 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         schemas["BacktestHistoryItem"]["properties"]["run"]["$ref"],
         "#/components/schemas/Run"
     );
-    fields(
+    for name in [
         "BacktestAnalysisQuery",
-        &["run_id", "publication_fingerprint", "limit", "cursor"],
-    );
+        "BacktestPositionsQuery",
+        "BacktestDailyQuery",
+    ] {
+        fields(
+            name,
+            &["run_id", "publication_fingerprint", "limit", "cursor"],
+        );
+    }
     fields(
         "BacktestAnalysis",
         &[
@@ -605,7 +629,147 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         schemas["BacktestSeries"]["properties"]["details"]["$ref"],
         "#/components/schemas/BacktestDetails"
     );
-    for query in ["BacktestAnalysisQuery", "BacktestComparisonQuery"] {
+    fields(
+        "BacktestPositions",
+        &["statistics", "offset", "total", "next_cursor", "items"],
+    );
+    fields(
+        "BacktestPositionChange",
+        &[
+            "trade",
+            "before_quantity",
+            "after_quantity",
+            "change",
+            "cycle",
+        ],
+    );
+    fields(
+        "BacktestDaily",
+        &[
+            "statistics",
+            "benchmark_kind",
+            "summary",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestPeriod",
+        &[
+            "start_ns",
+            "end_ns",
+            "bar_count",
+            "partial_day",
+            "initial_equity",
+            "final_equity",
+            "net_pnl",
+            "return_rate",
+            "benchmark_initial_equity",
+            "benchmark_final_equity",
+            "benchmark_return",
+            "excess_return",
+        ],
+    );
+    fields(
+        "BacktestResearchQuery",
+        &[
+            "run_id",
+            "publication_fingerprint",
+            "research",
+            "limit",
+            "cursor",
+        ],
+    );
+    fields(
+        "BacktestResearch",
+        &[
+            "details",
+            "all_matched",
+            "comparisons",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestResearchComparison",
+        &[
+            "alias",
+            "run_id",
+            "publication_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "warmup_rows",
+            "horizon_bars",
+            "same_factor",
+            "same_parameters",
+            "same_graph",
+            "same_instrument",
+            "same_window",
+            "same_sources",
+            "samples",
+        ],
+    );
+    fields(
+        "BacktestResearchSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "complete_pairs",
+            "pearson_status",
+            "pearson",
+            "spearman_status",
+            "spearman",
+        ],
+    );
+    fields(
+        "BacktestSignal",
+        &[
+            "timestamp_ns",
+            "reason",
+            "target_quantity",
+            "action",
+            "order_id",
+            "order_status",
+            "trades",
+            "factors",
+        ],
+    );
+    fields(
+        "BacktestFactorPoint",
+        &["alias", "backtest_value", "research_value", "same_value"],
+    );
+    for (name, field, item) in [
+        ("BacktestPositions", "statistics", "Statistics"),
+        ("BacktestPositionChange", "trade", "BacktestTrade"),
+        ("BacktestDaily", "statistics", "Statistics"),
+        ("BacktestDaily", "summary", "BacktestPeriod"),
+        ("BacktestResearch", "details", "BacktestDetails"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    let research = &schemas["BacktestResearchQuery"]["properties"]["research"];
+    assert_eq!(research["minItems"], 1);
+    assert_eq!(research["maxItems"], 2);
+    assert_eq!(
+        schemas["BacktestFactorPoint"]["properties"]["same_value"]["type"],
+        json!(["boolean", "null"])
+    );
+    for query in [
+        "BacktestAnalysisQuery",
+        "BacktestComparisonQuery",
+        "BacktestPositionsQuery",
+        "BacktestDailyQuery",
+        "BacktestResearchQuery",
+    ] {
         let properties = &schemas[query]["properties"];
         assert_eq!(properties["limit"]["minimum"], 1);
         assert_eq!(properties["limit"]["maximum"], 128);
@@ -621,6 +785,22 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("BacktestComparisonQuery", "runs", "BacktestPublication"),
         ("BacktestComparisonPage", "series", "BacktestSeries"),
         ("BacktestComparisonPage", "items", "BacktestComparisonRow"),
+        ("BacktestPositions", "items", "BacktestPositionChange"),
+        ("BacktestDaily", "items", "BacktestPeriod"),
+        ("BacktestResearchQuery", "research", "ResearchPublication"),
+        (
+            "BacktestResearch",
+            "comparisons",
+            "BacktestResearchComparison",
+        ),
+        ("BacktestResearch", "items", "BacktestSignal"),
+        (
+            "BacktestResearchComparison",
+            "samples",
+            "BacktestResearchSample",
+        ),
+        ("BacktestSignal", "trades", "BacktestTrade"),
+        ("BacktestSignal", "factors", "BacktestFactorPoint"),
     ] {
         assert_eq!(
             schemas[name]["properties"][field]["items"]["$ref"],
@@ -668,6 +848,19 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("BacktestAnalysis", "expectancy"),
         ("BacktestSeries", "total_return"),
         ("BacktestSeries", "worst_close_drawdown"),
+        ("BacktestPeriod", "return_rate"),
+        ("BacktestPeriod", "benchmark_initial_equity"),
+        ("BacktestPeriod", "benchmark_final_equity"),
+        ("BacktestPeriod", "benchmark_return"),
+        ("BacktestPeriod", "excess_return"),
+        ("BacktestResearchSample", "pearson"),
+        ("BacktestResearchSample", "spearman"),
+        ("BacktestSignal", "target_quantity"),
+        ("BacktestSignal", "action"),
+        ("BacktestSignal", "order_id"),
+        ("BacktestSignal", "order_status"),
+        ("BacktestFactorPoint", "backtest_value"),
+        ("BacktestFactorPoint", "research_value"),
     ] {
         assert_eq!(
             schemas[name]["properties"][field]["type"],

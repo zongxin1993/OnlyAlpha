@@ -216,6 +216,18 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             backtest_comparison::CONTRACT,
             "对比 2 至 8 个不同 Run 的资金曲线和收盘风险。按请求顺序对齐收盘时间，未覆盖时刻为 null。首次 cursor 传 null。",
         ),
+        (
+            backtest_positions::CONTRACT,
+            "按固定回测发布分页读取每笔成交前后的持仓、变动量与所属周期。首次 cursor 传 null。",
+        ),
+        (
+            backtest_daily::CONTRACT,
+            "按固定回测发布查看完整窗口及 UTC 逐日收益、持有基准和超额收益，保留不完整日与不可用项。首次 cursor 传 null。",
+        ),
+        (
+            backtest_research::CONTRACT,
+            "按因子别名传入研究发布，与固定回测核对绑定和样本，分页查看因子值、策略决策及关联成交。首次 cursor 传 null。",
+        ),
     ]
     .into_iter()
     .map(|(contract, description)| {

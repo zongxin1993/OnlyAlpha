@@ -46,6 +46,9 @@ impl Operation {
             | "compare_backtests"
             | "backtest_history"
             | "backtest_analysis"
+            | "backtest_positions"
+            | "backtest_daily"
+            | "backtest_research"
             | "backtest_comparison" => Ok(Self::BacktestReport),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
@@ -251,6 +254,9 @@ mod tests {
             "compare_backtests",
             "backtest_history",
             "backtest_analysis",
+            "backtest_positions",
+            "backtest_daily",
+            "backtest_research",
             "backtest_comparison",
         ] {
             for writable in [false, true] {

@@ -19,6 +19,9 @@ use std::{
 
 type Result<T> = std::result::Result<T, Error>;
 mod comparison;
+mod joint;
+#[cfg(test)]
+pub(super) use joint::verify_official;
 
 struct Reference<'a> {
     run: CommandId,
@@ -37,16 +40,19 @@ fn identity(body: &Value) -> Result<Reference<'_>> {
     })
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Kind {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind<'a> {
     Trades,
     Curve,
     Analysis,
+    Positions,
+    Daily,
+    Research(&'a Value),
 }
 
 struct Page<'a> {
     reference: Reference<'a>,
-    kind: Kind,
+    kind: Kind<'a>,
     limit: usize,
     cursor: Option<&'a str>,
     offset: usize,
@@ -94,16 +100,34 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 reference(&body["right"])?,
             ))
         }
-        "backtest_trades" | "backtest_curve" | "backtest_analysis" => {
-            exact_fields(
-                body,
-                &["run_id", "publication_fingerprint", "limit", "cursor"],
-            )?;
+        "backtest_trades" | "backtest_curve" | "backtest_analysis" | "backtest_positions"
+        | "backtest_daily" | "backtest_research" => {
+            if op == "backtest_research" {
+                exact_fields(
+                    body,
+                    &[
+                        "run_id",
+                        "publication_fingerprint",
+                        "limit",
+                        "cursor",
+                        "research",
+                    ],
+                )?;
+                super::strategy_view::references(body)?;
+            } else {
+                exact_fields(
+                    body,
+                    &["run_id", "publication_fingerprint", "limit", "cursor"],
+                )?;
+            }
             let (limit, cursor, offset) = page_arguments(body)?;
             let kind = match op {
                 "backtest_trades" => Kind::Trades,
                 "backtest_curve" => Kind::Curve,
-                _ => Kind::Analysis,
+                "backtest_analysis" => Kind::Analysis,
+                "backtest_positions" => Kind::Positions,
+                "backtest_daily" => Kind::Daily,
+                _ => Kind::Research(&body["research"]),
             };
             Ok(Query::Page(Page {
                 reference: identity(body)?,
@@ -137,6 +161,9 @@ impl Page<'_> {
                 Kind::Trades => Value::Bool(true),
                 Kind::Curve => Value::Bool(false),
                 Kind::Analysis => json!("closed_cycles"),
+                Kind::Positions => json!("position_changes"),
+                Kind::Daily => json!("utc_days"),
+                Kind::Research(refs) => json!(["research", refs]),
             },
             self.limit,
             offset
@@ -162,7 +189,7 @@ impl Page<'_> {
         let key = match self.kind {
             Kind::Trades => "trade_count",
             Kind::Curve => "bar_count",
-            Kind::Analysis => return Err(publication::Error::Integrity),
+            _ => return Err(publication::Error::Integrity),
         };
         let total = count(&stats[key]).map_err(|_| publication::Error::Integrity)?;
         if self.offset >= total && self.cursor.is_some() {
@@ -191,11 +218,23 @@ impl Page<'_> {
         )
     }
 
-    fn analysis(&self, stats: &Value, mut summary: Value) -> Result<Value> {
-        let total = count(&summary["closed_count"])?;
+    fn finish(&self, stats: &Value, mut summary: Value) -> Result<Value> {
+        let total = count(
+            &summary[if self.kind == Kind::Analysis {
+                "closed_count"
+            } else {
+                "total"
+            }],
+        )?;
         let end = self.offset.saturating_add(self.limit).min(total);
-        if (self.cursor.is_some() && self.offset >= total)
-            || stats["run_id"] != self.reference.run.as_str()
+        if self.cursor.is_some() && self.offset >= total {
+            return Err(if self.kind == Kind::Analysis {
+                Error::Corrupt
+            } else {
+                Error::Conflict
+            });
+        }
+        if stats["run_id"] != self.reference.run.as_str()
             || stats["publication_fingerprint"] != self.reference.fingerprint
             || summary["items"].as_array().map(Vec::len) != end.checked_sub(self.offset)
         {
@@ -203,7 +242,9 @@ impl Page<'_> {
         }
         summary["next_cursor"] = json!((end < total).then(|| self.token(end)).transpose()?);
         summary["offset"] = json!(self.offset.to_string());
-        summary["statistics"] = stats.clone();
+        if !matches!(self.kind, Kind::Research(_)) {
+            summary["statistics"] = stats.clone();
+        }
         Ok(summary)
     }
 }
@@ -233,7 +274,7 @@ async fn details(
             .map_err(read_error)?;
         (original.statistics, original.binding, dataset, risk)
     };
-    let mut value = backtest::report_strategy(settings, subject, &r.run, &binding, &stats)
+    let (mut value, _, _) = backtest::report_strategy(settings, subject, &r.run, &binding, &stats)
         .await
         .map_err(admission_error)?;
     value["statistics"] = stats;
@@ -287,19 +328,24 @@ pub(super) async fn read(
             let original = publication::read_backtest(subject, &r.run, r.fingerprint, manager)
                 .await
                 .map_err(read_error)?;
-            let value = if page.kind == Kind::Analysis {
-                let summary = original
-                    .analysis(page.offset, page.limit)
-                    .map_err(read_error)?;
-                page.analysis(&original.statistics, summary)
-                    .map_err(admission_error)?
-            } else {
-                page.render(&original.statistics, |range| {
-                    original.rows(page.kind == Kind::Trades, range)
-                })
-                .map_err(read_error)?
-            };
-            Ok(value)
+            let summary = match page.kind {
+                Kind::Research(_) => {
+                    return joint::read(settings, subject, body, manager, &page, original).await;
+                }
+                Kind::Positions => original.positions(page.offset, page.limit),
+                Kind::Daily => original.daily(page.offset, page.limit),
+                Kind::Analysis => original.analysis(page.offset, page.limit),
+                Kind::Trades | Kind::Curve => {
+                    return page
+                        .render(&original.statistics, |range| {
+                            original.rows(page.kind == Kind::Trades, range)
+                        })
+                        .map_err(read_error);
+                }
+            }
+            .map_err(read_error)?;
+            page.finish(&original.statistics, summary)
+                .map_err(admission_error)
         }
         Query::Compare(a, b) => {
             // 顺序冷读，右侧复核时不保留左侧四份原件。返回前再核对两边仍可读。
@@ -528,6 +574,41 @@ mod tests {
     }
 
     #[test]
+    fn report_pages_are_bound_to_the_view_and_every_research_pin() {
+        use crate::admission::strategy_view::tests::{FAST, SLOW};
+        let mut body =
+            json!({"run_id":RUN,"publication_fingerprint":"f".repeat(64),"limit":2,"cursor":null});
+        let token = page("backtest_positions", &body).token(2).unwrap();
+        body["cursor"] = json!(token);
+        page("backtest_positions", &body).validate_cursor().unwrap();
+        assert_eq!(
+            page("backtest_positions", &body).finish(&body, json!({"items":[],"total":"2"})),
+            Err(Error::Conflict)
+        );
+        for op in [
+            "backtest_trades",
+            "backtest_analysis",
+            "backtest_curve",
+            "backtest_daily",
+        ] {
+            assert_eq!(page(op, &body).validate_cursor(), Err(Error::Conflict));
+        }
+        body["research"] = json!([{"alias":"slow","run_id":SLOW,"publication_fingerprint":"b".repeat(64)},
+            {"alias":"fast","run_id":FAST,"publication_fingerprint":"c".repeat(64)}]);
+        let op = "backtest_research";
+        assert_eq!(page(op, &body).validate_cursor(), Err(Error::Conflict));
+        body["cursor"] = json!(page(op, &body).token(2).unwrap());
+        page(op, &body).validate_cursor().unwrap();
+        for index in 0..2 {
+            let mut other = body.clone();
+            other["research"][index]["publication_fingerprint"] = json!("d".repeat(64));
+            assert_eq!(page(op, &other).validate_cursor(), Err(Error::Conflict));
+        }
+        body["research"][0]["alias"] = json!("fast");
+        assert_eq!(validate_report_query(op, &body), Err(Error::Invalid));
+    }
+
+    #[test]
     fn analysis_pages_pin_the_original_and_exclude_trade_cursors() {
         let op = "backtest_analysis";
         let stats = json!({"run_id":RUN,"publication_fingerprint":"a".repeat(64)});
@@ -535,7 +616,7 @@ mod tests {
         body["limit"] = json!(2);
         body["cursor"] = Value::Null;
         let first = page(op, &body)
-            .analysis(&stats, json!({"closed_count":"3","items":[1,2]}))
+            .finish(&stats, json!({"closed_count":"3","items":[1,2]}))
             .unwrap();
         assert_eq!(first["statistics"], stats);
         body["cursor"] = first["next_cursor"].clone();
@@ -546,11 +627,11 @@ mod tests {
         let next = page(op, &body);
         next.validate_cursor().unwrap();
         let summary = json!({"closed_count":"3","items":[3]});
-        let last = next.analysis(&stats, summary.clone()).unwrap();
+        let last = next.finish(&stats, summary.clone()).unwrap();
         assert_eq!(last["offset"], "2");
         assert!(last["next_cursor"].is_null());
         assert_eq!(
-            next.analysis(&json!({"run_id":OTHER}), summary),
+            next.finish(&json!({"run_id":OTHER}), summary),
             Err(Error::Corrupt)
         );
     }

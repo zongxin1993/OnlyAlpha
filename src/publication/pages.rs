@@ -5,7 +5,7 @@ use onlyalpha_domain::execution_history::{ECONOMIC_PAGE_ROWS, economic_page_rang
 use onlyalpha_json::{Value, json, record_fields};
 use std::{collections::BTreeMap, ops::Range};
 
-fn field<'a>(raw: &'a str, key: &str) -> Result<&'a str> {
+pub(super) fn field<'a>(raw: &'a str, key: &str) -> Result<&'a str> {
     let parts = record_fields(raw, 64).map_err(|_| Error::Integrity)?;
     required(&parts, key)
 }

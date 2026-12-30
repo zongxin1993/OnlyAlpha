@@ -538,6 +538,110 @@ record!(BacktestComparisonPage {
     next_cursor: Option<String>,
     items: Vec<BacktestComparisonRow>,
 });
+report_page_query!(BacktestPositionsQuery);
+record!(BacktestPositionChange {
+    trade: BacktestTrade,
+    before_quantity: String,
+    after_quantity: String,
+    change: String,
+    cycle: String,
+});
+record!(BacktestPositions {
+    statistics: Statistics,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestPositionChange>,
+});
+report_page_query!(BacktestDailyQuery);
+record!(BacktestPeriod {
+    start_ns: String,
+    end_ns: String,
+    bar_count: String,
+    partial_day: bool,
+    initial_equity: String,
+    final_equity: String,
+    net_pnl: String,
+    return_rate: Option<String>,
+    benchmark_initial_equity: Option<String>,
+    benchmark_final_equity: Option<String>,
+    benchmark_return: Option<String>,
+    excess_return: Option<String>,
+});
+record!(BacktestDaily {
+    statistics: Statistics,
+    benchmark_kind: String,
+    /// 固定发布的完整样本，翻页不改变汇总。
+    summary: BacktestPeriod,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestPeriod>,
+});
+record!(BacktestResearchQuery {
+    run_id: String,
+    publication_fingerprint: String,
+    /// 每个策略因子别名恰好对应一个固定研究发布。
+    #[schema(min_items = 1, max_items = 2)]
+    research: Vec<ResearchPublication>,
+    #[schema(minimum = 1, maximum = 128)]
+    limit: u32,
+    /// 首次显式传 null，续页沿用同一组回测与研究发布及页长。
+    #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestResearchSample {
+    role: String,
+    start_ns: String,
+    end_ns: String,
+    complete_pairs: String,
+    pearson_status: String,
+    pearson: Option<String>,
+    spearman_status: String,
+    spearman: Option<String>,
+});
+record!(BacktestResearchComparison {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    warmup_rows: String,
+    horizon_bars: String,
+    same_factor: bool,
+    same_parameters: bool,
+    same_graph: bool,
+    same_instrument: bool,
+    same_window: bool,
+    same_sources: bool,
+    samples: Vec<BacktestResearchSample>,
+});
+record!(BacktestFactorPoint {
+    alias: String,
+    backtest_value: Option<String>,
+    research_value: Option<String>,
+    same_value: Option<bool>,
+});
+record!(BacktestSignal {
+    timestamp_ns: String,
+    reason: String,
+    target_quantity: Option<String>,
+    action: Option<String>,
+    order_id: Option<String>,
+    order_status: Option<String>,
+    trades: Vec<BacktestTrade>,
+    factors: Vec<BacktestFactorPoint>,
+});
+record!(BacktestResearch {
+    details: BacktestDetails,
+    all_matched: bool,
+    comparisons: Vec<BacktestResearchComparison>,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestSignal>,
+});
 
 fn ns(raw: &str) -> Result<i64, Fault> {
     raw.parse::<i64>()
@@ -583,6 +687,9 @@ report_input!(CompareBacktests, "compare_backtests");
 report_input!(BacktestHistoryQuery, "backtest_history");
 report_input!(BacktestAnalysisQuery, "backtest_analysis");
 report_input!(BacktestComparisonQuery, "backtest_comparison");
+report_input!(BacktestPositionsQuery, "backtest_positions");
+report_input!(BacktestDailyQuery, "backtest_daily");
+report_input!(BacktestResearchQuery, "backtest_research");
 impl Input for DirectoryQuery {
     fn record(self) -> Result<Value, Fault> {
         crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())

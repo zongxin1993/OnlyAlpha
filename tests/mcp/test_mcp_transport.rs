@@ -48,6 +48,9 @@ const OBSERVE_TOOLS: &[&str] = &[
     "backtest_history",
     "backtest_analysis",
     "backtest_comparison",
+    "backtest_positions",
+    "backtest_daily",
+    "backtest_research",
 ];
 
 #[tokio::test]
@@ -136,7 +139,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     assert_eq!(answer, reply);
     for (_, name, query, reply) in strategy_examples().into_iter().chain(report_examples()) {
         let tool = read_tool(name, &query);
-        if name == "compare_strategy_research" {
+        if matches!(name, "compare_strategy_research" | "backtest_research") {
             let research = &tool.input_schema["properties"]["research"];
             assert_eq!(research["minItems"], 1);
             assert_eq!(research["maxItems"], 2);
@@ -159,7 +162,13 @@ async fn negotiates_and_filters_the_actual_catalog() {
         }
         if matches!(
             name,
-            "backtest_trades" | "backtest_curve" | "backtest_analysis" | "backtest_comparison"
+            "backtest_trades"
+                | "backtest_curve"
+                | "backtest_analysis"
+                | "backtest_comparison"
+                | "backtest_positions"
+                | "backtest_daily"
+                | "backtest_research"
         ) {
             assert_eq!(properties["limit"]["minimum"], 1);
             assert_eq!(properties["limit"]["maximum"], 128);

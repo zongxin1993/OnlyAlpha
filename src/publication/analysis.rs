@@ -13,7 +13,7 @@ use onlyalpha_domain::{
 use onlyalpha_json::{Value, json, record_fields};
 use std::collections::BTreeSet;
 
-fn decimal(value: &Value) -> Result<Decimal> {
+pub(super) fn decimal(value: &Value) -> Result<Decimal> {
     Ok(spot::decimal(value)?.as_big_decimal().normalized())
 }
 
@@ -24,7 +24,7 @@ fn exact(amount: &Decimal) -> Result<OnlyDecimal> {
         .map_err(|_| Error::Integrity)
 }
 
-fn amount(value: &Decimal) -> String {
+pub(super) fn amount(value: &Decimal) -> String {
     let raw = value.normalized().to_plain_string();
     let (whole, fraction) = raw.split_once('.').unwrap_or((&raw, ""));
     format!("{whole}.{fraction:0<8}")
@@ -151,6 +151,8 @@ impl Open {
 
 #[derive(Default)]
 struct Cycles {
+    completed: usize,
+    last_gross: Decimal,
     closed: Vec<ClosedPositionCycle>,
     sizes: Vec<(Decimal, usize)>,
     active: Option<Open>,
@@ -159,13 +161,18 @@ struct Cycles {
 }
 
 impl Cycles {
-    fn collect(sample: &Sample, rows: &[Value], spot_minute: bool) -> Result<Self> {
+    fn collect(
+        sample: &Sample,
+        rows: &[Value],
+        spot_minute: bool,
+        mut positions: Option<(std::ops::Range<usize>, &mut Vec<Value>)>,
+    ) -> Result<Self> {
         let settings = &sample.settings;
         let currency = settings.scope.currency.code();
         let mut out = Self::default();
         let mut seen = BTreeSet::new();
         let mut previous = None;
-        for row in rows {
+        for (index, row) in rows.iter().enumerate() {
             let key = CycleEventKey {
                 unix_nanos: timestamp(&row["applied_ns"])?,
                 sequence: text(&row["sequence"])?
@@ -186,27 +193,43 @@ impl Cycles {
                 _ => return Err(Error::Mismatch),
             };
             let position = out.active.get_or_insert_with(|| Open::new(key));
+            let before = position.remaining.clone();
             position.fill(row, fee)?;
+            if let Some((range, items)) = &mut positions
+                && range.contains(&index)
+            {
+                let after = &position.remaining;
+                items.push(json!({"trade":row, "cycle":(out.completed + 1).to_string(),
+                    "before_quantity":before.normalized().to_plain_string(),
+                    "after_quantity":after.normalized().to_plain_string(),
+                    "change":(after - before).normalized().to_plain_string()}));
+            }
             if position.remaining.is_zero() {
-                if out.closed.len() == TradeStatisticsSettings::MAX_CYCLES {
+                let closed = out.active.take().ok_or(Error::Integrity)?;
+                out.completed += 1;
+                out.gross += &closed.gross;
+                out.fees += &closed.fees;
+                out.last_gross = closed.gross;
+                // 持仓查询只核对完整成交与末仓，不受整份交易统计的周期数限制。
+                if positions.is_some() {
+                    continue;
+                }
+                if out.completed > TradeStatisticsSettings::MAX_CYCLES {
                     return Err(Error::BudgetExceeded);
                 }
-                let closed = out.active.take().ok_or(Error::Integrity)?;
                 out.closed.push(ClosedPositionCycle {
                     cycle: PositionCycle {
                         scope: settings.scope.clone(),
                         instrument: sample.instrument.clone(),
-                        cycle_id: (out.closed.len() + 1).to_string(),
+                        cycle_id: out.completed.to_string(),
                         opened: closed.opened,
                         closed: key,
                     },
-                    gross_realized_pnl: Some(exact(&closed.gross)?),
+                    gross_realized_pnl: Some(exact(&out.last_gross)?),
                     charges: Some(exact(&closed.fees)?),
                     // 三条准入路径均仅收费，非零回扣在读取原 TRADE 时已拒绝。
                     rebates: Some(exact(&Decimal::zero())?),
                 });
-                out.gross += closed.gross;
-                out.fees += closed.fees;
                 out.sizes.push((closed.quantity, closed.fills));
             }
         }
@@ -224,9 +247,9 @@ impl Cycles {
             fees.as_object().is_some_and(|f| f.len() == 1) && decimal(&fees[currency])? == total,
         )?;
         if stats.get("profile").is_some() {
-            ensure(text(&stats["closed_cycles"])? == self.closed.len().to_string())?;
+            ensure(text(&stats["closed_cycles"])? == self.completed.to_string())?;
         }
-        let cycles = self.closed.len() + usize::from(self.active.is_some());
+        let cycles = self.completed + usize::from(self.active.is_some());
         // Position 只保留最后一轮的快照。不能把该轮盈亏当作整次回测盈亏。
         match array(&sample.allocation)? {
             [] if cycles == 0 => Ok(()),
@@ -239,12 +262,10 @@ impl Cycles {
                 if let Some(open) = &self.active {
                     ensure(last["status"] == "OPEN" && quantity == open.remaining)
                 } else {
-                    let closed = self.closed.last().ok_or(Error::Integrity)?;
                     ensure(
                         last["status"] == "CLOSED"
                             && quantity.is_zero()
-                            && closed.gross_realized_pnl.as_ref()
-                                == Some(&spot::decimal(&last["realized_exact"])?),
+                            && self.last_gross == decimal(&last["realized_exact"])?,
                     )
                 }
             }
@@ -317,16 +338,44 @@ pub(super) fn analyze(
     limit: usize,
 ) -> Result<Value> {
     let sample = Sample::read(members, stats)?;
+    let cycles = verified_cycles(&sample, members, stats, None)?;
+    cycles.report(&sample.settings, offset, limit)
+}
+
+pub(super) fn positions(
+    members: &[Member],
+    stats: &Value,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let sample = Sample::read(members, stats)?;
+    let mut items = Vec::new();
+    verified_cycles(
+        &sample,
+        members,
+        stats,
+        Some((offset..offset.saturating_add(limit), &mut items)),
+    )?;
+    Ok(json!({"items":items,"total":stats["trade_count"]}))
+}
+
+fn verified_cycles(
+    sample: &Sample,
+    members: &[Member],
+    stats: &Value,
+    positions: Option<(std::ops::Range<usize>, &mut Vec<Value>)>,
+) -> Result<Cycles> {
     let count = text(&stats["trade_count"])?
         .parse()
         .map_err(|_| Error::Integrity)?;
     let cycles = Cycles::collect(
-        &sample,
+        sample,
         &pages::rows(members, stats, true, 0..count)?,
         stats["profile"] == crate::runtime_generation::MINUTE_SPOT_PROFILE,
+        positions,
     )?;
-    cycles.reconcile(&sample, stats)?;
-    cycles.report(&sample.settings, offset, limit)
+    cycles.reconcile(sample, stats)?;
+    Ok(cycles)
 }
 
 #[cfg(test)]
@@ -427,6 +476,40 @@ mod tests {
         result["scope"]["currency"]["precision"] = json!(19);
         members[0].content = compact_text(&result);
         assert_eq!(analyze(&members, &stats, 0, 1), Err(Error::Integrity));
+    }
+
+    #[test]
+    fn position_changes_keep_partial_fills_and_cross_page_carry() {
+        let (members, stats) = fixture(
+            &[
+                (1, "BUY", "1", "10", "0"),
+                (2, "BUY", "0.25", "11", "0"),
+                (2, "SELL", "0.75", "11", "0"),
+                (3, "SELL", "0.5", "12", "0"),
+                (4, "BUY", "0.2", "10", "0"),
+            ],
+            "0",
+            json!({"cycle":2,"quantity":"0.2","status":"OPEN"}),
+        );
+        let first = positions(&members, &stats, 0, 2).unwrap();
+        assert_eq!(first["total"], "5");
+        assert_eq!(first["items"][1]["after_quantity"], "1.25");
+        let next = positions(&members, &stats, 2, 2).unwrap();
+        let sell = &next["items"][0];
+        assert_eq!(sell["before_quantity"], "1.25");
+        assert_eq!(sell["after_quantity"], "0.5");
+        assert_eq!(sell["change"], "-0.75");
+        assert_eq!(sell["trade"]["trade_id"], "trade-2");
+        assert_eq!(next["items"][1]["cycle"], "1");
+        assert_eq!(next["items"][1]["after_quantity"], "0");
+        let last = positions(&members, &stats, 4, 2).unwrap();
+        assert_eq!(last["items"][0]["cycle"], "2");
+        assert_eq!(last["items"][0]["change"], "0.2");
+        let (empty, stats) = fixture(&[], "0", Value::Null);
+        assert_eq!(
+            positions(&empty, &stats, 0, 2).unwrap(),
+            json!({"items":[],"total":"0"})
+        );
     }
 
     #[test]
@@ -540,7 +623,10 @@ mod tests {
         ] {
             let mut altered = fills.clone();
             altered[1][key] = value;
-            assert!(Cycles::collect(&sample, &altered, false).is_err(), "{key}");
+            assert!(
+                Cycles::collect(&sample, &altered, false, None).is_err(),
+                "{key}"
+            );
         }
         let mut result = parse(&members[0].content).unwrap();
         result["final_allocations"][0]["snapshot"]["cycle"] = json!(2);

@@ -100,6 +100,28 @@ pub(crate) async fn research_comparison(
     comparison_identity(&published.binding)
 }
 
+pub(crate) async fn read_study(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+    timestamps: &std::collections::BTreeSet<i64>,
+) -> Result<(super::Study, CommandId)> {
+    let (published, _, _reservation) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    Ok((
+        super::study::project(&published.binding, &published.members, timestamps)?,
+        published.attempt,
+    ))
+}
+
 pub(crate) fn comparison_identity(binding: &Value) -> Result<ResearchComparison> {
     let [candidate] = super::array(&binding["factor_bindings"])? else {
         return Err(Error::Integrity);
@@ -163,6 +185,21 @@ pub(crate) struct BacktestRead {
 }
 
 impl BacktestRead {
+    pub(crate) fn into_headers(self) -> (Value, Value) {
+        (self.binding, self.statistics)
+    }
+    pub(crate) fn positions(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::analysis::positions(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn daily(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::daily::report(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn signals(&self, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
+        super::signals::rows(&self.members, &self.statistics, range)
+    }
+
     pub(crate) fn analysis(&self, offset: usize, limit: usize) -> Result<Value> {
         super::analysis::analyze(&self.members, &self.statistics, offset, limit)
     }
