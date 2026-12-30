@@ -31,6 +31,7 @@ const OBSERVE_TOOLS: &[&str] = &[
     "inspect_factor",
     "inspect_strategy",
     "compare_strategy_research",
+    "compare_strategy_blend",
     "validate_factor",
     "research_preparation",
     "observe_novelty",
@@ -40,6 +41,7 @@ const OBSERVE_TOOLS: &[&str] = &[
     "research_analysis",
     "research_correlations",
     "research_decay",
+    "research_blend",
     "compare_research",
     "research_history",
     "read_preparation",
@@ -156,6 +158,29 @@ async fn negotiates_and_filters_the_actual_catalog() {
             }
         }
         let properties = &tool.input_schema["properties"];
+        if matches!(name, "research_blend" | "compare_strategy_blend") {
+            let components = &properties["components"];
+            assert_eq!(components["minItems"], 2);
+            assert_eq!(components["maxItems"], 8);
+            let member = &components["items"];
+            assert_eq!(member["additionalProperties"], false);
+            let required = member["required"].as_array().unwrap();
+            assert_eq!(required.len(), 4);
+            for key in ["alias", "run_id", "publication_fingerprint", "weight"] {
+                assert!(required.iter().any(|field| field == key));
+                assert_eq!(member["properties"][key]["type"], "string");
+            }
+            assert_eq!(
+                member["properties"]["weight"]["pattern"],
+                "^-?0[.][0-9]{0,17}[1-9]$"
+            );
+            if name == "compare_strategy_blend" {
+                assert_eq!(
+                    properties["configuration_fingerprint"]["pattern"],
+                    "^[0-9a-f]{64}$"
+                );
+            }
+        }
         if matches!(name, "backtest_history" | "research_history") {
             assert_eq!(properties["limit"]["minimum"], 1);
             assert_eq!(properties["limit"]["maximum"], 32);

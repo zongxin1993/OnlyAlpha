@@ -66,6 +66,20 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 - 查看多周期收益时，选取相同因子修订、参数和行情的不同预测周期，例如 1、5、15 分钟。每个引用只保留 `run_id` 和 `publication_fingerprint`，将这些引用放进 `runs` 数组，传给 `POST /v1/research/decay` 或 MCP `research_decay`。按返回的周期顺序核对每段有效样本、五档收益及与最短周期的差值。
 - 比较版本或参数时，将两个引用分别放进 `left` 和 `right`，传给 `POST /v1/research/compare` 或 MCP `compare_research`。先看有效参数与定义差异，再查看 `comparable` 和 `input_differences`。只有输入条件一致时才提供右侧减左侧的统计差值。详见[多周期与版本对照](research.md#多周期与版本对照)。
 
+### 从组合研究衔接回测
+
+1. 选择同标的、行情修订和预测周期的 2 至 8 份发布。将每份引用补上别名和权重后放入 `components`，调用 `POST /v1/research/blend` 或 MCP `research_blend`。例如以下示例模拟两个发布引用，实际使用时替换为本人研究的 Run 和指纹。
+
+```json
+{"components":[
+  {"alias":"fast","weight":"0.5","run_id":"9e48a870-531a-464f-a96c-63e55950077c","publication_fingerprint":"1111111111111111111111111111111111111111111111111111111111111111"},
+  {"alias":"slow","weight":"-0.5","run_id":"0bf221ad-470e-4c40-b121-1cfe96335e1c","publication_fingerprint":"2222222222222222222222222222222222222222222222222222222222222222"}
+]}
+```
+
+2. 按样本段对照 `combination` 和每项的 `analysis`。保留原请求的 `components`，加上返回的 `configuration_fingerprint` 和本人策略的 `strategy_id`、`strategy_revision_fingerprint`，传给 `POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend`。
+3. 查看[差异与逐项核对结果](architecture/product-transport-contracts.md#组合查询与衔接)。匹配后将 `handoff` 中的两个策略字段用于手工回测准备，另选有权限的行情、资金和执行模型，按原流程确认。回测发布后使用 `handoff.research` 作为 `backtest_research` 的 `research`，核对实际行情、信号和成交。
+
 ### 从研究核对策略
 
 1. 从策略目录选定一条修订，向 `POST /v1/strategies/inspect` 或 MCP `inspect_strategy` 传入 `strategy_id` 和 `strategy_revision_fingerprint`。按 `factors` 中的别名查看有效参数。例如同一 SMA 修订可以分别绑定 5 周期的 `fast` 和 20 周期的 `slow`。
@@ -96,7 +110,7 @@ bearer_token_env_var = "ONLYALPHA_MCP_TOKEN"
 
 | 权限 | 研究工具 | Binance 现货与线性永续回测工具 |
 | --- | --- | --- |
-| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member`、`research_analysis`、`research_correlations`、`research_decay`、`research_history`、`compare_research` | `inspect_strategy`、`compare_strategy_research`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
+| `observe` | `inspect_factor`、`validate_factor`、`research_preparation`、`observe_novelty`、`research_receipt`、`research_run`、`research_member`、`research_analysis`、`research_correlations`、`research_blend`、`research_decay`、`research_history`、`compare_research` | `inspect_strategy`、`compare_strategy_research`、`compare_strategy_blend`、`read_preparation`、`backtest_receipt`、`backtest_run`、`statistics`、`backtest_history`、`backtest_details`、`backtest_trades`、`backtest_positions`、`backtest_daily`、`backtest_research`、`backtest_analysis`、`backtest_curve`、`compare_backtests`、`backtest_comparison` |
 | `operate` 另有 | `prepare_research`、`issue_novelty`、`admit_research` | `prepare_backtest`、`advance_backtest`、`admit_backtest` |
 
 工具参数使用 [v1](../contracts/http/openapi.json) 请求体或同名路径参数组成的对象，所有查询都保留主体和来源校验。工具返回一项文本内容，按 JSON 解码为同一公开结果。单条响应上限与 rmcp 3.17.0 客户端默认值一致，为 16 MiB。为 ID 和协议字段留出 1 MiB 加 4 KiB 后，按文本二次转义的大小核算。超限返回 `BUDGET_EXCEEDED`，可按同一发布指纹经 HTTP 读取原件。工具失败时 `isError` 为真，内容含稳定错误码。携带旧会话 ID 的请求在分派前返回 404。宿主重启后按新就绪地址重建客户端，重新握手并逐请求鉴权。答复丢失或 `OUTCOME_UNKNOWN` 时重新认证，用原 `command_id` 调用对应的 `*_receipt`，未决时继续只读查询。已发布的结果按原 `run_id` 和 `fingerprint` 查回。断开、重建客户端和 RPC 取消均不取消已受理的 Run。业务取消使用获准的 HTTP 操作。

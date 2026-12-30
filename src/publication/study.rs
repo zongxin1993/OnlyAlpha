@@ -38,6 +38,7 @@ fn sample(plan: &Value, stat: &Value) -> Result<Value> {
 }
 
 struct Source {
+    market_kind: String,
     summary: Value,
     revisions: Vec<(String, i64, i64)>,
 }
@@ -47,19 +48,22 @@ fn source(binding: &Value) -> Result<Source> {
     let [instrument] = array(&market["instruments"])? else {
         return Err(Error::Integrity);
     };
+    let parts = array(&market["manifest"]["provenance"])?;
+    let first = parts.first().ok_or(Error::Integrity)?;
+    let kind = text(&first["source_metadata"]["sealed_input"]["scope"]["market"])?;
     let mut revisions = Vec::new();
-    for part in array(&market["manifest"]["provenance"])? {
+    for part in parts {
         let input = &part["source_metadata"]["sealed_input"];
         let scope = &input["scope"];
-        ensure(scope["instrument_id"] == *instrument)?;
+        ensure(scope["instrument_id"] == *instrument && scope["market"] == kind)?;
         revisions.push((
             text(&input["evidence"]["revision"]["fingerprint"])?.to_owned(),
             time(&scope["start_ns"])?,
             time(&scope["end_ns"])?,
         ));
     }
-    ensure(!revisions.is_empty())?;
     Ok(Source {
+        market_kind: kind.to_owned(),
         revisions,
         summary: json!({"instrument_id":text(instrument)?,"start_ns":time(&market["start_ns"])?.to_string(),
         "end_ns":time(&market["end_ns"])?.to_string(),"warmup_rows":count(&market["warmup_rows"])?,
@@ -68,6 +72,8 @@ fn source(binding: &Value) -> Result<Source> {
 }
 
 pub(crate) struct Signals {
+    pub(crate) market_kind: String,
+    pub(crate) identity: ResearchComparison,
     pub(crate) info: Value,
     pub(crate) revisions: Vec<(String, i64, i64)>,
     pub(crate) values: onlyalpha_runtime::research::time_series::Descriptive,
@@ -78,6 +84,7 @@ pub(crate) struct Signals {
 
 pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -> Result<Signals> {
     let Source {
+        market_kind,
         summary: mut info,
         revisions,
     } = source(binding)?;
@@ -104,6 +111,8 @@ pub(crate) fn describe(binding: &Value, members: &[Member], fingerprint: &str) -
     info["parameters_fingerprint"] = json!(identity.parameters);
     info["graph_fingerprint"] = json!(identity.graph);
     Ok(Signals {
+        market_kind,
+        identity,
         effective_parameters: None,
         plan: proof["study"].clone(),
         statistics,
@@ -154,6 +163,7 @@ pub(crate) fn project(
     let Source {
         mut summary,
         revisions,
+        ..
     } = source(binding)?;
     let evidence = parse(content(members, "causal_evidence")?)?;
     let plans = array(&evidence["body"]["study"]["samples"])?;

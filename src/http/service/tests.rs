@@ -152,7 +152,7 @@ fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
 }
 
 // 受控协议样例。两次研究在同一模拟时间轴上各有两个样本段，第二段信号恒定。
-fn study_examples() -> [(&'static str, &'static str, Value, Value); 5] {
+fn study_examples() -> [(&'static str, &'static str, Value, Value); 7] {
     let a = json!({"run_id":ID,"publication_fingerprint":"a".repeat(64)});
     let b = json!({"run_id":PREP,"publication_fingerprint":"b".repeat(64)});
     let start = "1796083260000000000";
@@ -248,6 +248,51 @@ fn study_examples() -> [(&'static str, &'static str, Value, Value); 5] {
             "boundaries":analysis["boundaries"],"samples":[sample(&development),sample(&oos)]})
     };
     let base = outcome(&left, 1, false);
+    let mut series = json!({"boundaries":analysis["boundaries"],"samples":analysis["samples"]});
+    for (index, sample) in series["samples"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .enumerate()
+    {
+        let stats = &base["samples"][index];
+        sample["complete_pairs"] = stats["complete_pairs"].clone();
+        sample["mean_return"] = stats["mean_return"].clone();
+        sample["pearson"] = stats["pearson"]["point"].clone();
+        sample["spearman"] = stats["spearman"]["point"].clone();
+    }
+    let configuration = "c".repeat(64);
+    let research = json!([
+        {"alias":"fast","run_id":ID,"publication_fingerprint":a["publication_fingerprint"]},
+        {"alias":"slow","run_id":PREP,"publication_fingerprint":b["publication_fingerprint"]}
+    ]);
+    let mut components = research.clone();
+    components[0]["weight"] = json!("0.5");
+    components[1]["weight"] = json!("-0.5");
+    let blend = json!({"method":"TIME_SERIES_FACTOR_BLEND_V1","configuration_fingerprint":configuration,
+    "combination":series,"components":[
+        {"alias":"fast","weight":"0.5","publication":left,"analysis":series},
+        {"alias":"slow","weight":"-0.5","publication":right,"analysis":series}
+    ]});
+    let [(_, _, strategy, inspection), _] = strategy_examples();
+    let mut compare_blend = strategy.clone();
+    compare_blend["configuration_fingerprint"] = json!(configuration);
+    compare_blend["components"] = components.clone();
+    let mut handoff = strategy.clone();
+    handoff["research"] = research.clone();
+    let mut matches = research;
+    for row in matches.as_array_mut().unwrap() {
+        for field in ["same_factor", "same_parameters", "same_graph"] {
+            row[field] = json!(true);
+        }
+    }
+    let mut matched = strategy;
+    matched["configuration_fingerprint"] = json!(configuration);
+    matched["entry_point"] = inspection["entry_point"].clone();
+    matched["all_matched"] = json!(true);
+    matched["comparisons"] = matches;
+    matched["differences"] = json!([]);
+    matched["handoff"] = handoff;
     let third = json!({"run_id":"63d46eec-1ba6-4a19-af3f-3459a812d8e4","publication_fingerprint":"e".repeat(64)});
     let longer = info(&third, "c");
     let decay = json!({"method":"TIME_SERIES_HORIZON_DECAY_V1","baseline_run_id":ID,
@@ -292,11 +337,23 @@ fn study_examples() -> [(&'static str, &'static str, Value, Value); 5] {
             comparison,
         ),
         ("research/history", "research_history", filters, history),
+        (
+            "research/blend",
+            "research_blend",
+            json!({"components":components}),
+            blend,
+        ),
+        (
+            "strategies/compare-blend",
+            "compare_strategy_blend",
+            compare_blend,
+            matched,
+        ),
     ]
 }
 
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 15] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 17] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -414,6 +471,8 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         decay,
         study_comparison,
         study_history,
+        blend,
+        strategy_blend,
     ] = study_examples();
     [
         (
@@ -466,6 +525,8 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         decay,
         study_comparison,
         study_history,
+        blend,
+        strategy_blend,
     ]
 }
 
@@ -479,6 +540,44 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
     let mut extra = wire.clone();
     extra["owner"] = json!("writer");
     invalid.push(extra);
+    if let Some(components) = wire.get("components") {
+        for (key, value) in [
+            ("owner", json!("writer")),
+            ("run_id", json!("invalid")),
+            ("run_id", components[0]["run_id"].clone()),
+            ("publication_fingerprint", json!("A".repeat(64))),
+            ("alias", components[0]["alias"].clone()),
+            ("alias", json!("1slow")),
+            ("alias", json!("a".repeat(33))),
+            ("alias", json!("慢线")),
+            ("weight", json!(1)),
+            ("weight", json!("0")),
+            ("weight", json!("+0.5")),
+            ("weight", json!("-0.50")),
+            ("weight", json!("5e-1")),
+            ("weight", json!("0.5000000000000000001")),
+            ("weight", json!("-0.499999999999999999")),
+        ] {
+            let mut body = wire.clone();
+            body["components"][1][key] = value;
+            invalid.push(body);
+        }
+        let mut too_many = blend_members(8, "0.1");
+        too_many.push(json!({"alias":"last","weight":"0.2","run_id":ID,
+            "publication_fingerprint":"a".repeat(64)}));
+        for value in [json!([components[0]]), json!(too_many)] {
+            let mut body = wire.clone();
+            body["components"] = value;
+            invalid.push(body);
+        }
+        if wire.get("strategy_id").is_some() {
+            invalid.extend(invalid_strategy_queries(wire));
+            let mut body = wire.clone();
+            body["configuration_fingerprint"] = json!("A".repeat(64));
+            invalid.push(body);
+        }
+        return invalid;
+    }
     if wire.get("state").is_some() {
         let identity = if wire.get("factor_id").is_some() {
             [
@@ -564,6 +663,18 @@ pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
         }
     }
     invalid
+}
+
+fn blend_members(count: usize, weight: &str) -> Vec<Value> {
+    (0..count)
+        .map(|i| {
+            json!({
+                "alias":format!("_Member{i}"),"weight":weight,
+                "run_id":format!("1c1dd957-907f-4a3d-b0f3-8798c2d9a1e{i}"),
+                "publication_fingerprint":format!("{i:064x}")
+            })
+        })
+        .collect()
 }
 
 pub(super) fn research_example() -> (Value, Value, Value) {
@@ -665,7 +776,43 @@ fn check_report_responses() {
         (_, _, decay_query, mut decay),
         (_, _, side_by_side, mut comparison_result),
         (_, _, filters, study_page),
+        (_, _, mut blend_query, mut blend),
+        (_, _, handoff_query, mut matched),
     ] = report_examples();
+    assert_eq!(
+        routes::input::<CompareStrategyBlend>(&handoff_query).unwrap(),
+        handoff_query
+    );
+    assert_eq!(
+        routes::input::<ResearchBlendQuery>(&blend_query).unwrap(),
+        blend_query
+    );
+    blend_query["components"][0]["weight"] = json!("0.000000000000000001");
+    blend_query["components"][1]["weight"] = json!("-0.999999999999999999");
+    assert_eq!(
+        routes::input::<ResearchBlendQuery>(&blend_query).unwrap(),
+        blend_query
+    );
+    blend_query["components"] = json!(blend_members(8, "0.125"));
+    assert_eq!(
+        routes::input::<ResearchBlendQuery>(&blend_query).unwrap(),
+        blend_query
+    );
+    assert!(decode::<ResearchBlend>(&blend).is_ok());
+    let mut wrong = blend.clone();
+    wrong["combination"]["samples"][0]["mean_return"] = json!(0);
+    assert!(decode::<ResearchBlend>(&wrong).is_err());
+    blend["components"][1]["publication"]["expression"] = json!("private");
+    assert!(decode::<ResearchBlend>(&blend).is_err());
+    assert!(decode::<StrategyBlendComparison>(&matched).is_ok());
+    matched["handoff"]["research"][0]["source"] = json!("private");
+    assert!(decode::<StrategyBlendComparison>(&matched).is_err());
+    matched["all_matched"] = json!(false);
+    matched["differences"] = json!(["weights"]);
+    matched["handoff"] = Value::Null;
+    assert!(decode::<StrategyBlendComparison>(&matched).is_ok());
+    matched.as_object_mut().unwrap().remove("handoff");
+    assert!(decode::<StrategyBlendComparison>(&matched).is_err());
     assert_eq!(
         routes::input::<ResearchDecayQuery>(&decay_query).unwrap(),
         decay_query

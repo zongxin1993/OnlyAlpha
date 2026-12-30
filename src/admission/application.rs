@@ -43,6 +43,8 @@ impl Operation {
             "research_analysis"
             | "research_correlations"
             | "research_decay"
+            | "research_blend"
+            | "compare_strategy_blend"
             | "compare_research"
             | "research_history"
             | "backtest_details"
@@ -256,6 +258,8 @@ mod tests {
             "research_analysis",
             "research_correlations",
             "research_decay",
+            "research_blend",
+            "compare_strategy_blend",
             "compare_research",
             "research_history",
             "backtest_details",

@@ -1433,6 +1433,196 @@
         ],
         "type": "object"
       },
+      "BlendComponent": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "pattern": "^[a-zA-Z_][a-zA-Z0-9_]{0,31}$",
+            "type": "string"
+          },
+          "publication_fingerprint": {
+            "type": "string"
+          },
+          "run_id": {
+            "type": "string"
+          },
+          "weight": {
+            "description": "非零十进制文本，最多 18 位小数，无加号或末尾零。",
+            "pattern": "^-?0[.][0-9]{0,17}[1-9]$",
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "publication_fingerprint",
+          "run_id",
+          "weight"
+        ],
+        "type": "object"
+      },
+      "BlendComponentAnalysis": {
+        "additionalProperties": false,
+        "properties": {
+          "alias": {
+            "type": "string"
+          },
+          "analysis": {
+            "$ref": "#/components/schemas/BlendSeries"
+          },
+          "publication": {
+            "$ref": "#/components/schemas/StudyInfo"
+          },
+          "weight": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "alias",
+          "analysis",
+          "publication",
+          "weight"
+        ],
+        "type": "object"
+      },
+      "BlendHandoff": {
+        "additionalProperties": false,
+        "properties": {
+          "research": {
+            "items": {
+              "$ref": "#/components/schemas/ResearchPublication"
+            },
+            "type": "array"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "research",
+          "strategy_id",
+          "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "BlendSample": {
+        "additionalProperties": false,
+        "properties": {
+          "adjacent_pairs": {
+            "type": "string"
+          },
+          "autocorrelation": {
+            "$ref": "#/components/schemas/PointView"
+          },
+          "boundary_exclusions": {
+            "type": "string"
+          },
+          "buckets": {
+            "items": {
+              "$ref": "#/components/schemas/SignalBucket"
+            },
+            "maxItems": 5,
+            "minItems": 5,
+            "type": "array"
+          },
+          "complete_pairs": {
+            "type": "string"
+          },
+          "end_ns": {
+            "type": "string"
+          },
+          "mean_return": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "missing_signals": {
+            "type": "string"
+          },
+          "missing_targets": {
+            "type": "string"
+          },
+          "pearson": {
+            "$ref": "#/components/schemas/PointView"
+          },
+          "role": {
+            "type": "string"
+          },
+          "signal_count": {
+            "type": "string"
+          },
+          "spearman": {
+            "$ref": "#/components/schemas/PointView"
+          },
+          "spread": {
+            "description": "最高档平均远期收益减最低档平均远期收益。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "start_ns": {
+            "type": "string"
+          },
+          "transition_rate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transitions": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "adjacent_pairs",
+          "autocorrelation",
+          "boundary_exclusions",
+          "buckets",
+          "complete_pairs",
+          "end_ns",
+          "mean_return",
+          "missing_signals",
+          "missing_targets",
+          "pearson",
+          "role",
+          "signal_count",
+          "spearman",
+          "spread",
+          "start_ns",
+          "transition_rate",
+          "transitions"
+        ],
+        "type": "object"
+      },
+      "BlendSeries": {
+        "additionalProperties": false,
+        "properties": {
+          "boundaries": {
+            "items": {
+              "type": "string"
+            },
+            "maxItems": 4,
+            "type": "array"
+          },
+          "samples": {
+            "items": {
+              "$ref": "#/components/schemas/BlendSample"
+            },
+            "maxItems": 2,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "boundaries",
+          "samples"
+        ],
+        "type": "object"
+      },
       "Cancel": {
         "additionalProperties": false,
         "properties": {
@@ -1563,6 +1753,38 @@
         "required": [
           "left",
           "right"
+        ],
+        "type": "object"
+      },
+      "CompareStrategyBlend": {
+        "additionalProperties": false,
+        "properties": {
+          "components": {
+            "description": "使用原组合的别名、固定发布和权重。",
+            "items": {
+              "$ref": "#/components/schemas/BlendComponent"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "configuration_fingerprint": {
+            "description": "research_blend 返回的原配置指纹。",
+            "pattern": "^[0-9a-f]{64}$",
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "components",
+          "configuration_fingerprint",
+          "strategy_id",
+          "strategy_revision_fingerprint"
         ],
         "type": "object"
       },
@@ -2492,6 +2714,53 @@
         ],
         "type": "object"
       },
+      "ResearchBlend": {
+        "additionalProperties": false,
+        "properties": {
+          "combination": {
+            "$ref": "#/components/schemas/BlendSeries"
+          },
+          "components": {
+            "items": {
+              "$ref": "#/components/schemas/BlendComponentAnalysis"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          },
+          "configuration_fingerprint": {
+            "type": "string"
+          },
+          "method": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "combination",
+          "components",
+          "configuration_fingerprint",
+          "method"
+        ],
+        "type": "object"
+      },
+      "ResearchBlendQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "components": {
+            "description": "别名和 Run 各自唯一，权重绝对值之和必须为 1。",
+            "items": {
+              "$ref": "#/components/schemas/BlendComponent"
+            },
+            "maxItems": 8,
+            "minItems": 2,
+            "type": "array"
+          }
+        },
+        "required": [
+          "components"
+        ],
+        "type": "object"
+      },
       "ResearchComparison": {
         "additionalProperties": false,
         "properties": {
@@ -3258,6 +3527,60 @@
           "start_ns",
           "strategy_revision_fingerprint",
           "trade_count"
+        ],
+        "type": "object"
+      },
+      "StrategyBlendComparison": {
+        "additionalProperties": false,
+        "properties": {
+          "all_matched": {
+            "type": "boolean"
+          },
+          "comparisons": {
+            "items": {
+              "$ref": "#/components/schemas/StrategyFactorComparison"
+            },
+            "type": "array"
+          },
+          "configuration_fingerprint": {
+            "type": "string"
+          },
+          "differences": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "entry_point": {
+            "type": "string"
+          },
+          "handoff": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BlendHandoff",
+                "description": "仅匹配时返回。回测仍需独立准备与准入。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "all_matched",
+          "comparisons",
+          "configuration_fingerprint",
+          "differences",
+          "entry_point",
+          "handoff",
+          "strategy_id",
+          "strategy_revision_fingerprint"
         ],
         "type": "object"
       },
@@ -6870,6 +7193,127 @@
         ]
       }
     },
+    "/v1/research/blend": {
+      "post": {
+        "operationId": "research_blend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResearchBlendQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchBlend"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/research/cancellations": {
       "post": {
         "operationId": "cancel_research",
@@ -8236,6 +8680,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Report"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/compare-blend": {
+      "post": {
+        "operationId": "compare_strategy_blend",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompareStrategyBlend"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyBlendComparison"
                 }
               }
             }

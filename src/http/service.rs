@@ -381,6 +381,8 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                     | "research_analysis"
                     | "research_correlations"
                     | "research_decay"
+                    | "research_blend"
+                    | "compare_strategy_blend"
                     | "compare_research"
                     | "research_history"
                     | "read_statistics"
@@ -437,6 +439,9 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         }
         "compare_strategy_research" => {
             json!(decode::<StrategyResearchComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "compare_strategy_blend" => {
+            json!(decode::<StrategyBlendComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "list_market_data" => json!(decode::<MarketDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_factors" => json!(decode::<FactorDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
@@ -513,6 +518,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             json!(decode::<ResearchCorrelations>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "research_decay" => json!(decode::<ResearchDecay>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "research_blend" => json!(decode::<ResearchBlend>(&v).map_err(|_| Fault::INTEGRITY)?),
         "compare_research" => {
             json!(decode::<ResearchComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
         }

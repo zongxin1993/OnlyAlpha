@@ -33,6 +33,15 @@ fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(v: &Value) -> Resul
 }
 
 #[cfg(test)]
+pub(crate) fn assert_blend_response(value: &Value, strategy: bool) {
+    if strategy {
+        assert!(decode::<dto::StrategyBlendComparison>(value).is_ok());
+    } else {
+        assert!(decode::<dto::ResearchBlend>(value).is_ok());
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn assert_study_response(value: &Value) {
     match value["method"].as_str() {
         Some("TIME_SERIES_SIGNAL_ANALYSIS_V1") => {

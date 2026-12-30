@@ -266,6 +266,13 @@ post!(
     "compare_strategy_research"
 );
 post!(
+    compare_strategy_blend,
+    "/v1/strategies/compare-blend",
+    CompareStrategyBlend,
+    StrategyBlendComparison,
+    "compare_strategy_blend"
+);
+post!(
     inspect_factor,
     "/v1/factors/inspect",
     InspectFactor,
@@ -368,6 +375,13 @@ post!(
     ResearchDecayQuery,
     ResearchDecay,
     "research_decay"
+);
+post!(
+    research_blend,
+    "/v1/research/blend",
+    ResearchBlendQuery,
+    ResearchBlend,
+    "research_blend"
 );
 post!(
     compare_research,
@@ -529,6 +543,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(list_strategies))
         .routes(routes!(inspect_strategy))
         .routes(routes!(compare_strategy_research))
+        .routes(routes!(compare_strategy_blend))
         .routes(routes!(validate_factor))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))
@@ -542,6 +557,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(research_analysis))
         .routes(routes!(research_correlations))
         .routes(routes!(research_decay))
+        .routes(routes!(research_blend))
         .routes(routes!(compare_research))
         .routes(routes!(research_history))
         .routes(routes!(prepare_backtest))

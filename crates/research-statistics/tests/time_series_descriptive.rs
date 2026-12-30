@@ -78,3 +78,45 @@ fn descriptive_report_purges_only_forward_returns_and_keeps_signal_endpoints() {
         }
     }
 }
+
+#[test]
+fn blend_reports_signed_weights_and_cancellation_on_the_same_public_sample() {
+    let positive = sample(false);
+    let negative = sample(true);
+    assert!(Descriptive::validate_weights(&["0.75", "-0.25"]).is_ok());
+    let signed = Descriptive::blend(&[(&positive, "0.75"), (&negative, "-0.25")]).unwrap();
+    assert_eq!(signed["combination"], signed["components"][0]);
+    assert_eq!(
+        signed["combination"]["boundaries"],
+        json!(["0", "1", "2", "3"])
+    );
+    assert_eq!(
+        signed["components"][1]["boundaries"],
+        json!(["-4", "-3", "-2", "-1"])
+    );
+    let cancelled = Descriptive::blend(&[(&positive, "0.5"), (&negative, "0.5")]).unwrap();
+    assert_eq!(signed["components"], cancelled["components"]);
+    assert_eq!(
+        cancelled["combination"]["boundaries"],
+        json!(["0", "0", "0", "0"])
+    );
+    for i in 0..2 {
+        let row = &cancelled["combination"]["samples"][i];
+        assert_eq!(row["complete_pairs"], "4");
+        assert_eq!(row["mean_return"], "0.01");
+        assert_eq!(row["transition_rate"], "0");
+        assert_eq!(row["buckets"][0]["signal_count"], "5");
+        for key in ["pearson", "spearman"] {
+            assert_eq!(
+                row[key],
+                json!({"status":"ZERO_VARIANCE_BOTH","decimal_value":null})
+            );
+            assert_eq!(
+                signed["combination"]["samples"][i][key]["status"],
+                "ZERO_VARIANCE_TARGET"
+            );
+        }
+    }
+    assert!(Descriptive::validate_weights(&["0.50", "0.5"]).is_err());
+    assert!(Descriptive::blend(&[(&positive, "0.5"), (&negative, "0.4")]).is_err());
+}

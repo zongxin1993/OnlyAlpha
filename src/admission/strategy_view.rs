@@ -184,7 +184,7 @@ impl View {
         ])
     }
 
-    fn compare(
+    pub(super) fn compare(
         &self,
         input: &Value,
         results: BTreeMap<&str, (Reference<'_>, ResearchComparison)>,
@@ -288,7 +288,7 @@ pub(super) async fn load(
     resolve(subject, &revision, verified)
 }
 
-async fn lookup(
+pub(super) async fn lookup(
     settings: &PostgresSettings,
     subject: &AuthenticatedSubject,
     input: &Value,
@@ -438,12 +438,13 @@ pub(super) mod tests {
     pub(crate) fn verify_event_handoff(
         closes: &[bigdecimal::BigDecimal],
         mut evidence: BTreeMap<&str, publication::Study>,
+        query: &Value,
     ) {
         let (subject, record, factors) = strategy_fixture();
         let view = resolve(&subject, &record, factors.clone()).unwrap();
-        let query = input();
-        crate::admission::report::verify_official(&view, &query, &mut evidence);
-        let refs = references(&query).unwrap();
+        validate_strategy_query(query, true).unwrap();
+        crate::admission::report::verify_official(&view, query, &mut evidence);
+        let refs = references(query).unwrap();
         let mut results = BTreeMap::new();
         let mut values = BTreeMap::new();
         let mut frozen = json!({});
@@ -457,7 +458,7 @@ pub(super) mod tests {
             values.insert(alias, study.values.into_values().collect::<Vec<_>>());
             results.insert(alias, (reference, study.identity));
         }
-        assert_eq!(view.compare(&query, results).unwrap()["all_matched"], true);
+        assert_eq!(view.compare(query, results).unwrap()["all_matched"], true);
         let loaded =
             crate::admission::minute_factors(MOVING_AVERAGE_ENTRY, &frozen, closes.len()).unwrap();
         assert_eq!(loaded.len(), 2);

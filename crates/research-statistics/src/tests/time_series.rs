@@ -244,6 +244,166 @@ fn descriptive_rejects_changed_plan_discontinuous_or_unverified_rows() {
 }
 
 #[test]
+fn blend_requires_canonical_nonzero_weights_and_exact_unit_gross() {
+    let validate = Descriptive::validate_weights;
+    assert!(validate(&["0.5", "-0.5"]).is_ok());
+    assert!(validate(&["0.125"; 8]).is_ok());
+    assert!(validate(&["-0.999999999999999999", "0.000000000000000001"]).is_ok());
+    for invalid in [
+        "0.50",
+        "+0.5",
+        "00.5",
+        "5e-1",
+        "0.5 ",
+        ".5",
+        "0.5000000000000000001",
+        "0.499999999999999999",
+        "0.500000000000000001",
+        "0.5.1",
+        "０.５",
+    ] {
+        assert!(validate(&[invalid, "0.5"]).is_err(), "{invalid}");
+    }
+    assert!(validate(&["0", "0.5", "0.5"]).is_err());
+    assert!(validate(&["-0.0", "0.5", "0.5"]).is_err());
+    assert!(validate(&["1"]).is_err());
+    assert!(
+        validate(&[
+            "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.2"
+        ])
+        .is_err()
+    );
+    assert!(Descriptive::blend(&[]).is_err());
+}
+
+#[test]
+fn blend_rounds_the_full_signed_sum_once_at_q18() {
+    let constant = |value: &str| {
+        let mut rows = observations(10);
+        for row in &mut rows {
+            row.feature = Some(value.to_owned());
+        }
+        describe(0, 5, &rows)
+    };
+    let maximum = "99999999999999999999.999999999999999999";
+    let small = "0.000000000000000001";
+    for (a, b, expected) in [
+        (maximum, maximum, maximum),
+        (small, small, small),
+        (small, "0", "0"),
+        ("-0.000000000000000003", "0", "-0.000000000000000002"),
+        ("0.000000000000000005", "0", "0.000000000000000002"),
+    ] {
+        let report = Descriptive::blend(&[(&constant(a), "0.5"), (&constant(b), "0.5")]).unwrap();
+        assert_eq!(
+            report["combination"]["boundaries"],
+            json!([expected, expected, expected, expected])
+        );
+    }
+    let inputs = [constant("3"), constant("20"), constant("8")];
+    let weighted = [
+        (&inputs[0], "0.2"),
+        (&inputs[1], "0.3"),
+        (&inputs[2], "-0.5"),
+    ];
+    let report = Descriptive::blend(&weighted).unwrap();
+    assert_eq!(
+        report["combination"]["boundaries"],
+        json!(["2.6", "2.6", "2.6", "2.6"])
+    );
+    let reversed = Descriptive::blend(&[weighted[2], weighted[1], weighted[0]]).unwrap();
+    assert_eq!(reversed["combination"], report["combination"]);
+    assert_eq!(reversed["components"][2], report["components"][0]);
+    assert_eq!(reversed["components"][0], report["components"][2]);
+}
+
+#[test]
+fn blend_intersects_roles_and_masks_every_series_before_binning() {
+    let mut rows = observations(13);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(i.to_string());
+        row.target = Some(i.to_string());
+    }
+    let left = describe(0, 6, &rows[..12]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(format!("-{i}"));
+    }
+    rows[2].feature = None;
+    rows[3].target = None;
+    rows[6].target = Some("999".into()); // 右侧开发段与左侧样本外段不混用。
+    rows.remove(8);
+    let right = describe(10, 6, &rows[1..]);
+    let report = Descriptive::blend(&[(&left, "0.5"), (&right, "-0.5")]).unwrap();
+    // 两个信号 x 和 -x 各占一半，第二项取负，合成后正好得到 x。
+    let combination = &report["combination"];
+    assert_eq!(combination, &report["components"][0]);
+    assert_eq!(combination["boundaries"], json!(["1", "3", "4", "5"]));
+    assert_eq!(
+        report["components"][1]["boundaries"],
+        json!(["-5", "-4", "-3", "-1"])
+    );
+    for (view, slope) in [(combination, "1"), (&report["components"][1], "-1")] {
+        for (role, start, end, count, mean) in [
+            (0, "10", "60", "2", "2.5"),
+            (1, "70", "120", "3", "8.666666666667"),
+        ] {
+            let row = &view["samples"][role];
+            assert_eq!(row["start_ns"], start);
+            assert_eq!(row["end_ns"], end);
+            assert_eq!(row["signal_count"], "4");
+            assert_eq!(row["missing_signals"], "1");
+            assert_eq!(row["boundary_exclusions"], "1");
+            assert_eq!(row["adjacent_pairs"], "2");
+            assert_eq!(row["complete_pairs"], count);
+            assert_eq!(row["mean_return"], mean);
+            for key in ["pearson", "spearman"] {
+                assert_eq!(row[key], json!({"status":"VALID","decimal_value":slope}));
+            }
+        }
+        assert_eq!(view["samples"][0]["missing_targets"], "1");
+        assert_eq!(view["samples"][1]["missing_targets"], "0");
+    }
+}
+
+#[test]
+fn blend_rejects_disjoint_axes_mixed_horizons_and_inconsistent_returns() {
+    let mut rows = observations(10);
+    let left = describe(0, 5, &rows);
+    let rejects = |right: Descriptive| {
+        assert!(Descriptive::blend(&[(&left, "0.3"), (&right, "0.7")]).is_err());
+    };
+    rejects(describe(1, 5, &[]));
+    rejects(describe(50, 5, &[]));
+    let [dev, oos] = plans(0, 5).map(|mut p| {
+        p.horizon_bars = 2;
+        p.expected_block_length = 3;
+        for comparison in &mut p.family {
+            comparison.horizon_bars = 2;
+        }
+        p
+    });
+    rejects(Descriptive::new([(dev, &rows[..5]), (oos, &rows[5..])]).unwrap());
+    rows[1].target = Some("99".into());
+    rejects(describe(0, 5, &rows));
+    rows[1].feature = None;
+    rejects(describe(0, 5, &rows));
+    let empty = describe(0, 5, &[]);
+    let result = Descriptive::blend(&[(&left, "0.5"), (&empty, "0.5")]).unwrap();
+    assert_eq!(result["combination"]["boundaries"], json!([]));
+    let sample = &result["components"][0]["samples"][0];
+    assert_eq!(sample["signal_count"], "0");
+    assert_eq!(sample["missing_signals"], "5");
+    assert_eq!(sample["missing_targets"], "0");
+    assert_eq!(sample["boundary_exclusions"], "0");
+    assert_eq!(sample["complete_pairs"], "0");
+    assert!(sample["mean_return"].is_null());
+    assert_eq!(
+        sample["pearson"],
+        json!({"status":"INSUFFICIENT_PAIRS","decimal_value":null})
+    );
+}
+
+#[test]
 fn tied_ranks_use_only_pairs_whose_exit_precedes_the_boundary() {
     let mut rows = observations(5);
     for (i, x) in [1, 1, 2, 3, 999].into_iter().enumerate() {

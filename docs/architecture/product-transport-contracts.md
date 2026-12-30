@@ -51,6 +51,17 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 多周期对照重复周期时拒绝请求，信号、定义或样本不匹配时返回冲突。版本对照保留两份完整摘要。两侧有效参数以规范 JSON 字符串交付，`changed_parameters` 列出变化、增加或删除的参数名。`definition_differences` 标明因子、修订、参数和图的变化。输入条件不一致时 `comparable=false`，`input_differences` 列出原因。两种查询的分段统计、可空值与 `change` 口径见[多周期与版本对照](../research.md#多周期与版本对照)。
 
+### 组合查询与衔接
+
+沿用研究发布逐项授权与原件复核。两项只读查询都需要 `components`，其中包含 2 至 8 个不同 Run 的引用。每项在 `run_id` 和 `publication_fingerprint` 外增加以下字段。
+
+- `alias` 在本组合中唯一，区分大小写。首字符为 ASCII 字母或下划线，后续还可用数字，总长最多 32 个字符。
+- `weight` 为规范十进制字符串，最多 18 位小数。正数省略正号，禁止尾零、指数与零权重。全部绝对值之和必须精确等于 1。
+
+`POST /v1/research/blend` 或 MCP `research_blend` 返回 `method=TIME_SERIES_FACTOR_BLEND_V1`、`configuration_fingerprint`、组合报告 `combination` 和按别名升序排列的 `components`。每项含别名、权重、发布摘要 `publication` 及同样本分析 `analysis`。指纹为有序数组 `[method, entries]` 的规范 JSON 字节的 SHA-256，`entries` 为返回的成员逐项去除 `analysis`。仅改变请求顺序不改变指纹。标的、窗口、有序来源或预测周期不同或分段无交集时返回冲突。数值含义见[多因子组合与同样本对照](../research.md#多因子组合与同样本对照)。
+
+`POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend` 还需 `configuration_fingerprint`、`strategy_id` 和 `strategy_revision_fingerprint`。原配置与复算指纹不同则返回冲突。核对本人策略原修订后，`differences` 列出适用的 `market`（非现货）、`entry_point`（非双均线入口）、`aliases`（并非 fast 与 slow 两项）、`weights`（方向或数值不同）、`bindings`（因子、参数或图不符）。入口与别名一致时，`comparisons` 列出逐项核对结果。仅全部匹配时 `all_matched=true`，`handoff` 含原策略 ID、修订指纹和按别名固定的研究引用 `research`，否则为 null。检查不授予回测来源权限，不提交准备或执行命令，不替代回测后的逐分钟联合复核。
+
 ### 研究历史
 
 `POST /v1/research/history` 与 MCP `research_history` 只列本人当前获准的时序研究。逐项核验原命令、冻结绑定、来源和当前尝试，返回 Run 快照及已有发布指纹，不读取报告成员。只保留输入且没有完整统计计划的旧回执仍按原命令查证。各项还含因子 ID、修订和有效参数指纹、标的、去预热后的观察窗、预测周期及入队时间。

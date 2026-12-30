@@ -141,6 +141,21 @@ fn verify_publication(
         .iter()
         .map(|row| row[0].as_i64().unwrap())
         .collect();
+    if input["warmup"] == 4 && input["forecast_bars"] == 1 {
+        let mut changed = binding.clone();
+        for invalid in [Value::Null, json!("OTHER")] {
+            changed["market"]["manifest"]["provenance"][1]["source_metadata"]["sealed_input"]["scope"]
+                ["market"] = invalid;
+            assert!(
+                crate::publication::describe(
+                    &changed,
+                    &candidate.members,
+                    candidate.inventory.fingerprint()
+                )
+                .is_err()
+            );
+        }
+    }
     let study = crate::publication::project(&binding, &candidate.members, &times).unwrap();
     assert_eq!(study.values.len(), 4320);
     for row in members["CALCULATION_VALUES"].as_array().unwrap() {
@@ -540,6 +555,7 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
         }
         verify_outcomes(&mut profiles, perpetual);
         profiles.drain(1..4);
+        let handoff = crate::admission::report::verify_blend(&mut profiles, perpetual);
         verify_correlations(&mut profiles, perpetual);
         // 双均线只接入现货。永续的单因子研究不推导开平仓策略。
         if !perpetual {
@@ -548,7 +564,9 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
                 .flatten()
                 .map(|bar| bar.close().value().as_big_decimal().clone())
                 .collect::<Vec<_>>();
-            crate::admission::strategy_view::tests::verify_event_handoff(&closes, by_alias);
+            crate::admission::strategy_view::tests::verify_event_handoff(
+                &closes, by_alias, &handoff,
+            );
         }
     }
 }

@@ -148,6 +148,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             compare_strategy_research::CONTRACT,
             "按策略的每个因子别名传入研究 Run 和固定发布指纹，核对因子版本、有效参数和计算图是否一致。",
         ),
+        (
+            compare_strategy_blend::CONTRACT,
+            "传入本人已发布的策略版本、research_blend 的配置指纹及原成员清单，核对策略绑定和权重。仅返回差异或匹配的衔接信息，回测仍须独立准入。",
+        ),
         (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
         (
             prepare_research::CONTRACT,
@@ -180,6 +184,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (
             research_decay::CONTRACT,
             "传入本人 2 至 8 份不同预测周期的固定研究发布。相同因子、参数、信号、行情与分段下，按周期查看远期收益、五档收益及相关系数相对最短周期的变化。",
+        ),
+        (
+            research_blend::CONTRACT,
+            "对照本人 2 至 8 份固定研究发布及其加权组合。各成员的别名和 Run 分别唯一，权重用非零十进制文本，绝对值之和为 1。返回分段分析和配置指纹。",
         ),
         (
             compare_research::CONTRACT,

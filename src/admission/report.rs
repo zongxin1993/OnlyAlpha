@@ -18,6 +18,9 @@ use std::{
 };
 
 type Result<T> = std::result::Result<T, Error>;
+mod blend;
+#[cfg(test)]
+pub(super) use blend::verify_blend;
 mod comparison;
 mod joint;
 mod outcomes;
@@ -83,7 +86,7 @@ struct Page<'a> {
 }
 
 enum Query<'a> {
-    Research(Vec<Reference<'a>>),
+    Research(signals::Method<'a>, Vec<Reference<'a>>),
     ResearchHistory,
     History,
     Comparison(comparison::Request<'a>),
@@ -112,8 +115,13 @@ fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
 }
 
 fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
+    use signals::Method;
     match op {
-        "research_analysis" => Ok(Query::Research(vec![reference(body)?])),
+        "research_analysis" => Ok(Query::Research(Method::Analysis, vec![reference(body)?])),
+        "research_blend" | "compare_strategy_blend" => {
+            let (recipe, runs) = blend::parse(body, op == "compare_strategy_blend")?;
+            Ok(Query::Research(Method::Blend(recipe), runs))
+        }
         "compare_research" => {
             exact_fields(body, &["left", "right"])?;
             let left = reference(&body["left"])?;
@@ -121,7 +129,7 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
             if left.run == right.run {
                 return Err(Error::Invalid);
             }
-            Ok(Query::Research(vec![left, right]))
+            Ok(Query::Research(Method::Compare, vec![left, right]))
         }
         "research_history" => {
             crate::storage::publication::validate_research_history_query(body)?;
@@ -129,7 +137,12 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
         }
         "research_correlations" | "research_decay" => {
             exact_fields(body, &["runs"])?;
-            Ok(Query::Research(distinct_runs(body)?))
+            let method = if op == "research_decay" {
+                Method::Decay
+            } else {
+                Method::Correlations
+            };
+            Ok(Query::Research(method, distinct_runs(body)?))
         }
         "backtest_history" => {
             crate::storage::publication::validate_history_query(body)?;
@@ -357,7 +370,9 @@ pub(super) async fn read(
         return Err(admission_error(Error::Denied));
     }
     match parse(op, body).map_err(admission_error)? {
-        Query::Research(runs) => signals::read(settings, subject, op, &runs, manager).await,
+        Query::Research(method, runs) => {
+            signals::read(settings, subject, method, &runs, manager).await
+        }
         Query::ResearchHistory => {
             crate::storage::publication::research_history(settings, subject, body)
                 .await

@@ -76,6 +76,7 @@ pub(crate) async fn read_member(
 }
 
 /// 仅用于核对研究的原发布和生效参数，不携带研究正文或授予回测资格。
+#[derive(Clone)]
 pub(crate) struct ResearchComparison {
     pub(crate) factor: Value,
     pub(crate) graph: String,

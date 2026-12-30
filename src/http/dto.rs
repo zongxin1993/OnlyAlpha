@@ -141,6 +141,32 @@ record!(StrategyResearchComparison {
     all_matched: bool,
     comparisons: Vec<StrategyFactorComparison>,
 });
+record!(CompareStrategyBlend {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    /// research_blend 返回的原配置指纹。
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    configuration_fingerprint: String,
+    /// 使用原组合的别名、固定发布和权重。
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(BlendHandoff {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    research: Vec<ResearchPublication>,
+});
+record!(StrategyBlendComparison {
+    configuration_fingerprint: String,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    entry_point: String,
+    all_matched: bool,
+    differences: Vec<String>,
+    comparisons: Vec<StrategyFactorComparison>,
+    /// 仅匹配时返回。回测仍需独立准备与准入。
+    handoff: Option<BlendHandoff>,
+});
 record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
@@ -250,22 +276,35 @@ record!(SignalBucket {
     complete_pairs: String,
     mean_return: Option<String>,
 });
-record!(SignalSample {
-    role: String,
-    start_ns: String,
-    end_ns: String,
-    signal_count: String,
-    missing_signals: String,
-    boundary_exclusions: String,
-    missing_targets: String,
-    adjacent_pairs: String,
-    transitions: String,
-    autocorrelation: PointView,
-    transition_rate: Option<String>,
-    /// 最高档平均远期收益减最低档平均远期收益。
-    spread: Option<String>,
-    #[schema(min_items = 5, max_items = 5)]
-    buckets: Vec<SignalBucket>,
+// 两类报告共用分层与稳定性字段，均保持扁平对象并拒绝未声明的字段。
+macro_rules! signal_sample {
+    ($name:ident { $($extra:tt)* }) => {
+        record!($name {
+            role: String,
+            start_ns: String,
+            end_ns: String,
+            signal_count: String,
+            missing_signals: String,
+            boundary_exclusions: String,
+            missing_targets: String,
+            adjacent_pairs: String,
+            transitions: String,
+            autocorrelation: PointView,
+            transition_rate: Option<String>,
+            /// 最高档平均远期收益减最低档平均远期收益。
+            spread: Option<String>,
+            #[schema(min_items = 5, max_items = 5)]
+            buckets: Vec<SignalBucket>,
+            $($extra)*
+        });
+    };
+}
+signal_sample!(SignalSample {});
+signal_sample!(BlendSample {
+    complete_pairs: String,
+    mean_return: Option<String>,
+    pearson: PointView,
+    spearman: PointView,
 });
 record!(ResearchAnalysis {
     method: String,
@@ -275,6 +314,39 @@ record!(ResearchAnalysis {
     boundaries: Vec<String>,
     #[schema(min_items = 2, max_items = 2)]
     samples: Vec<SignalSample>,
+});
+record!(BlendComponent {
+    #[schema(pattern = "^[a-zA-Z_][a-zA-Z0-9_]{0,31}$")]
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    /// 非零十进制文本，最多 18 位小数，无加号或末尾零。
+    #[schema(pattern = "^-?0[.][0-9]{0,17}[1-9]$")]
+    weight: String,
+});
+record!(ResearchBlendQuery {
+    /// 别名和 Run 各自唯一，权重绝对值之和必须为 1。
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(BlendSeries {
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<BlendSample>,
+});
+record!(BlendComponentAnalysis {
+    alias: String,
+    weight: String,
+    publication: StudyInfo,
+    analysis: BlendSeries,
+});
+record!(ResearchBlend {
+    method: String,
+    configuration_fingerprint: String,
+    combination: BlendSeries,
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponentAnalysis>,
 });
 macro_rules! study_group_query {
     ($name:ident) => {
@@ -867,6 +939,8 @@ macro_rules! report_input {
 report_input!(StudyPublication, "research_analysis");
 report_input!(ResearchCorrelationsQuery, "research_correlations");
 report_input!(ResearchDecayQuery, "research_decay");
+report_input!(ResearchBlendQuery, "research_blend");
+report_input!(CompareStrategyBlend, "compare_strategy_blend");
 report_input!(CompareResearch, "compare_research");
 report_input!(ResearchHistoryQuery, "research_history");
 report_input!(BacktestPublication, "backtest_details");

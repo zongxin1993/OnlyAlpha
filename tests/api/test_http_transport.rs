@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 40);
+    assert_eq!(paths.len(), 42);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -133,6 +133,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "StrategyResearchComparison",
         ),
         (
+            "/v1/strategies/compare-blend",
+            "compare_strategy_blend",
+            "CompareStrategyBlend",
+            "StrategyBlendComparison",
+        ),
+        (
             "/v1/research/preparations",
             "prepare_research",
             "Research",
@@ -168,6 +174,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "research_decay",
             "ResearchDecayQuery",
             "ResearchDecay",
+        ),
+        (
+            "/v1/research/blend",
+            "research_blend",
+            "ResearchBlendQuery",
+            "ResearchBlend",
         ),
         (
             "/v1/research/compare",
@@ -342,6 +354,58 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     fields("StudyPublication", &["run_id", "publication_fingerprint"]);
     fields("ResearchCorrelationsQuery", &["runs"]);
     fields("ResearchDecayQuery", &["runs"]);
+    fields("ResearchBlendQuery", &["components"]);
+    fields(
+        "CompareStrategyBlend",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "configuration_fingerprint",
+            "components",
+        ],
+    );
+    fields(
+        "BlendComponent",
+        &["alias", "weight", "run_id", "publication_fingerprint"],
+    );
+    let component = &schemas["BlendComponent"]["properties"];
+    assert_eq!(
+        component["alias"]["pattern"],
+        "^[a-zA-Z_][a-zA-Z0-9_]{0,31}$"
+    );
+    assert_eq!(component["weight"]["type"], "string");
+    assert_eq!(component["weight"]["pattern"], "^-?0[.][0-9]{0,17}[1-9]$");
+    fields(
+        "ResearchBlend",
+        &[
+            "method",
+            "configuration_fingerprint",
+            "combination",
+            "components",
+        ],
+    );
+    fields("BlendSeries", &["boundaries", "samples"]);
+    fields(
+        "BlendComponentAnalysis",
+        &["alias", "weight", "publication", "analysis"],
+    );
+    fields(
+        "StrategyBlendComparison",
+        &[
+            "configuration_fingerprint",
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "entry_point",
+            "all_matched",
+            "differences",
+            "comparisons",
+            "handoff",
+        ],
+    );
+    fields(
+        "BlendHandoff",
+        &["strategy_id", "strategy_revision_fingerprint", "research"],
+    );
     fields("CompareResearch", &["left", "right"]);
     fields(
         "StudyInfo",
@@ -363,24 +427,24 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         "ResearchAnalysis",
         &["method", "publication", "boundaries", "samples"],
     );
-    fields(
-        "SignalSample",
-        &[
-            "role",
-            "start_ns",
-            "end_ns",
-            "signal_count",
-            "missing_signals",
-            "boundary_exclusions",
-            "missing_targets",
-            "adjacent_pairs",
-            "transitions",
-            "autocorrelation",
-            "transition_rate",
-            "spread",
-            "buckets",
-        ],
-    );
+    let mut sample_fields = vec![
+        "role",
+        "start_ns",
+        "end_ns",
+        "signal_count",
+        "missing_signals",
+        "boundary_exclusions",
+        "missing_targets",
+        "adjacent_pairs",
+        "transitions",
+        "autocorrelation",
+        "transition_rate",
+        "spread",
+        "buckets",
+    ];
+    fields("SignalSample", &sample_fields);
+    sample_fields.extend(["complete_pairs", "mean_return", "pearson", "spearman"]);
+    fields("BlendSample", &sample_fields);
     fields(
         "SignalBucket",
         &["level", "signal_count", "complete_pairs", "mean_return"],
@@ -475,7 +539,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             format!("#/components/schemas/{target}")
         );
     }
-    for name in ["ResearchAnalysis", "StudyOutcome"] {
+    for name in ["ResearchAnalysis", "StudyOutcome", "BlendSeries"] {
         let boundaries = &schemas[name]["properties"]["boundaries"];
         assert_eq!(boundaries["items"]["type"], "string");
         assert_eq!(boundaries["maxItems"], 4);
@@ -483,6 +547,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     for (name, field, min, max) in [
         ("ResearchAnalysis", "samples", 2, 2),
         ("SignalSample", "buckets", 5, 5),
+        ("BlendSeries", "samples", 2, 2),
+        ("BlendSample", "buckets", 5, 5),
         ("ResearchCorrelations", "pairs", 1, 28),
         ("StudyOutcome", "samples", 2, 2),
         ("OutcomeSample", "buckets", 5, 5),
@@ -968,6 +1034,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     for (name, field, item) in [
         ("ResearchAnalysis", "publication", "StudyInfo"),
         ("SignalSample", "autocorrelation", "PointView"),
+        ("ResearchBlend", "combination", "BlendSeries"),
+        ("BlendComponentAnalysis", "publication", "StudyInfo"),
+        ("BlendComponentAnalysis", "analysis", "BlendSeries"),
+        ("BlendSample", "autocorrelation", "PointView"),
+        ("BlendSample", "pearson", "PointView"),
+        ("BlendSample", "spearman", "PointView"),
         ("StudyCorrelationSample", "pearson", "PointView"),
         ("StudyCorrelationSample", "spearman", "PointView"),
         ("BacktestPositions", "statistics", "Statistics"),
@@ -1007,6 +1079,17 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     for (name, field, item) in [
         ("ResearchAnalysis", "samples", "SignalSample"),
         ("SignalSample", "buckets", "SignalBucket"),
+        ("BlendSample", "buckets", "SignalBucket"),
+        ("BlendSeries", "samples", "BlendSample"),
+        ("ResearchBlend", "components", "BlendComponentAnalysis"),
+        ("ResearchBlendQuery", "components", "BlendComponent"),
+        ("CompareStrategyBlend", "components", "BlendComponent"),
+        (
+            "StrategyBlendComparison",
+            "comparisons",
+            "StrategyFactorComparison",
+        ),
+        ("BlendHandoff", "research", "ResearchPublication"),
         ("ResearchCorrelationsQuery", "runs", "StudyPublication"),
         ("ResearchCorrelations", "publications", "StudyInfo"),
         ("ResearchCorrelations", "pairs", "StudyCorrelationPair"),
@@ -1048,6 +1131,9 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("ResearchCorrelations", "publications"),
         ("ResearchDecayQuery", "runs"),
         ("ResearchDecay", "horizons"),
+        ("ResearchBlendQuery", "components"),
+        ("CompareStrategyBlend", "components"),
+        ("ResearchBlend", "components"),
         ("BacktestComparisonQuery", "runs"),
         ("BacktestComparisonPage", "series"),
         ("BacktestComparisonRow", "points"),
@@ -1058,6 +1144,10 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     for (nullable, name) in [
         (&filters["market"], "Market"),
+        (
+            &schemas["StrategyBlendComparison"]["properties"]["handoff"],
+            "BlendHandoff",
+        ),
         (
             &schemas["OutcomeSample"]["properties"]["change"],
             "OutcomeChange",
@@ -1082,6 +1172,9 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("PointView", "decimal_value"),
         ("SignalSample", "transition_rate"),
         ("SignalSample", "spread"),
+        ("BlendSample", "mean_return"),
+        ("BlendSample", "transition_rate"),
+        ("BlendSample", "spread"),
         ("StudyCorrelationSample", "start_ns"),
         ("StudyCorrelationSample", "end_ns"),
         ("StudyInterval", "lower"),

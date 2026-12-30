@@ -2,6 +2,14 @@
 use super::*;
 use publication::Signals;
 
+pub(super) enum Method<'a> {
+    Analysis,
+    Correlations,
+    Decay,
+    Compare,
+    Blend(blend::Recipe<'a>),
+}
+
 pub(super) async fn recheck_study(
     subject: &AuthenticatedSubject,
     run: &CommandId,
@@ -22,9 +30,8 @@ pub(super) async fn recheck_study(
 
 pub(super) async fn read(
     settings: &PostgresSettings,
-
     subject: &AuthenticatedSubject,
-    op: &str,
+    method: Method<'_>,
     runs: &[Reference<'_>],
     manager: &MemoryManager,
 ) -> std::result::Result<Value, Value> {
@@ -36,18 +43,19 @@ pub(super) async fn read(
             &r.run,
             r.fingerprint,
             manager,
-            (op == "compare_research").then_some(settings),
+            matches!(method, Method::Compare).then_some(settings),
         )
         .await
         .map_err(read_error)?;
         studies.push(study);
         attempts.push((attempt, hold));
     }
-    let result = match (op, studies.as_slice()) {
-        ("research_analysis", [only]) => analysis(only),
-        ("research_correlations", _) => correlations(&studies),
-        ("research_decay", _) => outcomes::decay(&studies),
-        ("compare_research", [left, right]) => outcomes::compare(left, right),
+    let result = match (method, studies.as_slice()) {
+        (Method::Analysis, [only]) => analysis(only),
+        (Method::Correlations, _) => correlations(&studies),
+        (Method::Decay, _) => outcomes::decay(&studies),
+        (Method::Compare, [left, right]) => outcomes::compare(left, right),
+        (Method::Blend(recipe), _) => recipe.read(settings, subject, &studies).await,
         _ => Err(Error::Invalid),
     }
     .map_err(admission_error)?;
