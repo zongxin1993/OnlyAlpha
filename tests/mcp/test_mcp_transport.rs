@@ -41,13 +41,17 @@ const OBSERVE_TOOLS: &[&str] = &[
     "backtest_receipt",
     "backtest_run",
     "statistics",
+    "backtest_details",
+    "backtest_trades",
+    "backtest_curve",
+    "compare_backtests",
 ];
 
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
     use super::tests::{
-        inspection_example, invalid_inspections, invalid_research, invalid_strategy_queries,
-        reply_once, research_example, strategy_examples,
+        inspection_example, invalid_inspections, invalid_report_queries, invalid_research,
+        invalid_strategy_queries, reply_once, report_examples, research_example, strategy_examples,
     };
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
@@ -127,7 +131,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
         reply_once(&mut host, "inspect_factor", false, &record, &reply)
     );
     assert_eq!(answer, reply);
-    for (_, name, query, reply) in strategy_examples() {
+    for (_, name, query, reply) in strategy_examples().into_iter().chain(report_examples()) {
         let tool = read_tool(name, &query);
         if name == "compare_strategy_research" {
             let research = &tool.input_schema["properties"]["research"];
@@ -140,7 +144,31 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 assert!(required.iter().any(|field| field == key));
             }
         }
-        for invalid in invalid_strategy_queries(&query) {
+        let properties = &tool.input_schema["properties"];
+        if matches!(name, "backtest_trades" | "backtest_curve") {
+            assert_eq!(properties["limit"]["minimum"], 1);
+            assert_eq!(properties["limit"]["maximum"], 128);
+            assert_eq!(
+                properties["cursor"]["pattern"],
+                "^[1-9][0-9]*[.][0-9a-f]{64}$"
+            );
+        }
+        if name == "compare_backtests" {
+            for side in ["left", "right"] {
+                assert_eq!(properties[side]["additionalProperties"], false);
+                let required = properties[side]["required"].as_array().unwrap();
+                assert_eq!(required.len(), 2);
+                for key in ["run_id", "publication_fingerprint"] {
+                    assert!(required.iter().any(|field| field == key));
+                }
+            }
+        }
+        let invalid = if query.get("strategy_id").is_some() {
+            invalid_strategy_queries(&query)
+        } else {
+            invalid_report_queries(&query)
+        };
+        for invalid in invalid {
             assert_eq!(
                 read.result(name, &invalid, true).await,
                 json!({"code":"INVALID"})

@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 25);
+    assert_eq!(paths.len(), 29);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -151,6 +151,30 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "Novelty",
         ),
         ("/v1/research", "admit_research", "Research", "Receipt"),
+        (
+            "/v1/backtests/details",
+            "backtest_details",
+            "BacktestPublication",
+            "BacktestDetails",
+        ),
+        (
+            "/v1/backtests/trades",
+            "backtest_trades",
+            "BacktestTradesQuery",
+            "BacktestTrades",
+        ),
+        (
+            "/v1/backtests/curve",
+            "backtest_curve",
+            "BacktestCurveQuery",
+            "BacktestCurve",
+        ),
+        (
+            "/v1/backtests/compare",
+            "compare_backtests",
+            "CompareBacktests",
+            "BacktestComparison",
+        ),
     ] {
         let post = &paths[path]["post"];
         assert_eq!(post["operationId"], operation);
@@ -323,6 +347,147 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(
             schemas[name]["properties"]["parameters"],
             schemas["Factor"]["properties"]["parameters"]
+        );
+    }
+    fields(
+        "BacktestPublication",
+        &["run_id", "publication_fingerprint"],
+    );
+    fields("CompareBacktests", &["left", "right"]);
+    fields(
+        "BacktestDetails",
+        &[
+            "statistics",
+            "profile",
+            "runtime_generation_fingerprint",
+            "strategy",
+            "strategy_parameters",
+        ],
+    );
+    let detail = &schemas["BacktestDetails"]["properties"];
+    assert_eq!(
+        detail["statistics"]["$ref"],
+        "#/components/schemas/Statistics"
+    );
+    assert_eq!(
+        detail["strategy"]["$ref"],
+        "#/components/schemas/StrategyInspection"
+    );
+    assert_eq!(
+        detail["strategy_parameters"],
+        schemas["Factor"]["properties"]["parameters"]
+    );
+    for side in ["left", "right"] {
+        assert_eq!(
+            schemas["CompareBacktests"]["properties"][side]["$ref"],
+            "#/components/schemas/BacktestPublication"
+        );
+        assert_eq!(
+            schemas["BacktestComparison"]["properties"][side]["$ref"],
+            "#/components/schemas/BacktestDetails"
+        );
+    }
+    for (query, page, row) in [
+        ("BacktestTradesQuery", "BacktestTrades", "BacktestTrade"),
+        ("BacktestCurveQuery", "BacktestCurve", "BacktestCurvePoint"),
+    ] {
+        fields(
+            query,
+            &["run_id", "publication_fingerprint", "limit", "cursor"],
+        );
+        let props = &schemas[query]["properties"];
+        assert_eq!(props["limit"]["minimum"], 1);
+        assert_eq!(props["limit"]["maximum"], 128);
+        assert_eq!(props["cursor"]["pattern"], "^[1-9][0-9]*[.][0-9a-f]{64}$");
+        assert_eq!(props["cursor"]["type"], json!(["string", "null"]));
+        fields(
+            page,
+            &[
+                "run_id",
+                "publication_fingerprint",
+                "attempt_id",
+                "market",
+                "instrument_id",
+                "currency",
+                "total",
+                "offset",
+                "next_cursor",
+                "items",
+            ],
+        );
+        let props = &schemas[page]["properties"];
+        assert_eq!(
+            props["items"]["items"]["$ref"],
+            format!("#/components/schemas/{row}")
+        );
+        for field in ["total", "offset"] {
+            assert_eq!(props[field]["type"], "string");
+        }
+    }
+    fields(
+        "BacktestTrade",
+        &[
+            "sequence",
+            "transaction",
+            "trade_id",
+            "order_id",
+            "side",
+            "quantity",
+            "price",
+            "liquidity_side",
+            "event_ns",
+            "applied_ns",
+            "fees",
+        ],
+    );
+    fields(
+        "BacktestCurvePoint",
+        &[
+            "timestamp_ns",
+            "account_sequence",
+            "execution_prefix",
+            "nav",
+            "high_water_mark",
+            "drawdown",
+        ],
+    );
+    fields(
+        "BacktestComparison",
+        &[
+            "left",
+            "right",
+            "same_inputs",
+            "input_differences",
+            "same_strategy_revision",
+            "changed_strategy_parameters",
+            "changed_factor_bindings",
+            "differences",
+        ],
+    );
+    fields(
+        "BacktestDifferences",
+        &[
+            "final_equity",
+            "net_pnl",
+            "maximum_drawdown",
+            "trade_count",
+            "fees",
+            "funding",
+        ],
+    );
+    for (name, field) in [
+        ("BacktestCurvePoint", "drawdown"),
+        ("BacktestDifferences", "funding"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["type"],
+            json!(["string", "null"])
+        );
+    }
+    for name in ["BacktestTrade", "BacktestDifferences"] {
+        assert_eq!(
+            schemas[name]["properties"]["fees"],
+            schemas["Statistics"]["properties"]["fees"]
         );
     }
 }

@@ -28,6 +28,7 @@ use crate::storage::{
     OriginalPreparation, admission_receipt, insert_command, insert_receipt, read_preparation_record,
 };
 use crate::worker::spot;
+pub(super) use confirm::report_strategy;
 pub(crate) use confirm::{backtest_receipt, verify_backtest_candidate};
 pub(crate) use manual::verify_manual_decision;
 pub(super) use preparation::Supervisors;

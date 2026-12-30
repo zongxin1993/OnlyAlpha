@@ -350,6 +350,88 @@ record!(Statistics {
     #[schema(nullable = false)]
     benchmark:Option<BTreeMap<String,String>>,
 });
+record!(BacktestPublication {
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(BacktestDetails {
+    statistics: Statistics,
+    profile: String,
+    runtime_generation_fingerprint: String,
+    strategy: StrategyInspection,
+    strategy_parameters: BTreeMap<String, Parameter>,
+});
+record!(BacktestTrade {
+    sequence: String,
+    transaction: String,
+    trade_id: String,
+    order_id: String,
+    side: String,
+    quantity: String,
+    price: String,
+    liquidity_side: String,
+    event_ns: String,
+    applied_ns: String,
+    fees: BTreeMap<String, String>,
+});
+record!(BacktestCurvePoint {
+    timestamp_ns: String,
+    account_sequence: String,
+    execution_prefix: String,
+    nav: String,
+    high_water_mark: String,
+    drawdown: Option<String>,
+});
+macro_rules! report_page {
+    ($query:ident, $page:ident, $row:ident) => {
+        record!($query {
+            run_id: String,
+            publication_fingerprint: String,
+            #[schema(minimum = 1, maximum = 128)]
+            limit: u32,
+            /// 首次显式传 null。后续原样传回该发布、查询和页长对应的 next_cursor。
+            #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+            cursor: Option<String>,
+        });
+        record!($page {
+            run_id: String,
+            publication_fingerprint: String,
+            attempt_id: String,
+            market: Market,
+            instrument_id: String,
+            currency: String,
+            total: String,
+            offset: String,
+            next_cursor: Option<String>,
+            items: Vec<$row>,
+        });
+    };
+}
+report_page!(BacktestTradesQuery, BacktestTrades, BacktestTrade);
+report_page!(BacktestCurveQuery, BacktestCurve, BacktestCurvePoint);
+record!(CompareBacktests {
+    left: BacktestPublication,
+    right: BacktestPublication,
+});
+record!(BacktestDifferences {
+    final_equity: String,
+    net_pnl: String,
+    maximum_drawdown: String,
+    trade_count: String,
+    fees: BTreeMap<String, String>,
+    funding: Option<String>,
+});
+record!(BacktestComparison {
+    left: BacktestDetails,
+    right: BacktestDetails,
+    same_inputs: bool,
+    input_differences: Vec<String>,
+    same_strategy_revision: bool,
+    changed_strategy_parameters: Vec<String>,
+    changed_factor_bindings: Vec<String>,
+    /// 仅同输入时提供，按右侧减左侧计算。
+    differences: Option<BacktestDifferences>,
+});
 
 fn ns(raw: &str) -> Result<i64, Fault> {
     raw.parse::<i64>()
@@ -377,6 +459,21 @@ fn parameters(p: BTreeMap<String, Parameter>) -> Result<Value, Fault> {
 pub(super) trait Input: serde::de::DeserializeOwned + Serialize {
     fn record(self) -> Result<Value, Fault>;
 }
+macro_rules! report_input {
+    ($query:ident, $op:literal) => {
+        impl Input for $query {
+            fn record(self) -> Result<Value, Fault> {
+                let body = json!(self);
+                crate::admission::validate_report_query($op, &body).map_err(|_| Fault::INVALID)?;
+                Ok(body)
+            }
+        }
+    };
+}
+report_input!(BacktestPublication, "backtest_details");
+report_input!(BacktestTradesQuery, "backtest_trades");
+report_input!(BacktestCurveQuery, "backtest_curve");
+report_input!(CompareBacktests, "compare_backtests");
 impl Input for DirectoryQuery {
     fn record(self) -> Result<Value, Fault> {
         crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())

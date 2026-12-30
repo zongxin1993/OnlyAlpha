@@ -150,6 +150,61 @@ pub(crate) async fn read_statistics(
     fingerprint: &str,
     manager: &MemoryManager,
 ) -> Result<(Value, MemoryReservation)> {
+    let report = read_backtest(subject, run, fingerprint, manager).await?;
+    Ok((report.statistics, report.reservation))
+}
+
+// 只能由固定发布的完整冷读构造。持有预留直到所需的业务字段已从原件提取完毕。
+pub(crate) struct BacktestRead {
+    pub(crate) statistics: Value,
+    pub(crate) binding: Value,
+    members: Vec<super::Member>,
+    reservation: MemoryReservation,
+}
+
+impl BacktestRead {
+    pub(crate) fn rows(&self, trades: bool, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
+        super::pages::rows(&self.members, &self.statistics, trades, range)
+    }
+
+    pub(crate) fn dataset(&self) -> Result<String> {
+        dataset_pin(&self.members, &self.statistics)
+    }
+}
+
+// 只从已完整复核的成员借用片段。分钟 dataset 还绑定市场规则和永续参考行情的全部封印。
+// 整份 input_fingerprint 含 Run 和策略身份，不能作为跨 Run 的行情比较键。
+pub(super) fn dataset_pin(members: &[super::Member], statistics: &Value) -> Result<String> {
+    let evidence = super::fields(super::content(members, "causal_evidence")?, 5)?;
+    let body = super::required(&evidence, "body")?;
+    let digest = if statistics.get("profile").is_some() {
+        let cause = super::fields(body, 3)?;
+        let input = onlyalpha_json::record_fields(super::required(&cause, "input")?, 32)
+            .map_err(|_| Error::Integrity)?;
+        let binding = super::parse(super::required(&input, "binding")?)?;
+        if binding["strategy_revision"] != statistics["strategy_revision_fingerprint"]
+            || binding["release"] != statistics["release_manifest_fingerprint"]
+        {
+            return Err(Error::Integrity);
+        }
+        binding["dataset"].clone()
+    } else {
+        let proof = super::fields(body, 8)?;
+        super::parse(super::required(&proof, "run")?)?["input_pin"].clone()
+    };
+    digest
+        .as_str()
+        .filter(|v| pin(v))
+        .map(str::to_owned)
+        .ok_or(Error::Integrity)
+}
+
+pub(crate) async fn read_backtest(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<BacktestRead> {
     let (published, _, reservation) = pinned(
         subject,
         RunCommandKind::Backtest,
@@ -169,7 +224,12 @@ pub(crate) async fn read_statistics(
         result["funding"] = "NOT_APPLICABLE".into();
         result["margin"] = "NOT_APPLICABLE".into();
     }
-    Ok((result, reservation))
+    Ok(BacktestRead {
+        statistics: result,
+        binding: published.binding,
+        members: published.members,
+        reservation,
+    })
 }
 
 async fn pinned(
@@ -245,6 +305,34 @@ mod tests {
 
     const RUN: &str = "0458000f-9248-4bfd-8bfb-96e2c7e9dc36";
     const ATTEMPT: &str = "634293c9-1b31-4466-b567-319b4de067b4";
+
+    #[test]
+    fn comparison_uses_the_replayed_dataset_not_the_run_or_definition() {
+        let dataset = "b".repeat(64);
+        let revision = "a".repeat(64);
+        let release = "c".repeat(64);
+        let member = |body: &Value| super::super::Member {
+            key: "causal_evidence".into(),
+            descriptor: String::new(),
+            content: json!({"body":body,"join":{},"binding":{},"members":[],"axis":{}}).to_string(),
+        };
+        let mut stats = json!({"profile":crate::runtime_generation::MINUTE_USDM_PROFILE,
+            "strategy_revision_fingerprint":revision,"release_manifest_fingerprint":release});
+        let original = member(
+            &json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{},
+            "input":{"binding":{"release":release,"strategy_revision":revision,"dataset":dataset}}}),
+        );
+        let members = [original];
+        assert_eq!(dataset_pin(&members, &stats).unwrap(), dataset);
+        stats["strategy_revision_fingerprint"] = json!("d".repeat(64));
+        assert_eq!(dataset_pin(&members, &stats), Err(Error::Integrity));
+        let next = member(
+            &json!({"run":{"input_pin":dataset},"execution_binding":{},"account_checkpoint":{},
+            "protocol":{},"source":{},"baseline":{},"protocol_records":[],"equity_points":[]}),
+        );
+        assert_eq!(dataset_pin(&[next], &json!({})).unwrap(), dataset);
+        assert_eq!(dataset_pin(&[], &stats), Err(Error::MissingEvidence));
+    }
 
     #[tokio::test]
     async fn invalid_member_requests_fail_before_reserving_or_opening_a_session() {

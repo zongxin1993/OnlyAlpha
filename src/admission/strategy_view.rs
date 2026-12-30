@@ -99,7 +99,7 @@ impl Link {
 pub(super) struct View {
     pub(super) entry: String,
     parent: Value,
-    definition: String,
+    definition: onlyalpha_strategy::definition::StrategyDefinition,
     factors: BTreeMap<String, Link>,
 }
 
@@ -120,8 +120,43 @@ impl View {
             .map(|(alias, link)| link.detail(alias))
             .collect::<Vec<_>>();
         json!({"strategy_id":input["strategy_id"],"strategy_revision_fingerprint":input["strategy_revision_fingerprint"],
-            "parent_revision_fingerprint":self.parent,"definition_fingerprint":self.definition,
+            "parent_revision_fingerprint":self.parent,"definition_fingerprint":self.definition.fingerprint(),
             "entry_point":self.entry,"factors":factors})
+    }
+
+    pub(super) fn backtest_detail(&self, origin: &Value, spec: &Value) -> Result<Value> {
+        use crate::runtime_generation::{
+            BACKTEST_PROFILE, MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE,
+        };
+        use onlyalpha_strategy::callback::{StrategyParameter, canonical_decimal};
+
+        let params = self.definition.params();
+        let compatible = matches!(
+            (spec["profile"].as_str(), self.entry.as_str(), params.len()),
+            (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
+                | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
+                | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
+                | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MINUTE_ENTRY, 5)
+        );
+        if !compatible
+            || spec["strategy_revision"] != origin["strategy_revision_fingerprint"]
+            || spec["strategy_fingerprint"] != self.definition.fingerprint()
+        {
+            return Err(Error::Corrupt);
+        }
+        // 纳秒整数和数量、限价均以规范字符串传输，保留原定义的参数类型。
+        let mut parameters = json!({});
+        for (name, value) in params {
+            parameters[name] = match value {
+                StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
+                StrategyParameter::Decimal(n) => {
+                    json!({"decimal":canonical_decimal(n).ok_or(Error::Corrupt)?})
+                }
+            };
+        }
+        Ok(json!({"profile":spec["profile"],
+            "runtime_generation_fingerprint":spec["runtime_generation_fingerprint"],
+            "strategy":self.detail(origin),"strategy_parameters":parameters}))
     }
 
     fn check_aliases(&self, refs: &BTreeMap<&str, Reference<'_>>) -> Result<()> {
@@ -215,7 +250,7 @@ pub(super) fn resolve(
     Ok(View {
         entry: entry.to_owned(),
         parent: revision["parent_revision_fingerprint"].clone(),
-        definition: definition.fingerprint().to_owned(),
+        definition,
         factors,
     })
 }
@@ -462,11 +497,11 @@ pub(super) mod tests {
                     (quantity.into(), decimal("0.003")),
                     (
                         "open_at_ns".into(),
-                        StrategyParameter::Integer(60_000_000_000),
+                        StrategyParameter::Integer(1_700_000_040_000_000_000),
                     ),
                     (
                         "close_at_ns".into(),
-                        StrategyParameter::Integer(120_000_000_000),
+                        StrategyParameter::Integer(1_700_000_100_000_000_000),
                     ),
                     ("buy_limit".into(), decimal("59900")),
                     ("sell_limit".into(), decimal("59000")),
@@ -498,6 +533,25 @@ pub(super) mod tests {
             let mut refs = references(&query).unwrap();
             view.check_aliases(&refs).unwrap();
             let details = view.detail(&query);
+            let profile = if entry == strategy::SPOT_MINUTE_ENTRY {
+                crate::runtime_generation::MINUTE_SPOT_PROFILE
+            } else {
+                crate::runtime_generation::MINUTE_USDM_PROFILE
+            };
+            let spec = json!({"profile":profile,"runtime_generation_fingerprint":"1".repeat(64),
+                "strategy_revision":query["strategy_revision_fingerprint"],
+                "strategy_fingerprint":definition.fingerprint()});
+            let report = view.backtest_detail(&query, &spec).unwrap();
+            assert_eq!(report["strategy"], details);
+            assert_eq!(
+                report["strategy_parameters"],
+                json!({
+                    (quantity):{"decimal":"0.003"},
+                    "open_at_ns":{"integer":"1700000040000000000"},
+                    "close_at_ns":{"integer":"1700000100000000000"},
+                    "buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59000"}
+                })
+            );
             assert!(details["parent_revision_fingerprint"].is_null());
             assert_eq!(details["factors"][0]["effective_parameters_json"], "{}");
             assert_eq!(details["factors"][0]["warmup_rows"], 0);
@@ -526,12 +580,58 @@ pub(super) mod tests {
         let view = resolve(&subject, &revision, factors).unwrap();
         assert_eq!(view.factors["fast"].preview.warmup_rows, 1);
         assert_eq!(view.factors["slow"].preview.warmup_rows, 2);
+        let spec = json!({"profile":crate::runtime_generation::BACKTEST_PROFILE,
+            "runtime_generation_fingerprint":"1".repeat(64),"strategy_revision":input()["strategy_revision_fingerprint"],
+            "strategy_fingerprint":view.definition.fingerprint()});
+        let report = view.backtest_detail(&input(), &spec).unwrap();
+        assert_eq!(
+            report["strategy_parameters"],
+            json!({"target_quantity":{"decimal":"0.003"}})
+        );
         // 相同周期和正确的绑定摘要也不能把参数化资产降为纯文本。
         let (subject, revision, factors) = mean_fixture(sma_bindings([2, 3]), false);
         assert!(matches!(
             resolve(&subject, &revision, factors),
             Err(Error::Corrupt)
         ));
+    }
+
+    #[test]
+    fn backtest_detail_separates_strategy_revision_definition_and_trade_parameters() {
+        let (subject, record, factors) = strategy_fixture();
+        let view = resolve(&subject, &record, factors).unwrap();
+        let origin = input();
+        let spec = json!({"profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,
+            "runtime_generation_fingerprint":"1".repeat(64),
+            "strategy_revision":origin["strategy_revision_fingerprint"],
+            "strategy_fingerprint":view.definition.fingerprint()});
+        let report = view.backtest_detail(&origin, &spec).unwrap();
+        assert_eq!(
+            report,
+            json!({
+                "profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,
+                "runtime_generation_fingerprint":"1".repeat(64),
+                "strategy":view.detail(&origin),
+                "strategy_parameters":{"target_quantity":{"decimal":"0.003"},
+                    "buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59000"}}
+            })
+        );
+        for (key, value) in [
+            ("strategy_revision", spec["strategy_fingerprint"].clone()),
+            ("strategy_fingerprint", spec["strategy_revision"].clone()),
+            (
+                "profile",
+                json!(crate::runtime_generation::MINUTE_USDM_PROFILE),
+            ),
+            (
+                "profile",
+                json!(crate::runtime_generation::BACKTEST_PROFILE),
+            ),
+        ] {
+            let mut changed = spec.clone();
+            changed[key] = value;
+            assert_eq!(view.backtest_detail(&origin, &changed), Err(Error::Corrupt));
+        }
     }
 
     #[test]

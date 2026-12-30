@@ -351,6 +351,8 @@ pub(crate) fn minute_roundtrip(mut input: Value, metadata: &Value, result: Value
     let source = &input["minute"]["dataset"]["selection"];
     let plan = admission::backtest_result_plan(source).unwrap();
     input["binding"] = crate::worker::minute::binding(metadata, &input);
+    let dataset = hash(&input["minute"]["dataset"]);
+    let revision = input["strategy_revision"].clone();
     let release = &input["release"];
     let binding = json!({"kind":"BACKTEST","result_plan":plan,"scope":{"run_id":metadata["run_id"]},
         "runtime_generation":metadata["generation"],"profile":metadata["profile"],"market":release["market"],
@@ -385,5 +387,13 @@ pub(crate) fn minute_roundtrip(mut input: Value, metadata: &Value, result: Value
             .map(|m| (&m.key, m.content.len()))
             .collect::<Vec<_>>()
     );
+    let mut sample = stats.clone().unwrap();
+    sample["strategy_revision_fingerprint"] = revision;
+    sample["release_manifest_fingerprint"] = binding["release_manifest_fingerprint"].clone();
+    assert_eq!(
+        query::dataset_pin(&prepared.members, &sample).unwrap(),
+        dataset
+    );
+
     stats.unwrap()
 }

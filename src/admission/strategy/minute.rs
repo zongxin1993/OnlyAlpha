@@ -198,6 +198,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum SpotSample<'a> {
         Csv(&'a str),
+        OfficialThreeDays,
         OfficialFiveDays,
         Rising,
         FourthMidnight,
@@ -240,6 +241,16 @@ mod tests {
             SingleInstrumentReplay::new_for_window(source, bars, &clock(0), &clock(count)).unwrap()
         };
         let (mut lines, raw): (_, &[u8]) = match sample {
+            SpotSample::OfficialThreeDays => {
+                let days =
+                    crate::worker::minute::calculation::official_history::research_days(false);
+                assert_eq!(days.len(), 3);
+                assert!(days.iter().all(|rows| rows.len() == 1440));
+                return window(
+                    days.into_iter().flatten().collect(),
+                    b"binance-spot-2026-12-03-05",
+                );
+            }
             SpotSample::OfficialFiveDays => {
                 let bars = crate::worker::minute::calculation::official_history::spot();
                 return window(bars, b"binance-spot-2026-12-01-05");
@@ -913,6 +924,115 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_spot_reports_compare_frozen_quantities() {
+        use crate::{
+            admission::strategy_view,
+            worker::minute::{calculation, retained},
+        };
+        use onlyalpha_domain::execution_history::{economic_page_rows, record_digest};
+
+        // 三日官方归档共用同一份行情和 SMA5/20。模拟作者、安装目录、分钟时钟和零手续费。
+        let (mut request, dataset) =
+            mean_sample(4320, "59900", "59000", SpotSample::OfficialThreeDays);
+        let (subject, fixture, publications) = strategy_view::tests::strategy_fixture();
+        let mut parent = Value::Null;
+        let mut previous_draft = Value::Null;
+        let mut execute = |run: &str, save: &str, quantity: &str| {
+            request["run_id"] = json!(run);
+            request["definition"]["params"]["target_quantity"]["decimal"] = json!(quantity);
+            let input = json!({"strategy_id":"private.strategy.three_days","command_id":save,
+                "expected_revision_fingerprint":parent,"expected_draft_fingerprint":previous_draft,
+                "callback":{"schema_version":2,"interface_version":CALLBACK_WIT_VERSION,
+                    "entry_point":MOVING_AVERAGE_ENTRY,"executable_sha256":request["artifact"],
+                    "catalog_generation_fingerprint":sha256_hex(b"controlled-catalog"),
+                    "definition":request["definition"],
+                    "factor_publications":fixture["callback"]["factor_publications"]}});
+            validate_request(SAVE, &input).unwrap();
+            let saved = draft(&subject, &input);
+            let draft_id = canonical(&saved).unwrap().1;
+            let frozen = revision(&saved, &draft_id);
+            let view = strategy_view::resolve(&subject, &frozen, publications.clone()).unwrap();
+            let definition = callback_definition(&frozen["callback"]).unwrap();
+            previous_draft = json!(draft_id);
+            parent = json!(canonical(&frozen).unwrap().1);
+            request["model"] = calculation::run_model(
+                MINUTE_SPOT_PROFILE,
+                &dataset["source_rules"],
+                &request["definition"],
+                Some(&json!("2500.25")),
+                request["start_ns"].as_i64().unwrap(),
+                request["end_ns"].as_i64().unwrap(),
+            )
+            .unwrap();
+            let result = calculation::compute(&request).unwrap();
+            assert_eq!(
+                result["causal_evidence"]["definition"],
+                definition.to_record()
+            );
+            let facts = &result["execution_facts"];
+            let count = facts["spot_checkpoint"]["body"]["applied"]["count"]
+                .as_u64()
+                .unwrap();
+            let mut fills = 0usize;
+            for row in economic_page_rows(&facts["inputs"], count as usize).unwrap() {
+                let event = row.unwrap();
+                if event["op"] == "FILL" {
+                    let fill = &event["broker_record"]["payload"]["fill"];
+                    assert_eq!(fill["quantity"]["value"], format!("{quantity}00"));
+                    assert_eq!(fill["price"]["value"], ["59900.00", "59000.00"][fills % 2]);
+                    fills += 1;
+                }
+            }
+            assert_eq!(fills, 15);
+            if quantity == "0.003" {
+                crate::publication::check_minute_report(&result, false, 3);
+            }
+
+            let mut submitted = submitted_window(&request, &dataset);
+            submitted["strategy_revision"] = parent.clone();
+            let (metadata, _) = retained(&submitted).unwrap();
+            let manifest = submitted["release"]["release_manifest_fingerprint"].clone();
+            let dataset_id = record_digest(&submitted["minute"]["dataset"]);
+            let mut stats = crate::publication::minute_roundtrip(submitted, &metadata, result);
+            assert_eq!(stats["bar_count"], "4320");
+            assert_eq!(stats["trade_count"], "15");
+            assert_eq!(stats["closed_cycles"], "7");
+            assert_eq!(stats["fees"]["USDT"], "0.00000000");
+            stats["run_id"] = metadata["run_id"].clone();
+            stats["strategy_revision_fingerprint"] = parent.clone();
+            stats["release_manifest_fingerprint"] = manifest;
+            stats["market_data_revision_fingerprint"] = metadata["bar_revision"].clone();
+            stats["instrument_id"] = dataset["selection"]["instrument_id"].clone();
+            for key in ["start_ns", "end_ns"] {
+                stats[key] = json!(metadata[key].as_i64().unwrap().to_string());
+            }
+            let origin =
+                json!({"strategy_id":frozen["strategy_id"],"strategy_revision_fingerprint":parent});
+            let spec = json!({"profile":MINUTE_SPOT_PROFILE,"strategy_revision":parent,
+                "strategy_fingerprint":definition.fingerprint(),"runtime_generation_fingerprint":metadata["generation"]});
+            let mut detail = view.backtest_detail(&origin, &spec).unwrap();
+            detail["statistics"] = stats;
+            (detail, dataset_id)
+        };
+        let left = execute(
+            "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+            "9a8a8431-4c6c-4d48-9d51-e881a58ec448",
+            "0.003",
+        );
+        let right = execute(
+            "acf6781d-409a-47ea-85cb-465adfb378e2",
+            "016ac604-b7e6-4d1f-95dc-f8d01f1b41b2",
+            "0.004",
+        );
+        // 七轮价差各亏 900 × 数量，末笔 59900 买入后按 43078.71 估值。
+        assert_eq!(left.0["statistics"]["final_cash"], "2301.65000000");
+        assert_eq!(left.0["statistics"]["final_equity"], "2430.88613000");
+        assert_eq!(right.0["statistics"]["final_cash"], "2235.45000000");
+        assert_eq!(right.0["statistics"]["final_equity"], "2407.76484000");
+        crate::admission::check_strategy_comparison(left, right);
+    }
+
+    #[test]
     fn official_spot_five_days_keeps_unfilled_sell_across_fourth_midnight() {
         use crate::worker::minute::{calculation, pages, retained};
         use onlyalpha_domain::execution_history::economic_page_rows;
@@ -1188,6 +1308,13 @@ mod tests {
                 "59470.01".to_owned(),
                 "btc-csv-controlled",
             ),
+            SpotSample::OfficialThreeDays => (
+                START + 2880 * MINUTE,
+                "BTCUSDT.BINANCE",
+                "59900",
+                "59000".to_owned(),
+                "btc-spot-2026-12-03-05-controlled",
+            ),
             SpotSample::OfficialFiveDays => (
                 START,
                 "BTCUSDT.BINANCE",
@@ -1309,7 +1436,9 @@ mod tests {
         );
         let bars_fingerprint = digest(&bars);
         let pin = match sample {
-            SpotSample::OfficialFiveDays => bars_fingerprint.clone(),
+            SpotSample::OfficialThreeDays | SpotSample::OfficialFiveDays => {
+                bars_fingerprint.clone()
+            }
             SpotSample::Csv(csv) => sha256_hex(csv.as_bytes()),
             SpotSample::Rising => sha256_hex(b"mock-range"),
             SpotSample::FourthMidnight => sha256_hex(b"simulated-fourth-midnight"),

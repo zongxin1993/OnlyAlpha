@@ -147,6 +147,122 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
     invalid
 }
 
+// 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 4] {
+    let pin = "a".repeat(64);
+    let cursor = format!("1.{}", "b".repeat(64));
+    let publication = json!({"run_id":ID,"publication_fingerprint":pin});
+    let [(_, _, _, strategy), _] = strategy_examples();
+    let mut statistics = json!({"schema_version":1,"run_id":ID,"attempt_id":PREP,"publication_fingerprint":pin,
+            "specification_fingerprint":"c".repeat(64),"strategy_revision_fingerprint":strategy["strategy_revision_fingerprint"],
+            "market_data_revision_fingerprint":"e".repeat(64),"release_manifest_fingerprint":"f".repeat(64),
+            "market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE","profile":"BTC_SPOT_MINUTE_BACKTEST_V1",
+            "start_ns":"1796083200000000000","end_ns":"1796169600000000000","bar_count":"1440","currency":"USDT",
+            "trade_count":"1","initial_cash":"1000.00000000","initial_equity":"1000.00000000",
+            "final_cash":"820.30000000","final_equity":"1000.00000000","net_pnl":"0.00000000",
+            "maximum_drawdown":"0.00000000","fees":{"USDT":"0.00000000"},"funding":"NOT_APPLICABLE",
+            "margin":"NOT_APPLICABLE","closed_cycles":"0"});
+    statistics["benchmark"] = json!({"kind":"ANALYTICAL_ESTIMATE",
+                "quantity":"0.00200","entry_price":"59900.00","initial_cash":"1000.00000000",
+                "opening_fee":"0.00000000","funding":"NOT_APPLICABLE","valuation_kind":"CLOSE",
+                "valuation_price":"59900.00","final_cash":"880.20000000","final_equity":"1000.00000000"});
+    let details = json!({
+        "profile":"BTC_SPOT_MINUTE_BACKTEST_V1","runtime_generation_fingerprint":"d".repeat(64),
+        "strategy":strategy,"strategy_parameters":{"target_quantity":{"decimal":"0.003"},
+            "buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59000"}},
+        "statistics":statistics
+    });
+    let page = json!({"run_id":ID,"publication_fingerprint":pin,"attempt_id":PREP,
+        "market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE","currency":"USDT"});
+    let mut trades = page.clone();
+    trades["total"] = json!("1");
+    trades["offset"] = json!("0");
+    trades["next_cursor"] = Value::Null;
+    trades["items"] = json!([{"sequence":"1","transaction":"25","trade_id":"T1","order_id":"O1",
+        "side":"BUY","quantity":"0.00300","price":"59900.00","liquidity_side":"MAKER",
+        "event_ns":"1796085000000000000","applied_ns":"1796085000000000001","fees":{"USDT":"0.00000000"}}]);
+    let mut curve = page;
+    curve["total"] = json!("1440");
+    curve["offset"] = json!("1");
+    curve["next_cursor"] = json!(format!("2.{}", "c".repeat(64)));
+    curve["items"] = json!([{"timestamp_ns":"1796083320000000000","account_sequence":"2",
+        "execution_prefix":"2","nav":"1000.00000000","high_water_mark":"1000.00000000","drawdown":null}]);
+    let compare = json!({"left":publication,"right":publication});
+    let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
+        "same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
+            "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
+    [
+        (
+            "backtests/details",
+            "backtest_details",
+            publication,
+            details,
+        ),
+        (
+            "backtests/trades",
+            "backtest_trades",
+            json!({"run_id":ID,"publication_fingerprint":pin,"limit":128,"cursor":null}),
+            trades,
+        ),
+        (
+            "backtests/curve",
+            "backtest_curve",
+            json!({"run_id":ID,"publication_fingerprint":pin,"limit":1,"cursor":cursor}),
+            curve,
+        ),
+        (
+            "backtests/compare",
+            "compare_backtests",
+            compare,
+            comparison,
+        ),
+    ]
+}
+
+pub(super) fn invalid_report_queries(wire: &Value) -> Vec<Value> {
+    let mut invalid = Vec::new();
+    for key in wire.as_object().unwrap().keys() {
+        let mut missing = wire.clone();
+        missing.as_object_mut().unwrap().remove(key);
+        invalid.push(missing);
+    }
+    let mut extra = wire.clone();
+    extra["owner"] = json!("writer");
+    invalid.push(extra);
+    for (key, value) in [
+        ("run_id", json!("invalid")),
+        ("publication_fingerprint", json!("A".repeat(64))),
+    ] {
+        let mut body = wire.clone();
+        if wire.get("left").is_some() {
+            body["right"][key] = value;
+        } else {
+            body[key] = value;
+        }
+        invalid.push(body);
+    }
+    if wire.get("left").is_some() {
+        let mut body = wire.clone();
+        body["left"]["owner"] = json!("writer");
+        invalid.push(body);
+    }
+    if wire.get("cursor").is_some() {
+        for (key, value) in [
+            ("limit", json!(0)),
+            ("limit", json!(129)),
+            ("cursor", json!(format!("0.{}", "b".repeat(64)))),
+            ("cursor", json!(format!("01.{}", "b".repeat(64)))),
+            ("cursor", json!(format!("1.{}", "B".repeat(64)))),
+        ] {
+            let mut body = wire.clone();
+            body[key] = value;
+            invalid.push(body);
+        }
+    }
+    invalid
+}
+
 pub(super) fn research_example() -> (Value, Value, Value) {
     let start = 1_796_083_200_000_000_000_i64;
     let minute = 60_000_000_000_i64;
@@ -228,8 +344,43 @@ pub(super) async fn reply_once(
     assert!(call.reply.send(payload(reply.clone(), None)).is_ok());
 }
 
+fn check_report_responses() {
+    use crate::http::decode;
+    let [
+        (_, _, _, mut detail),
+        (_, _, _, mut trades),
+        (_, _, _, mut curve),
+        (_, _, _, mut comparison),
+    ] = report_examples();
+    assert!(decode::<BacktestDetails>(&detail).is_ok());
+    detail["strategy"]["factors"][0]["source_text"] = json!("private");
+    assert!(decode::<BacktestDetails>(&detail).is_err());
+    assert!(decode::<BacktestTrades>(&trades).is_ok());
+    trades["items"][0]["event_ns"] = json!(1_796_085_000_000_000_000_i64);
+    assert!(decode::<BacktestTrades>(&trades).is_err());
+    trades["items"] = json!([]);
+    trades["total"] = json!("0");
+    assert!(decode::<BacktestTrades>(&trades).is_ok());
+    assert!(decode::<BacktestCurve>(&curve).is_ok());
+    curve["items"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("drawdown");
+    assert!(decode::<BacktestCurve>(&curve).is_err());
+    assert!(decode::<BacktestComparison>(&comparison).is_ok());
+    comparison["differences"]["fees"]["USDT"] = json!(0);
+    assert!(decode::<BacktestComparison>(&comparison).is_err());
+    comparison["same_inputs"] = json!(false);
+    comparison["input_differences"] = json!(["initial_cash"]);
+    comparison["differences"] = Value::Null;
+    assert!(decode::<BacktestComparison>(&comparison).is_ok());
+    comparison.as_object_mut().unwrap().remove("differences");
+    assert!(decode::<BacktestComparison>(&comparison).is_err());
+}
+
 #[test]
 fn strict_grants_and_exact_protocol_values() {
+    check_report_responses();
     let mut duplicate = config();
     duplicate[1]["token_sha256"] = duplicate[0]["token_sha256"].clone();
     assert!(grants(&duplicate.to_string()).is_err());
@@ -603,6 +754,12 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             reject(send(path, READ, &invalid), 400, "INVALID").await;
         }
     }
+    let reports = report_examples();
+    for (path, _, wire, _) in &reports {
+        for invalid in invalid_report_queries(wire) {
+            reject(send(path, READ, &invalid), 400, "INVALID").await;
+        }
+    }
     for invalid in invalid_inspections(&inspection.0) {
         reject(send("factors/inspect", READ, &invalid), 400, "INVALID").await;
     }
@@ -626,8 +783,12 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         ("research/preparations", "prepare_research", WRITE, research),
     ]
     .into_iter()
-    .chain(strategies.map(|(path, op, wire, reply)| (path, op, READ, (wire.clone(), wire, reply))))
-    {
+    .chain(
+        strategies
+            .into_iter()
+            .chain(reports)
+            .map(|(path, op, wire, reply)| (path, op, READ, (wire.clone(), wire, reply))),
+    ) {
         let (response, ()) = tokio::join!(
             send(path, token, &wire).send(),
             reply_once(&mut host, op, token == WRITE, &record, &reply)
@@ -636,7 +797,11 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()["cache-control"], "no-store");
         assert_eq!(
-            parse_record(&response.bytes().await.unwrap(), 4096).unwrap(),
+            parse_record(
+                &response.bytes().await.unwrap(),
+                onlyalpha_json::compact_len(&reply)
+            )
+            .unwrap(),
             reply
         );
     }

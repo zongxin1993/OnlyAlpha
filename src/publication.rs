@@ -8,6 +8,9 @@ use onlyalpha_wasm_host::is_valid_sha256_hex as pin;
 use std::collections::BTreeMap;
 
 mod minute;
+#[cfg(test)]
+pub(crate) use minute::check_minute_report;
+mod pages;
 mod payload;
 pub(crate) use payload::Payload;
 mod research;
@@ -19,8 +22,8 @@ mod query;
 pub(crate) use query::comparison_identity;
 mod reader;
 pub(crate) use query::{
-    ResearchComparison, charge_report, read_member, read_statistics, report_frame, report_manager,
-    research_comparison, reserve_report, snapshot,
+    ResearchComparison, charge_report, read_backtest, read_member, read_statistics, report_frame,
+    report_manager, research_comparison, reserve_report, snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]

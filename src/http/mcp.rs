@@ -188,6 +188,22 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             statistics::CONTRACT,
             "按固定发布读取现货或线性永续回测统计。",
         ),
+        (
+            backtest_details::CONTRACT,
+            "按 Run 和发布指纹查回测统计、执行模型、策略修订、参数及绑定因子。",
+        ),
+        (
+            backtest_trades::CONTRACT,
+            "按固定发布分页读取回测成交和分币种费用。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            backtest_curve::CONTRACT,
+            "按固定发布分页读取收盘净值、高水位和回撤。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            compare_backtests::CONTRACT,
+            "比较两份固定回测发布的输入、策略参数和因子绑定。仅输入相同时提供右侧减左侧的结果差额。",
+        ),
     ]
     .into_iter()
     .map(|(contract, description)| {

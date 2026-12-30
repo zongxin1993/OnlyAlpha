@@ -18,6 +18,15 @@ struct Reservation {
 }
 
 impl Reservation {
+    fn confirmed(row: &OriginalPreparation, binding: &Value) -> Result<Self> {
+        ensure(row.state == "READY" && row.phase == "CONFIRMED" && row.revision == 6)?;
+        let expected = Self::new(&row.accepted, &row.outputs)?;
+        ensure(
+            *binding == expected.binding && row.outputs["confirmation"] == expected.confirmation,
+        )?;
+        Ok(expected)
+    }
+
     fn new(a: &Value, o: &Value) -> Result<Self> {
         let future = command(&a["input"]["backtest_command_id"])?;
         let run = backtest_run_id(&future);
@@ -165,6 +174,75 @@ pub(super) fn expected_confirmation(row: &OriginalPreparation) -> Result<Value> 
     Ok(Reservation::new(&row.accepted, &row.outputs)?.confirmation)
 }
 
+// 结果已按 Run 和发布指纹完成四成员复核。再用原准备重建规格，取回被规格摘要
+// 约束的策略修订与定义。下一开盘的冻结绑定和统计没有独立的 profile 字段。
+fn report_specification(
+    row: &OriginalPreparation,
+    binding: &Value,
+    stats: &Value,
+) -> Result<Value> {
+    if row.outputs.get("confirmation").is_none()
+        || row.accepted["input"]["origin"]["kind"] != "MANUAL_STRATEGY"
+    {
+        return Err(Error::MissingEvidence);
+    }
+    let spec = Reservation::confirmed(row, binding)?.specification;
+    let source = &spec["source"];
+    let (start, end) = preparation::sample_window(source)?;
+    let [start_ns, end_ns, bars] =
+        [start, end, (end - start) / preparation::MINUTE_NS].map(|n| n.to_string());
+    ensure(
+        stats["schema_version"] == 1
+            && stats["run_id"] == binding["scope"]["run_id"]
+            && stats["specification_fingerprint"] == binding["specification_fingerprint"]
+            && stats["strategy_revision_fingerprint"] == spec["strategy_revision"]
+            && stats["release_manifest_fingerprint"] == spec["release_manifest_fingerprint"]
+            && stats["market_data_revision_fingerprint"]
+                == crate::market_source::replay_revision(source)?
+            && stats["instrument_id"] == source["instrument_id"]
+            && stats["start_ns"] == start_ns
+            && stats["end_ns"] == end_ns
+            && stats["bar_count"] == bars
+            && stats.get("profile") == binding.get("profile")
+            && if spec["profile"] == crate::runtime_generation::BACKTEST_PROFILE {
+                stats["market"] == "BINANCE_SPOT"
+            } else {
+                stats["market"] == spec["market"]
+            },
+    )?;
+    Ok(spec)
+}
+
+pub(in crate::admission) async fn report_strategy(
+    settings: &crate::storage::PostgresSettings,
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    binding: &Value,
+    stats: &Value,
+) -> Result<Value> {
+    let namespace = settings.semantic_store();
+    if !subject.requires_source_check()
+        || binding["scope"]["owner"] != subject.id()
+        || binding["scope"]["namespace"] != namespace
+    {
+        return Err(Error::Denied);
+    }
+    let future = command(&binding["command_id"]).map_err(|_| Error::Corrupt)?;
+    ensure(binding["scope"]["run_id"] == run.as_str() && backtest_run_id(&future) == run.as_str())?;
+    AuthoritySession::connect(settings)
+        .await?
+        .control_snapshot(async |authority| {
+            let row =
+                read_preparation_record(authority.sql(), subject, namespace, &future, KIND).await?;
+            let spec = report_specification(&row, binding, stats)?;
+            let origin = &row.accepted["input"]["origin"];
+            crate::admission::strategy_view::load(authority, subject, origin)
+                .await?
+                .backtest_detail(origin, &spec)
+        })
+        .await
+}
+
 /// Bounded authorization recheck under the actual Run lock. Dataset and WASM
 /// re-execution belong outside the heartbeat session.
 pub(crate) async fn verify_backtest_candidate(
@@ -180,9 +258,7 @@ pub(crate) async fn verify_backtest_candidate(
         return Err(Error::Corrupt);
     }
     let row = read_preparation_record(tx, &subject, ns, &future, KIND).await?;
-    ensure(row.state == "READY" && row.phase == "CONFIRMED" && row.revision == 6)?;
-    let expected = Reservation::new(&row.accepted, &row.outputs)?;
-    ensure(*binding == expected.binding && row.outputs["confirmation"] == expected.confirmation)?;
+    let expected = Reservation::confirmed(&row, binding)?;
     let r=tx.query_opt("SELECT r.revision FROM public.backtest_run r
         JOIN public.product_command_receipt c ON c.outcome_id=r.run_id::text AND c.outcome_kind='BACKTEST_RUN'
         JOIN public.product_command_admission a USING(command_id,command_kind,command_fingerprint)
@@ -481,6 +557,100 @@ mod tests {
             "qualification_decision_fingerprint":"6".repeat(64),"promotion_fingerprint":"7".repeat(64)
         });
         (accepted, outputs)
+    }
+
+    #[test]
+    fn report_joins_each_profile_to_its_confirmed_strategy_and_sample() {
+        use crate::runtime_generation::{
+            BACKTEST_PROFILE, MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE,
+        };
+        for (version, profile, market, instrument) in [
+            (2, BACKTEST_PROFILE, "BINANCE_SPOT", "BTCUSDT.BINANCE"),
+            (3, BACKTEST_PROFILE, "BINANCE_SPOT", "BTCUSDT.BINANCE"),
+            (4, MINUTE_SPOT_PROFILE, "BINANCE_SPOT", "BTCUSDT.BINANCE"),
+            (
+                4,
+                MINUTE_USDM_PROFILE,
+                "BINANCE_USDM",
+                crate::integration::USDM_INSTRUMENT,
+            ),
+        ] {
+            let (mut accepted, mut outputs) = ready();
+            let input = &mut accepted["input"];
+            input["schema_version"] = json!(version);
+            input["profile"] = json!(profile);
+            input["origin"] = json!({"kind":"MANUAL_STRATEGY","strategy_id":"private.strategy.report",
+                "strategy_revision_fingerprint":"8".repeat(64)});
+            input["release_manifest_fingerprint"] = json!("9".repeat(64));
+            outputs["source"]["instrument_id"] = json!(instrument);
+            outputs["source"]["end_ns"] = json!(86_400_000_000_000_i64);
+            input["source"] = outputs["source"].clone();
+            if version == 2 {
+                // 原准备未选定回放范围，确认后只能读取实际冻结的选择。
+                input["source"] = json!({"instrument_id":instrument});
+            } else if version == 4 {
+                input["market"] = json!(market);
+            }
+            let frozen = Reservation::new(&accepted, &outputs).unwrap();
+            let binding = frozen.binding;
+            let mut stats = json!({"schema_version":1,"run_id":accepted["runtime_work_id"],
+                "specification_fingerprint":binding["specification_fingerprint"],
+                "strategy_revision_fingerprint":"8".repeat(64),"release_manifest_fingerprint":"9".repeat(64),
+                "market_data_revision_fingerprint":"b".repeat(64),"market":market,
+                "instrument_id":instrument,"start_ns":"0","end_ns":"86400000000000","bar_count":"1440"});
+            if version == 4 {
+                stats["profile"] = json!(profile);
+            }
+            outputs["confirmation"] = frozen.confirmation;
+            let mut row = OriginalPreparation {
+                state: "READY".into(),
+                phase: "CONFIRMED".into(),
+                revision: 6,
+                id: accepted["command_id"].as_str().unwrap().into(),
+                accepted,
+                outputs,
+                cancellation: None,
+            };
+            assert_eq!(
+                report_specification(&row, &binding, &stats).unwrap(),
+                frozen.specification
+            );
+            for key in [
+                "run_id",
+                "profile",
+                "market",
+                "strategy_revision_fingerprint",
+                "specification_fingerprint",
+                "release_manifest_fingerprint",
+                "market_data_revision_fingerprint",
+                "end_ns",
+                "bar_count",
+            ] {
+                let mut other = stats.clone();
+                other[key] = json!("f".repeat(64));
+                assert_eq!(
+                    report_specification(&row, &binding, &other),
+                    Err(Error::Corrupt),
+                    "{key}"
+                );
+            }
+            let mut other = binding.clone();
+            other["input_fingerprint"] = json!("e".repeat(64));
+            assert_eq!(
+                report_specification(&row, &other, &stats),
+                Err(Error::Corrupt)
+            );
+            row.outputs["confirmation"]["binding_fingerprint"] = json!("f".repeat(64));
+            assert_eq!(
+                report_specification(&row, &binding, &stats),
+                Err(Error::Corrupt)
+            );
+            row.outputs.as_object_mut().unwrap().remove("confirmation");
+            assert_eq!(
+                report_specification(&row, &binding, &stats),
+                Err(Error::MissingEvidence)
+            );
+        }
     }
 
     #[test]

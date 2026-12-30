@@ -112,6 +112,15 @@ impl AdmissionOperator {
         self.service.close().await
     }
 
+    pub(super) async fn backtest_report(
+        &self,
+        op: &str,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        super::report::read(&self.settings, &self.subject, op, body, manager).await
+    }
+
     pub(super) async fn compare_strategy_research(
         &self,
         body: &Value,

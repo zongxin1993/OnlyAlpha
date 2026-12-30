@@ -754,6 +754,9 @@ mod tests {
         assert_eq!(account["fees"], "0.09030000");
         assert_eq!(account["cash"], "999.70851423");
         assert_eq!(account["equity"], account["cash"]);
+        if matches!(days, 3 | 5) {
+            crate::publication::check_minute_report(&result, true, days);
+        }
     }
 
     #[test]

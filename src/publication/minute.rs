@@ -89,6 +89,91 @@ fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value)
     Ok(stats)
 }
 
+#[cfg(test)]
+pub(crate) fn check_minute_report(payload: &Value, perpetual: bool, days: usize) {
+    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+    let (market, profile, equity, quantity, prices, n) = if perpetual {
+        (
+            "BINANCE_USDM",
+            MINUTE_USDM_PROFILE,
+            "999.70851423",
+            "0.002",
+            ["45200.00", "45100.00"],
+            2,
+        )
+    } else {
+        (
+            "BINANCE_SPOT",
+            MINUTE_SPOT_PROFILE,
+            "2430.88613000",
+            "0.00300",
+            ["59900.00", "59000.00"],
+            15,
+        )
+    };
+    let count = days * 1440;
+    let stats = statistics(
+        &payload["economic_result"],
+        &payload["execution_facts"],
+        &payload["close_curve"]["benchmark"],
+        &json!({"market":market,"profile":profile,"result_plan":{"members":[null,{"rows":count}]}}),
+    )
+    .unwrap();
+    assert_eq!(stats["final_equity"], equity);
+    assert_eq!(stats["trade_count"], n.to_string());
+    assert_eq!(
+        stats["funding"],
+        if perpetual {
+            "-0.00118577"
+        } else {
+            "NOT_APPLICABLE"
+        }
+    );
+    let members = ["economic_result", "execution_facts", "close_curve"].map(|key| Member {
+        key: key.into(),
+        descriptor: String::new(),
+        content: compact_text(&payload[key]),
+    });
+    // 分别跨过日界和物理页。两天间不能多交付一次期初，也不能漏掉午夜收盘。
+    let start = 1_796_515_200_000_000_000_i64 - count as i64 * 60_000_000_000;
+    let midnights = (1..days).map(|day| day * 1440 - 1..day * 1440 + 1);
+    for range in [0..1, 127..130, count - 1..count]
+        .into_iter()
+        .chain(midnights)
+    {
+        let points = pages::rows(&members, &stats, false, range.clone()).unwrap();
+        assert_eq!(points.len(), range.len());
+        for (i, point) in range.zip(points) {
+            assert_eq!(
+                point["timestamp_ns"],
+                (start + (i as i64 + 1) * 60_000_000_000).to_string()
+            );
+            if i + 1 == count {
+                assert_eq!(
+                    amount(&point["nav"]).unwrap(),
+                    amount(&stats["final_equity"]).unwrap()
+                );
+            }
+        }
+    }
+    let mut fees = BigDecimal::from(0);
+    for range in [0..1, 1..n] {
+        let fills = pages::rows(&members, &stats, true, range.clone()).unwrap();
+        assert_eq!(fills.len(), range.len());
+        for (i, fill) in range.zip(fills) {
+            assert_eq!(fill["quantity"], quantity);
+            assert_eq!(fill["price"], prices[i % 2]);
+            assert_eq!(fill["side"], ["BUY", "SELL"][i % 2]);
+            if perpetual {
+                fees += amount(&fill["fees"]["USDT"]).unwrap();
+            } else {
+                assert_eq!(fill["fees"], json!({}));
+            }
+        }
+    }
+    assert_eq!(fees, amount(&stats["fees"]["USDT"]).unwrap());
+}
+
 fn axis_digest(rows: impl Iterator<Item = Result<Value>>) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();

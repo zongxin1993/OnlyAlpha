@@ -351,8 +351,16 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         .execute(call.op, &call.body, call.access.writable)
         .await
         .map_err(|e| {
-            if matches!(call.op, "read_run" | "read_member" | "read_statistics")
-                && e["code"] == "MISSING_EVIDENCE"
+            if matches!(
+                call.op,
+                "read_run"
+                    | "read_member"
+                    | "read_statistics"
+                    | "backtest_details"
+                    | "backtest_trades"
+                    | "backtest_curve"
+                    | "compare_backtests"
+            ) && e["code"] == "MISSING_EVIDENCE"
             {
                 Fault(409, "MISSING_EVIDENCE")
             } else {
@@ -471,6 +479,12 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
             v
         }
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_details" => json!(decode::<BacktestDetails>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_trades" => json!(decode::<BacktestTrades>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_curve" => json!(decode::<BacktestCurve>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "compare_backtests" => {
+            json!(decode::<BacktestComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
         _ => return Err(Fault::DENIED),
     };
     payload(result, hold)

@@ -4,6 +4,10 @@ pub(crate) mod application;
 mod catalog;
 pub(crate) mod directory;
 mod release;
+mod report;
+#[cfg(test)]
+pub(crate) use report::check_strategy_comparison;
+pub(crate) use report::validate_report_query;
 mod research;
 pub use operator::AdmissionOperator;
 pub use operator::OperatorRequest;
