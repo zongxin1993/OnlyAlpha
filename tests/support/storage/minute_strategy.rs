@@ -283,12 +283,17 @@ pub(super) async fn publish(fixture: &ResearchFixture) -> Value {
     let mut callback = operator
         .call(
             "describe_private_strategy_callback",
-            &json!({"entry_point":entry}),
+            &json!({"entry_point":entry,"market":scope["market"],"instrument_id":scope["instrument_id"]}),
         )
         .await
         .unwrap();
     assert_eq!(callback["interface_version"], CALLBACK_WIT_VERSION);
     assert_eq!(callback["entry_point"], entry);
+    let binding = callback
+        .as_object_mut()
+        .unwrap()
+        .remove("input_binding")
+        .unwrap();
     let manifest = callback
         .as_object_mut()
         .unwrap()
@@ -301,6 +306,17 @@ pub(super) async fn publish(fixture: &ResearchFixture) -> Value {
         ready["factor_revision_fingerprint"].as_str().unwrap(),
     )
     .to_record();
+    // 由独立构造的原始日历、标的和柱语义校验操作员回执，再按正式草稿格式保存。
+    let expected = &callback["definition"];
+    assert_eq!(
+        binding,
+        json!({
+            "universe_sha256":expected["universe_sha256"],
+            "bar_semantic_sha256":expected["bar_semantic_sha256"],
+            "calendar_version":expected["calendar_version"],
+            "visibility_policy_sha256":expected["visibility_policy_sha256"],
+        })
+    );
     callback["factor_publications"] = json!({"close":{
         "factor_id":ready["factor_id"],"parameters":request["parameters"],
         "confirmation_command_id":request["factor_confirmation_command_id"],

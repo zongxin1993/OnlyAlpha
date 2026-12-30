@@ -1,11 +1,9 @@
 //! 组合修订只固定信号和权重。执行使用独立准入的分钟行情，不能读取研究标签。
 use super::*;
 use onlyalpha_calculation::factor_expr::{FactorExpr, Instruction};
-use onlyalpha_domain::{market::OnlyBarSemantic, numeric::OnlyDecimal};
-use onlyalpha_runtime::{
-    research::time_series::Descriptive, trading::backtest::single_instrument_input_binding,
-};
-use onlyalpha_strategy::{definition::StrategyInputBinding, weighted as declared};
+use onlyalpha_domain::numeric::OnlyDecimal;
+use onlyalpha_runtime::research::time_series::Descriptive;
+use onlyalpha_strategy::weighted as declared;
 
 pub(in crate::admission) fn bound_aliases<'a>(
     entry: &str,
@@ -120,25 +118,6 @@ pub(super) fn validate_fields(callback: &Value) -> Result<()> {
         ]);
     }
     exact_fields(callback, &fields)
-}
-
-fn market_input(entry: &str, market: &str, instrument: &str) -> Result<StrategyInputBinding> {
-    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
-    let profile = match (entry, market) {
-        (SPOT_BLEND_ENTRY, "SPOT") if crate::market_source::spot_pair(instrument) => {
-            MINUTE_SPOT_PROFILE
-        }
-        (USDM_BLEND_ENTRY, "USDM") if instrument == crate::integration::USDM_INSTRUMENT => {
-            MINUTE_USDM_PROFILE
-        }
-        _ => return Err(Error::Conflict),
-    };
-    single_instrument_input_binding(
-        &instrument.parse().map_err(|_| Error::Corrupt)?,
-        &OnlyBarSemantic::fixed_duration(1.into(), None).map_err(|_| Error::Corrupt)?,
-        &crate::worker::minute::calculation::calendar(profile).map_err(|_| Error::Corrupt)?,
-    )
-    .map_err(|_| Error::Corrupt)
 }
 
 pub(super) struct Linked {

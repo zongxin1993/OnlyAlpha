@@ -176,12 +176,7 @@ impl Recipe<'_> {
         let mut comparisons = json!([]);
         let mut handoff = target.origin.clone();
         let instrument = text(&studies[0].info["instrument_id"])?;
-        let market_ok = if view.entry == crate::admission::USDM_BLEND_ENTRY {
-            studies[0].market_kind == "USDM" && instrument == crate::integration::USDM_INSTRUMENT
-        } else {
-            studies[0].market_kind == "SPOT" && crate::market_source::spot_pair(instrument)
-        };
-        if !market_ok {
+        if !view.matches_market(&studies[0].market_kind, instrument)? {
             differences.push("market");
         }
         let expected = if let Some(blend) = &view.blend {
@@ -434,6 +429,14 @@ mod tests {
         } else {
             crate::admission::SPOT_BLEND_ENTRY
         });
+        let input = crate::admission::strategy::market_input(
+            callback["entry_point"].as_str().unwrap(),
+            &studies[0].market_kind,
+            studies[0].info["instrument_id"].as_str().unwrap(),
+        )
+        .unwrap();
+        callback["definition"]["universe_sha256"] = json!(input.universe_sha256);
+        callback["definition"]["calendar_version"] = json!(input.calendar_version);
         callback["blend_id"] = json!("private.blend.sma");
         callback["blend_revision_fingerprint"] = json!("3".repeat(64));
         callback["configuration_fingerprint"] = fingerprint.clone();
@@ -460,19 +463,25 @@ mod tests {
         crate::http::assert_blend_response(&response, true);
         assert_eq!(response["all_matched"], !perpetual);
         assert_eq!(response["handoff"].is_null(), perpetual);
+        // 永续改用现货名不能跨市场，现货换成另一个合法标的也不能沿用同一策略。
+        let original = studies[0].info["instrument_id"].clone();
+        for study in studies.iter_mut() {
+            study.info["instrument_id"] = json!(if perpetual {
+                "BTCUSDT.BINANCE"
+            } else {
+                "ETHUSDT.BINANCE"
+            });
+        }
+        let renamed = summarize(&body, studies).unwrap();
+        let mismatch = compare(&body, &renamed["configuration_fingerprint"], studies).unwrap();
+        assert_eq!(mismatch["differences"], json!(["market"]));
+        assert_eq!(mismatch["all_matched"], false);
+        assert!(mismatch["handoff"].is_null());
+        for study in studies.iter_mut() {
+            study.info["instrument_id"] = original.clone();
+        }
         if perpetual {
             assert_eq!(response["differences"], json!(["market"]));
-            // 即使标的名称符合现货格式，仍以原件的市场为准。
-            for study in studies.iter_mut() {
-                study.info["instrument_id"] = json!("BTCUSDT.BINANCE");
-            }
-            let renamed = summarize(&body, studies).unwrap();
-            let mismatch = compare(&body, &renamed["configuration_fingerprint"], studies).unwrap();
-            assert_eq!(mismatch["differences"], json!(["market"]));
-            assert!(mismatch["handoff"].is_null());
-            for study in studies.iter_mut() {
-                study.info["instrument_id"] = json!(crate::integration::USDM_INSTRUMENT);
-            }
         } else {
             for (i, study) in studies.iter().enumerate() {
                 let reference = &response["handoff"]["research"][i];
@@ -482,6 +491,7 @@ mod tests {
                     study.info["publication_fingerprint"]
                 );
             }
+
             let mut opposite = body.clone();
             opposite["components"][0]["weight"] = json!("-0.5");
             opposite["components"][1]["weight"] = json!("0.5");

@@ -8,6 +8,21 @@ fn official_three_day_weighted_spot() {
 
     let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
     official_history::bind_weighted(&mut request);
+    // 查询出来的四项字段须与三日真实回放独立构造的冻结定义一致。
+    let (_, binding) = callback_query(&json!({
+        "entry_point":SPOT_BLEND_ENTRY,"market":"SPOT","instrument_id":"BTCUSDT.BINANCE"
+    }))
+    .unwrap();
+    let definition = &request["definition"];
+    assert_eq!(
+        binding.unwrap(),
+        json!({
+            "universe_sha256":definition["universe_sha256"],
+            "bar_semantic_sha256":definition["bar_semantic_sha256"],
+            "calendar_version":definition["calendar_version"],
+            "visibility_policy_sha256":definition["visibility_policy_sha256"]
+        })
+    );
     let submitted = submitted_window(&request, &dataset);
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());

@@ -97,6 +97,15 @@ pub(super) struct View {
 }
 
 impl View {
+    pub(super) fn matches_market(&self, market: &str, instrument: &str) -> Result<bool> {
+        // 这里只核对市场与标的。下一开盘策略可有不同的日历和可见性，执行仍独立核验全部输入。
+        match strategy::market_input(&self.entry, market, instrument) {
+            Ok(input) => Ok(self.definition.input().universe_sha256 == input.universe_sha256),
+            Err(Error::Conflict) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     pub(super) fn links(&self) -> Value {
         Value::Array(
             self.factors
@@ -366,7 +375,7 @@ pub(super) mod tests {
     use crate::factor_build::PreparedBuild;
     use onlyalpha_strategy::{
         callback::{StrategyParameter, StrategySchedule},
-        definition::{FactorBinding, StrategyDefinition, StrategyInputBinding},
+        definition::{FactorBinding, StrategyDefinition},
     };
 
     pub(crate) const FAST: &str = "9e48a870-531a-464f-a96c-63e55950077c";
@@ -435,12 +444,7 @@ pub(super) mod tests {
             "a".repeat(64),
             bindings,
             params,
-            StrategyInputBinding {
-                universe_sha256: "b".repeat(64),
-                bar_semantic_sha256: "c".repeat(64),
-                calendar_version: "d".repeat(64),
-                visibility_policy_sha256: "e".repeat(64),
-            },
+            strategy::market_input(MOVING_AVERAGE_ENTRY, "SPOT", "BTCUSDT.BINANCE").unwrap(),
         )
         .unwrap();
         let record = json!({"owner":"offline","parent_revision_fingerprint":"f".repeat(64),
@@ -511,9 +515,19 @@ pub(super) mod tests {
         let proof =
             PreparedBuild::new(&"a".repeat(64), &published, source, &BTreeMap::new()).unwrap();
         let subject = AuthenticatedSubject::from_authenticated_identity("offline").unwrap();
-        for (entry, quantity) in [
-            (strategy::SPOT_MINUTE_ENTRY, "target_quantity"),
-            (strategy::USDM_MINUTE_ENTRY, "quantity"),
+        for (entry, quantity, market, instrument) in [
+            (
+                strategy::SPOT_MINUTE_ENTRY,
+                "target_quantity",
+                "SPOT",
+                "BTCUSDT.BINANCE",
+            ),
+            (
+                strategy::USDM_MINUTE_ENTRY,
+                "quantity",
+                "USDM",
+                crate::integration::USDM_INSTRUMENT,
+            ),
         ] {
             let decimal = |s: &str| StrategyParameter::Decimal(s.parse().unwrap());
             let definition = StrategyDefinition::new(
@@ -539,12 +553,7 @@ pub(super) mod tests {
                     ("buy_limit".into(), decimal("59900")),
                     ("sell_limit".into(), decimal("59000")),
                 ]),
-                StrategyInputBinding {
-                    universe_sha256: "b".repeat(64),
-                    bar_semantic_sha256: "c".repeat(64),
-                    calendar_version: "d".repeat(64),
-                    visibility_policy_sha256: "e".repeat(64),
-                },
+                strategy::market_input(entry, market, instrument).unwrap(),
             )
             .unwrap();
             let record = json!({"owner":"offline","parent_revision_fingerprint":null,
@@ -559,6 +568,8 @@ pub(super) mod tests {
                 BTreeMap::from([("close".into(), published.clone())]),
             )
             .unwrap();
+            assert!(view.matches_market(market, instrument).unwrap());
+            assert!(!view.matches_market(market, "ETHUSDT.BINANCE").unwrap());
             let mut query = input();
             assert!(view.check_aliases(&references(&query).unwrap()).is_err());
             query["research"] =

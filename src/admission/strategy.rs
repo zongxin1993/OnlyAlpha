@@ -5,7 +5,7 @@ use onlyalpha_strategy::{
     callback::{
         InstrumentStrategy, NativeInstrumentEntry, NativeInstrumentRegistry, StrategyParameter,
     },
-    definition::{CALLBACK_WIT_VERSION, StrategyDefinition},
+    definition::{CALLBACK_WIT_VERSION, StrategyDefinition, StrategyInputBinding},
 };
 use std::{collections::BTreeMap, sync::OnceLock};
 use tokio_postgres::Transaction;
@@ -62,6 +62,35 @@ const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
 const LIMIT: usize = 256 * 1024;
 type Result<T> = std::result::Result<T, Error>;
+
+pub(super) fn market_input(
+    entry: &str,
+    market: &str,
+    instrument: &str,
+) -> Result<StrategyInputBinding> {
+    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+    use onlyalpha_domain::market::OnlyBarSemantic;
+    use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
+    let profile = match (entry, market) {
+        (MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY, "SPOT")
+            if crate::market_source::spot_pair(instrument) =>
+        {
+            MINUTE_SPOT_PROFILE
+        }
+        (USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY, "USDM")
+            if instrument == crate::integration::USDM_INSTRUMENT =>
+        {
+            MINUTE_USDM_PROFILE
+        }
+        _ => return Err(Error::Conflict),
+    };
+    single_instrument_input_binding(
+        &instrument.parse().map_err(|_| Error::Corrupt)?,
+        &OnlyBarSemantic::fixed_duration(1.into(), None).map_err(|_| Error::Corrupt)?,
+        &crate::worker::minute::calculation::calendar(profile).map_err(|_| Error::Corrupt)?,
+    )
+    .map_err(|_| Error::Corrupt)
+}
 
 struct NativeCallback {
     registry: &'static NativeInstrumentRegistry,
@@ -139,7 +168,44 @@ pub(super) fn describe_callback() -> Result<Value> {
     describe_entry(MOVING_AVERAGE_ENTRY)
 }
 
-pub(super) fn describe_entry(entry: &str) -> Result<Value> {
+// 操作员只提供市场和标的。输入指纹与正式分钟策略共用 Runtime 的单标的绑定。
+fn callback_query(body: &Value) -> Result<(&str, Option<Value>)> {
+    if body.get("entry_point").is_none() {
+        exact_fields(body, &[])?;
+        return Ok((MOVING_AVERAGE_ENTRY, None));
+    }
+    let entry = text(&body["entry_point"])?;
+    if body.get("market").is_none() && body.get("instrument_id").is_none() {
+        exact_fields(body, &["entry_point"])?;
+        return Ok((entry, None));
+    }
+    exact_fields(body, &["entry_point", "market", "instrument_id"])?;
+    let input = market_input(entry, text(&body["market"])?, text(&body["instrument_id"])?)
+        .map_err(|error| match error {
+            Error::Conflict => Error::Invalid,
+            other => other,
+        })?;
+    Ok((
+        entry,
+        Some(json!({
+            "universe_sha256":input.universe_sha256,
+            "bar_semantic_sha256":input.bar_semantic_sha256,
+            "calendar_version":input.calendar_version,
+            "visibility_policy_sha256":input.visibility_policy_sha256,
+        })),
+    ))
+}
+
+pub(super) fn describe_for_operator(body: &Value) -> Result<Value> {
+    let (entry, input) = callback_query(body)?;
+    let mut descriptor = describe_entry(entry)?;
+    if let Some(input) = input {
+        descriptor["input_binding"] = input;
+    }
+    Ok(descriptor)
+}
+
+fn describe_entry(entry: &str) -> Result<Value> {
     if !is_blend(entry) {
         callback_factors(entry)?;
     }
@@ -841,5 +907,57 @@ async fn write_strategy(
         )
         .await?;
         Ok(publication(record, &result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_callback_description_requires_the_complete_market_and_instrument() {
+        let spot = "BTCUSDT.BINANCE";
+        let usdm = crate::integration::USDM_INSTRUMENT;
+        assert_eq!(
+            callback_query(&json!({})).unwrap(),
+            (MOVING_AVERAGE_ENTRY, None)
+        );
+        let input = |entry: &str, market: &str, instrument: &str| {
+            let query = json!({"entry_point":entry,"market":market,"instrument_id":instrument});
+            let (actual, binding) = callback_query(&query).unwrap();
+            assert_eq!(actual, entry);
+            binding.unwrap()
+        };
+        let btc = input(MOVING_AVERAGE_ENTRY, "SPOT", spot);
+        let perp = input(USDM_BLEND_ENTRY, "USDM", usdm);
+        assert_eq!(input(SPOT_MINUTE_ENTRY, "SPOT", spot), btc);
+        assert_eq!(input(SPOT_BLEND_ENTRY, "SPOT", spot), btc);
+        assert_eq!(input(USDM_MINUTE_ENTRY, "USDM", usdm), perp);
+        assert_ne!(btc["calendar_version"], perp["calendar_version"]);
+        assert_ne!(btc["universe_sha256"], perp["universe_sha256"]);
+        let eth = input(SPOT_BLEND_ENTRY, "SPOT", "ETHUSDT.BINANCE");
+        assert_ne!(btc["universe_sha256"], eth["universe_sha256"]);
+        for field in [
+            "calendar_version",
+            "bar_semantic_sha256",
+            "visibility_policy_sha256",
+        ] {
+            assert_eq!(btc[field], eth[field]);
+        }
+        let query = json!({"entry_point":USDM_BLEND_ENTRY});
+        assert_eq!(callback_query(&query).unwrap(), (USDM_BLEND_ENTRY, None));
+        for invalid in [
+            json!({"market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"market":"SPOT"}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"instrument_id":spot}),
+            json!({"entry_point":MOVING_AVERAGE_ENTRY,"market":"USDM","instrument_id":usdm}),
+            json!({"entry_point":SPOT_MINUTE_ENTRY,"market":"SPOT","instrument_id":usdm}),
+            json!({"entry_point":USDM_MINUTE_ENTRY,"market":"USDM","instrument_id":spot}),
+            json!({"entry_point":USDM_BLEND_ENTRY,"market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":"unknown","market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"market":"SPOT","instrument_id":spot,"input_binding":btc}),
+        ] {
+            assert_eq!(describe_for_operator(&invalid), Err(Error::Invalid));
+        }
     }
 }

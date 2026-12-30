@@ -352,15 +352,7 @@ impl AdmissionOperator {
             }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {
-                if body.get("entry_point").is_some() {
-                    exact_fields(body, &["entry_point"]).map_err(admission_error)?;
-                    let entry =
-                        super::backtest::text(&body["entry_point"]).map_err(admission_error)?;
-                    super::strategy::describe_entry(entry).map_err(admission_error)
-                } else {
-                    exact_fields(body, &[]).map_err(admission_error)?;
-                    super::strategy::describe_callback().map_err(admission_error)
-                }
+                super::strategy::describe_for_operator(body).map_err(admission_error)
             }
             "observe_private_strategy_draft"
             | "save_private_strategy_draft"
