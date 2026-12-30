@@ -332,6 +332,12 @@ pub(crate) struct ParameterPreview {
     pub(crate) warmup_rows: u32,
 }
 
+impl ParameterPreview {
+    pub(crate) fn certification_supported(&self) -> bool {
+        CaseSuite::supports(&self.expression)
+    }
+}
+
 /// 预检沿用发布时允许的行情字段。精确参数的认证和 READY 查询由构建入口独立执行。
 pub(crate) fn preview_parameters(
     factor: &PublishedFactor,

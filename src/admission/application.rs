@@ -27,6 +27,7 @@ impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
             "discover_runtime"
+            | "read_market_bars"
             | "list_market_data"
             | "inspect_factor"
             | "inspect_strategy"
@@ -261,6 +262,7 @@ mod tests {
     fn trusted_pipe_excludes_deployment_and_preserves_observation_scope() {
         for op in [
             "list_market_data",
+            "read_market_bars",
             "list_factors",
             "list_strategies",
             "inspect_factor",

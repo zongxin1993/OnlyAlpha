@@ -55,7 +55,8 @@ const BACKTEST: &str = r#"
         JOIN public.market_data_revision r ON r.revision_id=o.revision_id
         LEFT JOIN reference_grants f ON (f.integration_id,f.integration_revision,f.environment,f.instrument_id)
             =(g.integration_id,g.integration_revision,g.environment,g.instrument_id)
-        WHERE g.authorized AND o.outcome='COMPLETE' AND o.detail='EXACT_MARKET_DATA_SEALED'
+        WHERE ($7::text IS NULL OR r.revision_fingerprint=$7)
+          AND g.authorized AND o.outcome='COMPLETE' AND o.detail='EXACT_MARKET_DATA_SEALED'
           AND (i.type_id<>$5 OR f.integration_id IS NOT NULL)
           AND i.configuration_document->'installation'->'profile'->>'source_id'=g.source_id
           AND i.configuration_document->'installation'->'profile'->>'environment'=g.environment
@@ -168,12 +169,38 @@ pub(crate) async fn list_authorized_revisions(
     after: &str,
     limit: i64,
 ) -> Result<(Vec<Value>, String)> {
+    let (rows, version) = select(tx, subject, purpose, after, limit, None).await?;
+    Ok((rows.into_iter().map(|(item, _)| item).collect(), version))
+}
+
+// 单修订读取沿用目录的完整筛选规则，不能以知道指纹代替授权。
+pub(super) async fn authorized_entry(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    purpose: &str,
+    pin: &str,
+) -> Result<(Value, Value)> {
+    let (mut rows, _) = select(tx, subject, purpose, "", 1, Some(pin)).await?;
+    rows.pop().ok_or(Error::Denied)
+}
+
+async fn select(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    purpose: &str,
+    after: &str,
+    limit: i64,
+    exact: Option<&str>,
+) -> Result<(Vec<(Value, Value)>, String)> {
     let semantic = OnlyBarSemantic::fixed_duration(1.into(), None)
         .map_err(|_| Error::Corrupt)?
         .to_record();
     let (rows, version) = match purpose {
         "RESEARCH" => {
-            let pins = research_pins(subject)?;
+            let mut pins = research_pins(subject)?;
+            if let Some(pin) = exact {
+                pins.retain(|p| *p == pin);
+            }
             page_rows(tx.sql(), RESEARCH, &[&pins], after, limit).await?
         }
         "BACKTEST" => {
@@ -187,6 +214,7 @@ pub(crate) async fn list_authorized_revisions(
                     &SPOT_TYPE,
                     &USDM_CONTRACT_TYPE,
                     &USDM_INSTRUMENT,
+                    &exact,
                 ],
                 after,
                 limit,
@@ -210,13 +238,19 @@ pub(crate) async fn list_authorized_revisions(
             Some(source)
         };
         let scope = revision_scope(tx, pin).await?;
-        load_catalog(tx, pin, &scope)
-            .await
-            .map_err(recorded::proof)?;
-        items.push(match backtest {
+        // 单修订取数会在读取物理段前和返回前分别核验目录原件。
+        if exact.is_none() {
+            load_catalog(tx, pin, &scope)
+                .await
+                .map_err(recorded::proof)?;
+        } else if exact != Some(pin) {
+            return Err(Error::Corrupt);
+        }
+        let item = match backtest {
             Some(source) => backtest_entry(&source, &scope)?,
             None => research_entry(pin, &scope),
-        });
+        };
+        items.push((item, scope));
     }
     Ok((items, version))
 }

@@ -16,7 +16,7 @@
 2. 确认文件是单个 UTF-8 JSON 对象，包含本次准备的 `market`、`preparation_command_id` 和 `preparation_fingerprint`。分钟回测还须带上对应的 `profile`。现货使用 `BINANCE_SPOT` 和 `BTC_SPOT_MINUTE_BACKTEST_V1`，永续使用 `BINANCE_USDM` 和 `BTC_USDM_MINUTE_BACKTEST_V1`。下一开盘现货可省略 `profile` 或填写 `BTC_SPOT_NEXT_OPEN_BACKTEST_V1`。显式 `null` 和额外字段均无效。`--submission-id` 使用准备时预留的创建命令 ID。收到回执后最多等待五分钟查询同一 Run 的正式统计。统计与确认的撮合模型不一致时返回 `MISMATCH`，不输出成功统计。以原提交 ID 和原确认内容再次确认只会命中同一 Run。要独立复跑，请从新的准备命令和新的预约提交 ID 开始。
 3. 回执丢失时用原 `--lookup-submission-id` 查询。原命令锁被占用时返回 `UNRESOLVED`，可确证未受理时返回带观察时刻的 `NOT_ACCEPTED`。已受理时只读查询原 Run。有 Run ID 也可直接用 `--run-id`。这两条查询都不会提交、确认或取消任务。
 
-仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。取得 Run 身份后最多等待 300 秒。已受理的回测失败时报告 `FAILED`，等待发布超时报告 `TIMEOUT`，均保留原查询身份。用户放弃等待不会取消已提交的工作。
+仅在正式发布通过复核时返回 0 并向标准输出写入单行统计 JSON。未发布、超时、认证失败或结果不确定时返回 1，标准错误保留查询线索。参数或请求文件格式错误返回 2。取得 Run 身份后最多等待 300 秒。已受理的回测失败时报告 `FAILED`，等待发布超时报告 `TIMEOUT`，均保留原查询身份。用户放弃等待不会取消已提交的工作。客户端按 Run、修订、执行尝试、取消状态和发布引用核对快照。状态矛盾或统计窗口与执行模型不符时返回 `MISMATCH`，成功终态缺发布时返回 `MISSING_EVIDENCE`。
 
 离线开发可通过[Binance 归档回放专项](../plugs/onlyalpha-data-source-binance/tests/archive_replay.md#离线回放专项)验证 [Runtime 库接口](../crates/runtime/README.md)和市场组件。产品服务和接口状态见[产品传输契约](architecture/product-transport-contracts.md)，开发和验证入口见[工程指南](../AGENTS.md)。
 
@@ -49,9 +49,19 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 研究请求将每段的 `source_revision_fingerprint` 和 `source_scope` 组成一个对象，按开盘时间升序放入 `sources` 数组。单段也传数组。回测请求可复用 `market` 和 `source`，需另选执行模型。按[行情选择规则](market_data_source.md)核对相邻边界。可见版本和当前执行条件分别校验，详见[目录授权](architecture/product-transport-contracts.md#目录授权)。
 
+### 分页查看封存行情
+
+从行情目录选一段，通过 `POST /v1/market-data/bars` 或 MCP `read_market_bars` 查看 K 线。下面是研究用途的首屏请求，示例指纹需换成目录中的 `source_revision_fingerprint`。回测使用 `BACKTEST` 和 `source.market_data_revision_fingerprint`。
+
+```json
+{"purpose":"RESEARCH","revision_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","limit":128,"cursor":null}
+```
+
+每页 1 至 128 根，按开盘时间升序。返回原修订、标的、从零开始的偏移量、总根数和 `items`。每根保留 `fact_id`、UTC 开闭边界 `open_ns`、`close_ns` 及开高低收和成交量。时间用纳秒整数字符串，价格和数量用精确十进制字符串。保持用途、修订和页长不变，用 `next_cursor` 继续，直到返回 null。查询只读已封存数据。授权失效时重新核对来源，缺证时不发起补采。
+
 ### 预检因子参数
 
-从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。再用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
+从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。`certification_supported` 表示当前构建器是否有覆盖该绑定的认证用例。为 false 时应联系构建方核对支持范围。为 true 时仍要用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
 
 ### 查看研究分层与多因子相关性
 

@@ -46,6 +46,11 @@ const DISTANCE_3: Golden = Golden {
     minimum_observations: 3,
 };
 
+enum CasePlan {
+    Fixed(&'static Golden),
+    Step,
+}
+
 pub(super) struct CaseSuite {
     formula: String,
     primary: (String, String),
@@ -56,17 +61,43 @@ pub(super) struct CaseSuite {
 }
 
 impl CaseSuite {
-    pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
+    // 预检和构建按同一份绑定图选择用例。仅在实际构建时按周期展开阶跃序列。
+    fn plan(expr: &FactorExpr) -> Option<CasePlan> {
         let n = expr.minimum_observations();
+        if n > 4 && super::is_close_mean(expr) {
+            return (n <= onlyalpha_operators::algebra::MAX_WINDOW
+                && expr.vector_work(2 * n + 2, 1)
+                    <= onlyalpha_operators::algebra::MAX_WINDOW_WORK)
+                .then_some(CasePlan::Step);
+        }
+        let golden = match expr.canonical() {
+            "$close" => &IDENTITY,
+            "exact_rolling_mean($close, 2)" | "Mean($close, 2)" => &MEAN_2,
+            "exact_rolling_mean($close, 3)" | "Mean($close, 3)" => &MEAN_3,
+            "exact_rolling_mean($close, 4)" | "Mean($close, 4)" => &MEAN_4,
+            "Sub(exact_rolling_mean($close, 3), $close)" | "Sub(Mean($close, 3), $close)" => {
+                &DISTANCE_3
+            }
+            _ => return None,
+        };
+        (!expr.has_cross_section()
+            && expr.inputs().len() == 1
+            && expr.inputs().contains("close")
+            && n == golden.minimum_observations
+            && expr.vector_work(12, 1) <= 1024)
+            .then_some(CasePlan::Fixed(golden))
+    }
+
+    pub(super) fn supports(expr: &FactorExpr) -> bool {
+        Self::plan(expr).is_some()
+    }
+
+    pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
+        let plan = Self::plan(expr).ok_or(BuildError::UnsupportedCertification)?;
         // 独立构造阶跃与缺口。首项比基线多 n，首个完整均值必为基线 + 1，
         // 下一步异常值滚出，缺口后的第 n 根才重新得到新基线。
-        if n > 4 && super::is_close_mean(expr) {
-            let rows = 2 * n + 2;
-            if n > onlyalpha_operators::algebra::MAX_WINDOW
-                || expr.vector_work(rows, 1) > onlyalpha_operators::algebra::MAX_WINDOW_WORK
-            {
-                return Err(BuildError::UnsupportedCertification);
-            }
+        let CasePlan::Fixed(golden) = plan else {
+            let n = expr.minimum_observations();
             let series = |base: usize| {
                 let input = format!(
                     "{} {}_ {}",
@@ -92,25 +123,7 @@ impl CaseSuite {
                 prefixes: [n - 1, n + 1, n + 2],
                 checkpoints: [n - 1, n + 2],
             });
-        }
-        let golden = match expr.canonical() {
-            "$close" => &IDENTITY,
-            "exact_rolling_mean($close, 2)" | "Mean($close, 2)" => &MEAN_2,
-            "exact_rolling_mean($close, 3)" | "Mean($close, 3)" => &MEAN_3,
-            "exact_rolling_mean($close, 4)" | "Mean($close, 4)" => &MEAN_4,
-            "Sub(exact_rolling_mean($close, 3), $close)" | "Sub(Mean($close, 3), $close)" => {
-                &DISTANCE_3
-            }
-            _ => return Err(BuildError::UnsupportedCertification),
         };
-        if expr.has_cross_section()
-            || expr.inputs().len() != 1
-            || !expr.inputs().contains("close")
-            || expr.minimum_observations() != golden.minimum_observations
-            || expr.vector_work(12, 1) > 1024
-        {
-            return Err(BuildError::UnsupportedCertification);
-        }
         Ok(Self {
             formula: expr.canonical().to_owned(),
             primary: (INPUT.into(), golden.output.into()),

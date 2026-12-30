@@ -3,6 +3,7 @@
 //! Dataset Snapshot, Runtime Generation, or Research admission authority.
 
 mod acquisition;
+pub(crate) mod bars;
 mod catalog;
 mod directory;
 mod history;
@@ -149,10 +150,7 @@ pub(crate) async fn verify_sealed_source(
     revision: &str,
     expected_scope: &Value,
 ) -> Result<VerifiedDatasetSource, SourceProofError> {
-    let cut = reader
-        .control_snapshot(async |tx| load_catalog(tx, revision, expected_scope).await)
-        .await?;
-    let rows = read_catalog(cut, clickhouse, None).await?;
+    let rows = read_sealed_window(reader, clickhouse, revision, expected_scope, None).await?;
     Ok(VerifiedDatasetSource {
         scope: expected_scope.clone(),
         evidence: rows.evidence,
@@ -160,6 +158,20 @@ pub(crate) async fn verify_sealed_source(
         bars: rows.bars,
         fact_ids: rows.fact_ids,
     })
+}
+
+// 部分窗口也要核对全部物理段。只有全量读端可据此创建 VerifiedDatasetSource。
+async fn read_sealed_window(
+    reader: &mut crate::storage::AuthoritySession,
+    clickhouse: &ClickHouseSettings,
+    revision: &str,
+    expected_scope: &Value,
+    selection: Option<std::ops::Range<usize>>,
+) -> Result<CatalogRows, SourceProofError> {
+    let cut = reader
+        .control_snapshot(async |tx| load_catalog(tx, revision, expected_scope).await)
+        .await?;
+    read_catalog(cut, clickhouse, selection).await
 }
 
 impl From<crate::storage::StorageError> for SourceProofError {

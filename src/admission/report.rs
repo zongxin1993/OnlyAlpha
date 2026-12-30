@@ -98,7 +98,7 @@ enum Query<'a> {
     Compare(Reference<'a>, Reference<'a>),
 }
 
-fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
+pub(crate) fn page_arguments(body: &Value) -> Result<(usize, Option<&str>, usize)> {
     let limit = body["limit"]
         .as_u64()
         .filter(|n| (1..=128).contains(n))

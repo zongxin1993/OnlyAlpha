@@ -2179,6 +2179,10 @@
       "FactorInspection": {
         "additionalProperties": false,
         "properties": {
+          "certification_supported": {
+            "description": "当前构建规则能否为此参数绑定选择数值认证用例。仍须单独验证 READY。",
+            "type": "boolean"
+          },
           "effective_parameters_json": {
             "description": "按原声明应用本次覆盖后的有效参数，不代表 READY 认证。",
             "type": "string"
@@ -2209,6 +2213,7 @@
           }
         },
         "required": [
+          "certification_supported",
           "effective_parameters_json",
           "factor",
           "graph_fingerprint",
@@ -2498,6 +2503,121 @@
           "BINANCE_USDM"
         ],
         "type": "string"
+      },
+      "MarketBar": {
+        "additionalProperties": false,
+        "properties": {
+          "close": {
+            "type": "string"
+          },
+          "close_ns": {
+            "type": "string"
+          },
+          "fact_id": {
+            "type": "string"
+          },
+          "high": {
+            "type": "string"
+          },
+          "low": {
+            "type": "string"
+          },
+          "open": {
+            "type": "string"
+          },
+          "open_ns": {
+            "type": "string"
+          },
+          "volume": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "close",
+          "close_ns",
+          "fact_id",
+          "high",
+          "low",
+          "open",
+          "open_ns",
+          "volume"
+        ],
+        "type": "object"
+      },
+      "MarketBarsPage": {
+        "additionalProperties": false,
+        "properties": {
+          "instrument_id": {
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/MarketBar"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "offset": {
+            "type": "string"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/MarketPurpose"
+          },
+          "revision_fingerprint": {
+            "type": "string"
+          },
+          "total": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instrument_id",
+          "items",
+          "next_cursor",
+          "offset",
+          "purpose",
+          "revision_fingerprint",
+          "total"
+        ],
+        "type": "object"
+      },
+      "MarketBarsQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "description": "首次显式传 null，后续原样使用上一页返回的游标。",
+            "pattern": "^[1-9][0-9]*[.][0-9a-f]{64}$",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 128,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "purpose": {
+            "$ref": "#/components/schemas/MarketPurpose"
+          },
+          "revision_fingerprint": {
+            "description": "研究取 source_revision_fingerprint，回测取 source.market_data_revision_fingerprint。",
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit",
+          "purpose",
+          "revision_fingerprint"
+        ],
+        "type": "object"
       },
       "MarketDirectory": {
         "additionalProperties": false,
@@ -9211,6 +9331,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Certificate"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/market-data/bars": {
+      "post": {
+        "operationId": "read_market_bars",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/MarketBarsQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MarketBarsPage"
                 }
               }
             }

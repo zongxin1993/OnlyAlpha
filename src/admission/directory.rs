@@ -196,7 +196,7 @@ impl<'a> Query<'a> {
 }
 
 // 页参数已在开库前校验。此后重开的是持久化原件，非法字段不能归咎于客户端。
-fn evidence_error(error: Error) -> Error {
+pub(crate) fn evidence_error(error: Error) -> Error {
     match error {
         Error::Invalid => Error::Corrupt,
         other => other,

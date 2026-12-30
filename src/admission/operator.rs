@@ -191,6 +191,11 @@ impl AdmissionOperator {
                 .map_err(|error| admission_error(error.into()))?;
         }
         match operation {
+            "read_market_bars" => {
+                crate::market_source::bars::read(&self.settings, &self.subject, body)
+                    .await
+                    .map_err(admission_error)
+            }
             "discover_runtime" => {
                 if !self.subject.requires_source_check() {
                     return Err(admission_error(AdmissionError::Denied));

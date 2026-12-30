@@ -134,11 +134,12 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (stage_factor_proposal::CONTRACT,"仅限提案服务凭据。按原模型事件登记一份因子提案，不确认、不发布。结果未知时按原命令查回。"),
         (observe_factor_proposal::CONTRACT,"按登记命令查询当前授权下提交的原提案指纹。"),
         (read_factor_bases::CONTRACT,"读取本服务与会话的因子编辑基线。创建或修改前保留全部四项基线。"),
+        (read_market_bars::CONTRACT,"按目录用途和单段修订查看已封存的 K 线。按开盘时间升序返回 UTC 纳秒、精确价量与事实 ID。首次 cursor 传 null，每页 1 至 128 根。"),
         (discover_runtime::CONTRACT,"核对当前激活且可用的研究代际或回测代际与已签发清单。此查询不授予行情或执行权限。"),
         (list_research_blends::CONTRACT,"按组合 ID 分页查看本人当前可见的各组合最新修订。首次 cursor 传 null。"),
         (
             inspect_factor::CONTRACT,
-            "查询本人已发布的精确因子版本及参数声明，预检有效参数、图指纹和预热行数。传空 parameters 可查默认值。另用 validate_factor 核实 READY。",
+            "查询本人已发布的精确因子版本及参数声明，预检有效参数、图指纹、预热行数及认证用例覆盖。传空 parameters 可查默认值。另用 validate_factor 核实 READY。",
         ),
         (
             list_market_data::CONTRACT,

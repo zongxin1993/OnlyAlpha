@@ -33,6 +33,7 @@ const OBSERVE_TOOLS: &[&str] = &[
     "discover_runtime",
     "list_research_blends",
     "list_market_data",
+    "read_market_bars",
     "list_factors",
     "list_strategies",
     "inspect_factor",
@@ -151,7 +152,12 @@ async fn check_proposal_tools(host: &mut Endpoint, read: &Agent, write: &Agent) 
         );
         assert_eq!(answer, *reply);
     }
-    for name in ["discover_runtime", "list_research_blends", "admit_backtest"] {
+    for name in [
+        "discover_runtime",
+        "list_research_blends",
+        "read_market_bars",
+        "admit_backtest",
+    ] {
         assert_eq!(
             proposer.result(name, &json!({}), true).await,
             json!({"code":"DENIED"})
@@ -177,8 +183,9 @@ async fn check_proposal_tools(host: &mut Endpoint, read: &Agent, write: &Agent) 
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
     use super::tests::{
-        inspection_example, invalid_inspections, invalid_report_queries, invalid_research,
-        invalid_strategy_queries, reply_once, report_examples, research_example, strategy_examples,
+        inspection_example, invalid_inspections, invalid_market_bar_queries,
+        invalid_report_queries, invalid_research, invalid_strategy_queries, market_bar_examples,
+        reply_once, report_examples, research_example, strategy_examples,
     };
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
@@ -251,6 +258,24 @@ async fn negotiates_and_filters_the_actual_catalog() {
         );
         assert_eq!(answer, page);
     }
+    let bars = "read_market_bars";
+    let [(first, first_page), (last, last_page)] = market_bar_examples();
+    let schema = &read_tool(bars, &first).input_schema;
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+    assert_eq!(schema["properties"]["limit"]["maximum"], 128);
+    for invalid in invalid_market_bar_queries(&first) {
+        assert_eq!(
+            read.result(bars, &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        read.result(bars, &first, false),
+        reply_once(&mut host, bars, false, &first, &first_page)
+    );
+    assert_eq!(answer, first_page);
     let (wire, record, reply) = inspection_example();
     read_tool("inspect_factor", &wire);
     for invalid in invalid_inspections(&wire) {
@@ -389,6 +414,11 @@ async fn negotiates_and_filters_the_actual_catalog() {
     );
     let write = Agent::connect(host.address, OPERATE).await;
     check_proposal_tools(&mut host, &read, &write).await;
+    let (answer, ()) = tokio::join!(
+        write.result(bars, &last, false),
+        reply_once(&mut host, bars, true, &last, &last_page)
+    );
+    assert_eq!(answer, last_page);
     read.close().await;
     names.extend([
         "save_research_blend",

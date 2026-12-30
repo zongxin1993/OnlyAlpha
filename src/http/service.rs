@@ -419,6 +419,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 | "review_factor_proposal"
                 | "observe_factor_grant"
                 | "discover_runtime"
+                | "read_market_bars"
                 | "list_research_blends"
                 | "read_run"
                 | "read_member"
@@ -514,6 +515,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "compare_strategy_blend" => {
             json!(decode::<StrategyBlendComparison>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
+        "read_market_bars" => json!(decode::<MarketBarsPage>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_market_data" => json!(decode::<MarketDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_factors" => json!(decode::<FactorDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_strategies" => json!(decode::<StrategyDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),

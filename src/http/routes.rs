@@ -323,6 +323,13 @@ post!(
     "list_research_blends"
 );
 post!(
+    read_market_bars,
+    "/v1/market-data/bars",
+    MarketBarsQuery,
+    MarketBarsPage,
+    "read_market_bars"
+);
+post!(
     list_market_data,
     "/v1/catalog/market-data",
     MarketDirectoryQuery,
@@ -671,6 +678,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(discover_runtime))
         .routes(routes!(list_research_blends))
         .routes(routes!(list_market_data))
+        .routes(routes!(read_market_bars))
         .routes(routes!(inspect_factor))
         .routes(routes!(list_factors))
         .routes(routes!(list_strategies))

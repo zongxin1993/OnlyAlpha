@@ -9,7 +9,7 @@ mod release;
 mod report;
 #[cfg(test)]
 pub(crate) use report::check_strategy_comparison;
-pub(crate) use report::validate_report_query;
+pub(crate) use report::{page_arguments as offset_page_arguments, validate_report_query};
 mod research;
 pub use operator::AdmissionOperator;
 pub use operator::OperatorRequest;

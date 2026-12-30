@@ -226,6 +226,39 @@ pub(super) enum MarketPurpose {
     Research,
     Backtest,
 }
+record!(MarketBarsQuery {
+    purpose: MarketPurpose,
+    /// 研究取 source_revision_fingerprint，回测取 source.market_data_revision_fingerprint。
+    revision_fingerprint:String,
+    #[schema(minimum=1,maximum=128)]
+    limit:u32,
+    /// 首次显式传 null，后续原样使用上一页返回的游标。
+    #[schema(pattern="^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor:Option<String>,
+});
+impl Input for MarketBarsQuery {
+    fn record(self) -> Result<Value, Fault> {
+        validate_pin(&self.revision_fingerprint)?;
+        let body = json!(self);
+        crate::admission::offset_page_arguments(&body).map_err(|_| Fault::INVALID)?;
+        Ok(body)
+    }
+}
+record!(MarketBar {
+    fact_id: String,
+    open_ns: String,
+    close_ns: String,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+});
+record!(MarketBarsPage {
+    purpose:MarketPurpose,revision_fingerprint:String,instrument_id:String,
+    offset:String,total:String,next_cursor:Option<String>,items:Vec<MarketBar>,
+});
+
 record!(MarketDirectoryQuery {
     purpose: MarketPurpose,
     #[schema(minimum = 1, maximum = 32)]
@@ -382,6 +415,8 @@ record!(FactorInspection {
     /// 按原声明应用本次覆盖后的有效参数，不代表 READY 认证。
     effective_parameters_json:String,
     parameters_fingerprint:String, graph_fingerprint:String, warmup_rows:u32,
+    /// 当前构建规则能否为此参数绑定选择数值认证用例。仍须单独验证 READY。
+    certification_supported:bool,
 });
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -1137,7 +1172,7 @@ record!(BacktestResearch {
     items: Vec<BacktestSignal>,
 });
 
-fn ns(raw: &str) -> Result<i64, Fault> {
+pub(super) fn canonical_i64(raw: &str) -> Result<i64, Fault> {
     raw.parse::<i64>()
         .ok()
         .filter(|n| n.to_string() == raw)
@@ -1278,7 +1313,7 @@ impl Input for ResearchSource {
             json!({"source_revision_fingerprint":self.source_revision_fingerprint,
             "source_scope":{"source_id":scope.source_id,"market":scope.market,
             "instrument_id":scope.instrument_id,"data_version":scope.data_version,"data_kind":"BAR",
-            "start_ns":ns(&scope.start_ns)?,"end_ns":ns(&scope.end_ns)?,"first_sequence":null,
+            "start_ns":canonical_i64(&scope.start_ns)?,"end_ns":canonical_i64(&scope.end_ns)?,"first_sequence":null,
             "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction}}),
         )
     }
@@ -1292,8 +1327,8 @@ impl Input for Research {
             return Err(Fault::INVALID);
         }
         let mut body = json!(self);
-        body["observations_start_ns"] = ns(&self.observations_start_ns)?.into();
-        body["observations_end_ns"] = ns(&self.observations_end_ns)?.into();
+        body["observations_start_ns"] = canonical_i64(&self.observations_start_ns)?.into();
+        body["observations_end_ns"] = canonical_i64(&self.observations_end_ns)?.into();
         body["sources"] = Value::Array(
             self.sources
                 .into_iter()
@@ -1345,8 +1380,8 @@ impl Input for Manual {
         if let Some(parts) = self.source.parts {
             source["kind"] = json!("RECORDED_RANGE");
             for (i, part) in parts.iter().enumerate() {
-                source["parts"][i]["start_ns"] = json!(ns(&part.start_ns)?);
-                source["parts"][i]["end_ns"] = json!(ns(&part.end_ns)?);
+                source["parts"][i]["start_ns"] = json!(canonical_i64(&part.start_ns)?);
+                source["parts"][i]["end_ns"] = json!(canonical_i64(&part.end_ns)?);
             }
         } else {
             source["kind"] = "RECORDED_REVISION".into();
@@ -1354,8 +1389,8 @@ impl Input for Manual {
         source["bar_semantic"] = OnlyBarSemantic::fixed_duration(1.into(), None)
             .map_err(|_| Fault::INTEGRITY)?
             .to_record();
-        source["start_ns"] = ns(&self.source.start_ns)?.into();
-        source["end_ns"] = ns(&self.source.end_ns)?.into();
+        source["start_ns"] = canonical_i64(&self.source.start_ns)?.into();
+        source["end_ns"] = canonical_i64(&self.source.end_ns)?.into();
         crate::market_source::recorded_parts(&source).map_err(|_| Fault::INVALID)?;
         let mut body = json!({"preparation_command_id":self.preparation_command_id,
             "input":{"schema_version":3,"profile":profile,

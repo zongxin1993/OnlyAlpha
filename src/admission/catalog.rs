@@ -137,6 +137,7 @@ impl<'a> Inspection<'a> {
             "parameters_fingerprint":preview.effective.fingerprint,
             "graph_fingerprint":preview.expression.fingerprint(),
             "warmup_rows":preview.warmup_rows,
+            "certification_supported":preview.certification_supported(),
         }))
     }
 }
@@ -287,6 +288,7 @@ mod tests {
                     "parameters_fingerprint":crate::storage::sha256_hex(effective.as_bytes()),
                     "graph_fingerprint":plan.expression().fingerprint(),
                     "warmup_rows":period-1,
+                    "certification_supported":true,
                 })
             );
             assert_eq!(
@@ -294,6 +296,29 @@ mod tests {
                 plan.binding().parameters_fingerprint()
             );
         }
+        // 一周期合法且可绑定，但同一修订下的该组参数没有独立数值用例。
+        let body = inspection_body(&factor, json!({"period":1}));
+        let request = Inspection::parse(&user, &body).unwrap();
+        let preview = request.response(&factor).unwrap();
+        assert_eq!(preview["certification_supported"], false);
+        assert_eq!(preview["warmup_rows"], 0);
+        assert!(matches!(
+            crate::factor_build::PreparedBuild::new(
+                &"a".repeat(64),
+                &factor,
+                source,
+                &request.parameters
+            ),
+            Err(crate::factor_build::BuildError::UnsupportedCertification)
+        ));
+        // 声明上限只选择用例，不生成二十万行的阶跃输入和预期值。
+        let body = inspection_body(&factor, json!({"period":100000}));
+        let preview = Inspection::parse(&user, &body)
+            .unwrap()
+            .response(&factor)
+            .unwrap();
+        assert_eq!(preview["certification_supported"], true);
+        assert_eq!(preview["warmup_rows"], 99_999);
         for bad in [
             json!({"period":"5"}),
             json!({"period":0}),
@@ -325,6 +350,9 @@ mod tests {
         assert_eq!(preview["parameter_declarations_json"], "{}");
         assert_eq!(preview["effective_parameters_json"], "{}");
         assert_eq!(preview["warmup_rows"], 0);
+        assert_eq!(preview["certification_supported"], false);
+        let close = check(&plain.replace("$open", "$close"), json!({})).unwrap();
+        assert_eq!(close["certification_supported"], true);
         assert_eq!(check(plain, json!({"weight":"1"})), Err(Error::Invalid));
         let mut asset = json!({
             "factor_set":"test","factor_set_version":"1","name":"scale","precision":"q28",
@@ -333,6 +361,7 @@ mod tests {
         });
         let source = onlyalpha_json::compact_text(&asset);
         let preview = check(&source, json!({"weight":"1.00000000000000010"})).unwrap();
+        assert_eq!(preview["certification_supported"], false);
         assert_eq!(
             preview["effective_parameters_json"],
             r#"{"weight":"1.0000000000000001"}"#

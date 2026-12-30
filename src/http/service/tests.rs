@@ -24,6 +24,52 @@ fn parameter_example(public: bool) -> Value {
     }
 }
 
+pub(super) fn market_bar_examples() -> [(Value, Value); 2] {
+    // 受控传输样本。研究首屏与现货短段末屏分别覆盖最小、最大请求页长。
+    let research = json!({"purpose":"RESEARCH","revision_fingerprint":"a".repeat(64),
+        "limit":1,"cursor":null});
+    let backtest = json!({"purpose":"BACKTEST","revision_fingerprint":"b".repeat(64),
+        "limit":128,"cursor":format!("128.{}", "c".repeat(64))});
+    let page = |query: &Value, offset: i64, total: &str, next: Option<String>| {
+        let open = 1_796_083_200_000_000_000_i64 + offset * 60_000_000_000;
+        json!({"purpose":query["purpose"],"revision_fingerprint":query["revision_fingerprint"],
+            "instrument_id":"BTCUSDT.BINANCE","offset":offset.to_string(),"total":total,
+            "next_cursor":next,"items":[{"fact_id":format!("bar-{offset}"),
+                "open_ns":open.to_string(),"close_ns":(open+60_000_000_000).to_string(),
+                "open":"90000.01000000","high":"90001.00000000","low":"89998.90000000",
+                "close":"90000.02000000","volume":"0.000000000000000001"}]})
+    };
+    let first = page(&research, 0, "1440", Some(format!("1.{}", "d".repeat(64))));
+    let last = page(&backtest, 128, "129", None);
+    [(research, first), (backtest, last)]
+}
+
+pub(super) fn invalid_market_bar_queries(query: &Value) -> Vec<Value> {
+    let mut invalid = Vec::new();
+    for key in query.as_object().unwrap().keys() {
+        let mut body = query.clone();
+        body.as_object_mut().unwrap().remove(key);
+        invalid.push(body);
+    }
+    for (key, value) in [
+        ("owner", json!("writer")),
+        ("purpose", json!("LIVE")),
+        ("revision_fingerprint", json!("A".repeat(64))),
+        ("revision_fingerprint", json!("a".repeat(63))),
+        ("limit", json!(0)),
+        ("limit", json!(129)),
+        ("cursor", json!(format!("0.{}", "a".repeat(64)))),
+        ("cursor", json!(format!("01.{}", "a".repeat(64)))),
+        ("cursor", json!(format!("1.{}", "A".repeat(64)))),
+        ("cursor", json!(format!("1.{}", "a".repeat(63)))),
+    ] {
+        let mut body = query.clone();
+        body[key] = value;
+        invalid.push(body);
+    }
+    invalid
+}
+
 pub(super) fn inspection_example() -> (Value, Value, Value) {
     let wire = json!({
         "factor_id":"private.factor.weighted","factor_revision_fingerprint":"f".repeat(64),
@@ -42,7 +88,7 @@ pub(super) fn inspection_example() -> (Value, Value, Value) {
             "weight":{"type":"decimal","default":"1","minimum":"0","maximum":"2"}
         }).to_string(),
         "effective_parameters_json":effective,"parameters_fingerprint":sha256_hex(effective.as_bytes()),
-        "graph_fingerprint":"e".repeat(64),"warmup_rows":4
+        "graph_fingerprint":"e".repeat(64),"warmup_rows":4,"certification_supported":false
     });
     (wire, record, reply)
 }
@@ -1191,6 +1237,7 @@ fn check_factor_roles() {
         "prepare_research",
         "admit_backtest",
         "inspect_factor",
+        "read_market_bars",
     ] {
         assert!(owner.check(denied).is_err() && agent.check(denied).is_err());
     }
@@ -1286,8 +1333,27 @@ fn strict_grants_and_exact_protocol_values() {
     assert!(Factor::deserialize(float).is_err());
     let (_, _, mut inspection) = inspection_example();
     assert!(crate::http::decode::<FactorInspection>(&inspection).is_ok());
+    inspection
+        .as_object_mut()
+        .unwrap()
+        .remove("certification_supported");
+    assert!(crate::http::decode::<FactorInspection>(&inspection).is_err());
+    inspection["certification_supported"] = json!(true);
+    assert!(crate::http::decode::<FactorInspection>(&inspection).is_ok());
     inspection["factor"]["source_text"] = json!("$close");
     assert!(crate::http::decode::<FactorInspection>(&inspection).is_err());
+    for (_, page) in market_bar_examples() {
+        assert!(decode::<MarketBarsPage>(&page).is_ok());
+        for (key, value) in [
+            ("close_ns", json!(1_796_083_260_000_000_000_i64)),
+            ("volume", json!(1)),
+            ("evidence", json!({})),
+        ] {
+            let mut invalid = page.clone();
+            invalid["items"][0][key] = value;
+            assert!(decode::<MarketBarsPage>(&invalid).is_err());
+        }
+    }
     let [(_, _, _, mut details), (_, _, mut query, mut comparison)] = strategy_examples();
     assert!(crate::http::decode::<StrategyInspection>(&details).is_ok());
     details["factors"][0]["expression"] = json!("$close");
@@ -1334,6 +1400,21 @@ fn strict_grants_and_exact_protocol_values() {
         }
     }
     refs(&doc, &schemas.keys().map(String::as_str).collect());
+    for (schema, key, ty) in [
+        ("FactorInspection", "certification_supported", "boolean"),
+        ("MarketBar", "close_ns", "string"),
+        ("MarketBar", "volume", "string"),
+        ("MarketBarsPage", "total", "string"),
+    ] {
+        assert_eq!(schemas[schema]["properties"][key]["type"], ty);
+        assert!(
+            schemas[schema]["required"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|field| field == key)
+        );
+    }
     assert_eq!(
         schemas["Statistics"]["properties"]["final_equity"]["type"],
         "string"
@@ -1623,6 +1704,15 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         identity
     );
     let proposer = proposer_token();
+    let [(first, first_page), (last, last_page)] = market_bar_examples();
+    let bars = "market-data/bars";
+    for token in [OWNER, proposer.as_str()] {
+        reject(send(bars, token, &first), 403, "DENIED").await;
+    }
+    for invalid in invalid_market_bar_queries(&first) {
+        reject(send(bars, READ, &invalid), 400, "INVALID").await;
+    }
+    assert!(host.calls.is_empty());
     for (path, op, body, reply) in factor_examples() {
         let path = format!("factors/{path}");
         let (token, other, actor) = if proposer_operation(op) {
@@ -1713,6 +1803,18 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
     .await;
     assert!(host.calls.is_empty());
     for (path, op, token, (wire, record, reply)) in [
+        (
+            bars,
+            "read_market_bars",
+            READ,
+            (first.clone(), first, first_page),
+        ),
+        (
+            bars,
+            "read_market_bars",
+            WRITE,
+            (last.clone(), last, last_page),
+        ),
         (path, op, WRITE, (save.clone(), save, reply)),
         ("factors/inspect", "inspect_factor", READ, inspection),
         ("research/preparations", "prepare_research", WRITE, research),
