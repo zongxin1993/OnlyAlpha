@@ -542,7 +542,6 @@ pub(crate) fn normalize_payload(op: &str, v: &Value, p: u8) -> Result<Value, Err
             &["amount"],
             &["instruction", "source_trade"],
         ),
-        "VALUATION" => (&["position", "intent"], &[], &[]),
         "BROKER" => (
             &[
                 "snapshot",

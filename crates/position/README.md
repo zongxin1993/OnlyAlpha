@@ -20,6 +20,8 @@
 
 [`Manager::new_finite_cash`](src/finite.rs) 由已核实的 Execution 配置 5 选择，仅接受配置 schema 1、单簇、单现金标的和单位乘数。成交必须属于该簇并整笔终结，平仓还须与本单剩余预留精确匹配。普通 `Manager::new` 保持原有行为。两条路径都按同一套规则处理成本、已实现盈亏、可卖量和重复成交。
 
+[`ValuationReplay::rederive`](src/valuation.rs) 按完整 Position 原件和当次意图重新估值。每轮独立复演创建空实例，仅保留最近一次完整恢复并成功估值的持仓。原件逐项相等才复用，持仓变化时重新恢复。成交关系只从同一份不可变日志推导，标记价、时间和估值结果每次重新核验和计算。
+
 [`ValuationEffect::finite_valuation_for`](src/valuation.rs) 对照 Account 的只读成交索引和 Position 的完整成交关系，仅相等时借出本次估值字段。调用方在同一候选内保留 `TradeRelationMatch`。独立恢复重新核对全部绑定。
 
 [`ValuationEffect::position_prefix`](src/valuation.rs) 在有限现金路径返回 Position 签发的只读 [`PositionPrefix`](src/finite.rs)，由 Account checkpoint6 消费。`continues` 允许同一持仓版本重复估值，新增命令须接在同一配置、逐项相同的原命令之后。`record` 输出一份分段原件。`replay_input` 保留原估值意图及配置、首末序号、状态版本、命令前缀、成交关系和检查点的精确引用。`replay_input_ref` 只读借用同一份输入。恢复时由 Account 从字典原件按序重建到引用版本。普通估值仍携带完整 Position 检查点。
@@ -50,7 +52,7 @@ Manager::new / apply 接收配置及规范输入并返回 Outcome；state 输出
 
 ```rust
 pub use finite::PositionPrefix;
-pub use valuation::{CashPositionValue, ValuationEffect};
+pub use valuation::{CashPositionValue, ValuationEffect, ValuationReplay};
 pub use manager::Manager;
 pub use model::{Error, Outcome, Status, digest};
 ```

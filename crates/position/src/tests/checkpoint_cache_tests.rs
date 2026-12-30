@@ -52,6 +52,63 @@ fn assert_exact(owner: &Manager) -> Arc<Value> {
 }
 
 #[test]
+fn valuation_replay_reuses_only_the_same_full_source_and_checks_each_mark() {
+    let mut setup = config();
+    setup["schema_version"] = json!(2);
+    setup["clusters"] = json!(["a"]);
+    let mut owner = Manager::new_minute_replay(setup).unwrap();
+    owner.apply(&trade("open", 1)).unwrap();
+    let proof = |owner: &Manager, price: &str, at: u64| {
+        let (record, fingerprint) = owner.checkpoint_record().unwrap();
+        json!({"schema_version":1,"position":record.as_ref(),"intent":{
+            "schema_version":1,"valuation":format!("close-{at}"),"version":at,
+            "economic_version":1,"position_evidence":fingerprint,"time":at,"marks":[{
+                "schema_version":1,"instrument":"BTCUSDT.BINANCE","mark":price,
+                "source_ref":format!("mark-{at}"),"family":"MARK","precision":2,
+                "version":at,"time":at,"as_of_sequence":at
+            }]
+        }})
+    };
+    let first = proof(&owner, "11.00", 2);
+    let next = proof(&owner, "12.00", 3);
+    let mut replay = crate::ValuationReplay::default();
+    RESTORE_WORK.with(|work| work.set(RestoreWork::default()));
+    let a = replay.rederive(&first).unwrap().record();
+    let b = replay.rederive(&next).unwrap().record();
+    assert_eq!(a["market_value"], "2.00");
+    assert_eq!(b["market_value"], "4.00");
+    assert_eq!(a["trades"], b["trades"]);
+    assert_eq!(RESTORE_WORK.with(|work| work.get().digests), 1);
+    let mut bad = next.clone();
+    bad["intent"]["marks"][0]["time"] = json!(4);
+    assert_eq!(
+        replay.rederive(&bad).err().unwrap().0,
+        "POSITION_VALUATION_MARK_PROOF"
+    );
+    bad["intent"]["marks"][0]["time"] = json!(0);
+    assert_eq!(
+        replay.rederive(&bad).err().unwrap().0,
+        "POSITION_VALUATION_STALE_MARK"
+    );
+    let mut forged = next.clone();
+    forged["position"]["journal"][0]["payload"]["price"] = json!("13.00");
+    assert!(replay.rederive(&forged).is_err());
+    assert_eq!(replay.rederive(&next).unwrap().record(), b);
+    assert_eq!(RESTORE_WORK.with(|work| work.get().digests), 2);
+
+    let mut fork = replay.clone();
+    owner.apply(&trade("add", 4)).unwrap();
+    let changed = proof(&owner, "13.00", 5);
+    let c = fork.rederive(&changed).unwrap().record();
+    assert_eq!(c["market_value"], "12.00");
+    assert_eq!(c["trades"].as_object().unwrap().len(), 2);
+    assert_eq!(replay.rederive(&next).unwrap().record(), b);
+    assert_eq!(RESTORE_WORK.with(|work| work.get().digests), 3);
+    assert_eq!(crate::ValuationEffect::rederive(&next).unwrap().record(), b);
+    assert_eq!(RESTORE_WORK.with(|work| work.get().digests), 4);
+}
+
+#[test]
 fn checkpoint_record_keeps_original_bytes_and_warm_reads_do_not_reencode() {
     let mut owner = Manager::new(config()).unwrap();
     assert_exact(&owner);

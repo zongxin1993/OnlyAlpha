@@ -378,6 +378,51 @@ fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
 }
 
 #[test]
+fn minute_perpetual_rechecks_economic_version_on_repeated_position() {
+    let (base, position) = setup(5);
+    let mut source = position.checkpoint_record().unwrap().0["config"].clone();
+    source["schema_version"] = json!(2);
+    let mut config = base.config.clone();
+    config["schema_version"] = json!(3);
+    config["account_type"] = json!("LINEAR_PERPETUAL");
+    config["position_configuration"] =
+        json!(onlyalpha_position::digest(source.to_string().as_bytes()));
+    let position = onlyalpha_position::Manager::new_minute_replay(source).unwrap();
+    let mut account = Manager::new_minute_perpetual(config, &json!("d".repeat(64))).unwrap();
+    let effect = |n, version| {
+        position
+            .value(&json!({
+                "schema_version":1,"valuation":format!("valuation-{n}"),"version":n,
+                "economic_version":version,"time":n,"marks":[],
+                "position_evidence":position.checkpoint_fingerprint().unwrap()
+            }))
+            .unwrap()
+    };
+    let input = |n| command(n, "VALUATION", Value::Null);
+    account.apply_valuation(&input(1), &effect(1, 0)).unwrap();
+    let before = account.checkpoint().unwrap();
+    assert_eq!(
+        account
+            .apply_valuation(&input(2), &effect(2, 1))
+            .unwrap_err()
+            .0,
+        "ACCOUNT_VALUATION_BASIS"
+    );
+    assert_eq!(account.checkpoint().unwrap(), before);
+    assert_eq!(
+        account
+            .apply_valuation(&input(2), &effect(2, 0))
+            .unwrap()
+            .status,
+        Status::Applied
+    );
+    let after = account.checkpoint().unwrap();
+    let mut cold = account.fresh().unwrap();
+    cold.restore(&after.0, &after.1).unwrap();
+    assert_eq!(cold.checkpoint().unwrap(), after);
+}
+
+#[test]
 fn minute_margin_continues_verified_history_and_cold_replay_rejects_substitution() {
     use onlyalpha_margin::Manager as Margin;
     use std::sync::Arc;

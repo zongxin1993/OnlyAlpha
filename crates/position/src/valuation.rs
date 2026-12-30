@@ -4,7 +4,7 @@ use bigdecimal::{RoundingMode, Zero};
 use onlyalpha_domain::execution_history::{ReceiptIndex, TradeRelationMatch};
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 /// The value of a nonzero cash position under a validated Position valuation.
 #[derive(Debug, PartialEq, Eq)]
@@ -55,11 +55,30 @@ impl ValuationEffect {
         self.prefix.as_ref()
     }
     pub fn rederive(proof: &Value) -> Result<Self, Error> {
+        ValuationReplay::default().rederive(proof)
+    }
+}
+
+/// 一次独立复演内最近一份已完整恢复的持仓。每轮复演从空状态开始。
+#[derive(Clone, Default)]
+pub struct ValuationReplay {
+    owner: Option<Arc<Manager>>,
+}
+impl ValuationReplay {
+    /// 完整原件相同才复用持仓。每次都按本条意图重新核验和估值。
+    pub fn rederive(&mut self, proof: &Value) -> Result<ValuationEffect, Error> {
         row(proof, &["position", "intent"])?;
         let cp = &proof["position"];
+        if let Some(owner) = &self.owner
+            && owner.cached_checkpoint()?.record.as_ref() == cp
+        {
+            return owner.value(&proof["intent"]);
+        }
         let mut owner = Manager::new(cp["config"].clone())?;
         owner.restore_record(cp, &hash(cp))?;
-        owner.value(&proof["intent"])
+        let effect = owner.value(&proof["intent"])?;
+        self.owner = Some(Arc::new(owner));
+        Ok(effect)
     }
 }
 impl Manager {
@@ -81,7 +100,15 @@ impl Manager {
         }
         let mut result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
         if self.finite.is_none() {
-            result["trades"] = self.trade_lineage()?.0;
+            let trades = &self.cached_checkpoint()?.valuation_trades;
+            result["trades"] = match trades.get() {
+                Some(checked) => checked.clone(),
+                None => {
+                    let checked = self.trade_lineage()?.0;
+                    let _ = trades.set(checked.clone());
+                    checked
+                }
+            };
         }
         Ok(ValuationEffect {
             input,

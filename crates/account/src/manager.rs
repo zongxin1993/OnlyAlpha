@@ -71,6 +71,8 @@ pub struct Manager {
     pub(crate) checkpoint_version: u8,
     pub(crate) position_prefix: Option<onlyalpha_position::PositionPrefix>,
     matched_trades: TradeRelationMatch,
+    // 仅在本轮分钟永续复演内复用，不写入账户原件。新建、恢复及绩效复演均从空态开始。
+    valuation_replay: onlyalpha_position::ValuationReplay,
     // 由装配方传入，恢复时不能从首笔保证金原件反选历史模式。
     minute_margin_pin: Option<Value>,
     // Rebuildable canonical byte count; neither state nor source authority.
@@ -117,6 +119,7 @@ impl Manager {
             checkpoint_version,
             position_prefix: None,
             matched_trades: TradeRelationMatch::default(),
+            valuation_replay: onlyalpha_position::ValuationReplay::default(),
             minute_margin_pin: None,
             journal_bytes: 0,
             checkpoint_cache: std::sync::OnceLock::new(),
@@ -423,8 +426,13 @@ impl Manager {
         if op == "TRADE" && self.state.perpetual != r["payload"].get("trade_evidence").is_some() {
             return Err(err("ACCOUNT_TRADE_EVIDENCE_PROFILE"));
         }
-        if self.checkpoint_version == 6 && op == "VALUATION" {
-            row(&r["payload"], &["position_ref", "intent"])?;
+        if op == "VALUATION" {
+            let source = if self.checkpoint_version == 6 {
+                "position_ref"
+            } else {
+                "position"
+            };
+            row(&r["payload"], &[source, "intent"])?;
         } else {
             let payload = normalize_payload(&op, &r["payload"], self.precision)?;
             command.to_mut()["payload"] = payload;
@@ -596,6 +604,7 @@ impl Manager {
             checkpoint_version: self.checkpoint_version,
             position_prefix: self.position_prefix.clone(),
             matched_trades: self.matched_trades.clone(),
+            valuation_replay: self.valuation_replay.clone(),
             minute_margin_pin: self.minute_margin_pin.clone(),
             journal_bytes: self.journal_bytes,
             checkpoint_cache: std::sync::OnceLock::new(),
@@ -797,9 +806,12 @@ impl Manager {
                     self.position_prefix = Some(prefix.clone());
                     fields
                 } else {
-                    restored = onlyalpha_position::ValuationEffect::rederive(p)
-                        .map_err(|e| err(&e.to_string()))?
-                        .record();
+                    let effect = if self.state.perpetual && self.state.journal.is_segmented() {
+                        self.valuation_replay.rederive(p)
+                    } else {
+                        onlyalpha_position::ValuationEffect::rederive(p)
+                    };
+                    restored = effect.map_err(|e| err(&e.to_string()))?.record();
                     &restored
                 };
                 let intent = &result["intent"];
