@@ -1115,6 +1115,7 @@ mod tests {
         let refs_digest = matches!(days, 5 | 30)
             .then(|| original_reference_digest(&request["references"], count));
         let factors = request["factors"].clone();
+        let definition = request["definition"].clone();
         calculation::validate_verified(request, &result, replay, |_| ()).unwrap();
         timer.report_history(output_end, count, 2);
         writeln!(
@@ -1201,8 +1202,7 @@ mod tests {
         assert_eq!(account["cash"], "999.70851423");
         assert_eq!(account["equity"], account["cash"]);
         if matches!(days, 3 | 5) {
-            let input =
-                json!({"minute":{"references":frozen.references().unwrap()},"factors":factors});
+            let input = json!({"minute":{"references":frozen.references().unwrap()},"factors":factors, "definition":definition});
             crate::publication::check_minute_report(&result, &input, true, days, "0.002");
         }
     }
