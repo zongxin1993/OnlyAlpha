@@ -429,6 +429,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "TAKE_PROFIT",
                     "STOP_LOSS",
                     "TRAILING_STOP",
+                    "BREAKEVEN_STOP",
                     "COOLDOWN",
                     "MAX_HOLDING",
                     "SIGNAL_EXIT"
@@ -494,7 +495,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     check_build_tools(&mut host, &read, &write).await;
     let author = Agent::connect(host.address, super::tests::STRATEGY).await;
     let tools = author.0.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 12);
+    assert_eq!(tools.len(), 14);
     for (_, op, wire, record, reply) in super::tests::author_examples() {
         let tool = tools.iter().find(|t| t.name == op).unwrap();
         if op == "save_strategy_draft" {
@@ -502,7 +503,8 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 ["additionalProperties"]["oneOf"];
             assert_eq!(size[1]["required"], json!(["notional"]));
             assert_eq!(size[2]["required"], json!(["equity_bps"]));
-            let groups = &size[3]["properties"];
+            assert_eq!(size[3]["required"], json!(["risk_bps"]));
+            let groups = &size[4]["properties"];
             for key in ["entry", "exit"] {
                 assert_eq!(groups[key]["required"].as_array().unwrap().len(), 2);
                 let child = &groups[key]["properties"]["items"]["items"]["oneOf"][1];

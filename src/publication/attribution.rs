@@ -56,6 +56,11 @@ pub(super) fn positions(
 struct Round {
     entry: Value,
     exit: Value,
+    plan: Value,
+    initial_stop: Value,
+    latest: Value,
+    breakeven_ns: Value,
+    trailing_ns: Value,
     high: Decimal,
     low: Decimal,
 }
@@ -75,13 +80,96 @@ fn funding(members: &[Member], stats: &Value) -> Result<Option<Vec<(i128, Decima
         let cutoff = funding_time_ns(*fact.funding_time()).map_err(|_| Error::Integrity)?;
         amounts.push((i128::from(cutoff), decimal(&flow["cashflow"]["amount"])?));
     }
+    // 资金费原件按事实 ID 存储。按结算时刻排序一次，各轮仅累加自己的开区间。
+    amounts.sort_unstable_by_key(|(at, _)| *at);
     Ok(Some(amounts))
 }
 
+fn net_with_funding(
+    net: &Value,
+    open: i128,
+    close: i128,
+    flows: Option<&[(i128, Decimal)]>,
+) -> Result<(Decimal, Decimal)> {
+    ensure(open <= close)?;
+    let flows = flows.unwrap_or_default();
+    let begin = flows.partition_point(|(at, _)| *at <= open);
+    let cash: Decimal = flows[begin..]
+        .iter()
+        .take_while(|(at, _)| *at < close)
+        .map(|(_, n)| n.clone())
+        .sum();
+    Ok((decimal(net)? + &cash, cash))
+}
+
+fn risk_outcome(plan: &Value, pnl: &Decimal) -> Result<Option<(Decimal, Decimal)>> {
+    if plan.is_null() {
+        return Ok(None);
+    }
+    let risk = decimal(plan)?;
+    ensure(risk > 0)?;
+    let multiple = (pnl / &risk).with_scale_round(12, RoundingMode::HalfEven);
+    Ok(Some((multiple, (-pnl - risk).max(Decimal::zero()))))
+}
+
 impl Round {
+    fn observe(&mut self, row: &Value, quantity: &Decimal) -> Result<()> {
+        let state = &row["management"];
+        let pnl = (decimal(&state["close"])? - decimal(&state["average_cost"])?) * quantity;
+        self.high = self.high.clone().max(pnl.clone());
+        self.low = self.low.clone().min(pnl);
+        if self.latest.is_null() {
+            self.initial_stop = state["stop_loss"].clone();
+        }
+        if self.breakeven_ns.is_null() && !state["breakeven_stop"].is_null() {
+            self.breakeven_ns = row["timestamp_ns"].clone();
+        }
+        if self.trailing_ns.is_null() && !state["trailing_stop"].is_null() {
+            self.trailing_ns = row["timestamp_ns"].clone();
+        }
+        self.latest = state.clone();
+        Ok(())
+    }
+    fn risk(&self, pnl: Option<&Decimal>) -> Result<Value> {
+        let outcome = pnl
+            .map(|p| risk_outcome(&self.plan["planned_risk"], p))
+            .transpose()?
+            .flatten();
+        Ok(
+            json!({"entry_atr":self.plan["entry_atr"],"risk_budget":self.plan["risk_budget"],
+        "planned_stop":self.plan["planned_stop"],"planned_risk":self.plan["planned_risk"],
+        "initial_stop":self.initial_stop,"effective_stop":self.latest["effective_stop"],
+        "breakeven_stop":self.latest["breakeven_stop"],"trailing_stop":self.latest["trailing_stop"],
+        "breakeven_activated_ns":self.breakeven_ns,"trailing_activated_ns":self.trailing_ns,
+        "risk_multiple":outcome.as_ref().map(|v|v.0.to_plain_string()),"excess_loss":outcome.as_ref().map(|v|amount(&v.1))}),
+        )
+    }
+    fn open(&self, position: &mut Value) -> Result<()> {
+        let buy = &self.entry["trade"];
+        ensure(
+            buy["applied_ns"] == position["opened_ns"]
+                && decimal(&buy["quantity"])? == decimal(&position["quantity"])?
+                && self.exit.is_null(),
+        )?;
+        let close = &self.latest["close"];
+        let floating = if close.is_null() {
+            None
+        } else {
+            Some(amount(
+                &((decimal(close)? - decimal(&buy["price"])?) * decimal(&position["quantity"])?),
+            ))
+        };
+        position["detail"] = json!({"entry":self.entry,"average_cost":buy["price"],"last_close":close,
+        "floating_pnl":floating,"held_bars":self.latest["held_bars"],"risk":self.risk(None)?});
+        Ok(())
+    }
+
     fn fill(&mut self, row: &Value, fill: &Value) -> Result<()> {
         let leg = match text(&fill["side"])? {
-            "BUY" => &mut self.entry,
+            "BUY" => {
+                self.plan = row["management"].clone();
+                &mut self.entry
+            }
             "SELL" => &mut self.exit,
             _ => return Err(Error::Integrity),
         };
@@ -102,26 +190,198 @@ impl Round {
         )?;
         let open = timestamp(&buy["event_ns"])?;
         let close = timestamp(&sell["event_ns"])?;
-        let cash: Decimal = flows
-            .unwrap_or_default()
-            .iter()
-            .filter(|(at, _)| open < *at && *at < close)
-            .map(|(_, n)| n.clone())
-            .sum();
-        let pnl = decimal(&item["net_pnl"])? + &cash;
+        let (pnl, cash) = net_with_funding(&item["net_pnl"], open, close, flows)?;
+        let risk = self.risk(Some(&pnl))?;
         let rate =
             (&pnl / decimal(&self.entry["amount"])?).with_scale_round(12, RoundingMode::HalfEven);
         Ok(
-            json!({"entry":self.entry,"exit":self.exit,"max_float_pnl":amount(&self.high),
+            json!({"risk":risk,"entry":self.entry,"exit":self.exit,"max_float_pnl":amount(&self.high),
             "min_float_pnl":amount(&self.low),"funding":flows.map(|_|amount(&cash)),
             "pnl_after_funding":amount(&pnl),"return_rate":rate.to_plain_string()}),
         )
     }
 }
 
+// 对比只读同一份按订单关联的信号和持仓流水，按成交时序累计，未平仓轮次不进入分母。
+#[derive(Default)]
+struct Outcomes {
+    count: usize,
+    losses: usize,
+    measured: usize,
+    net: Decimal,
+    total_r: Decimal,
+    excess: Decimal,
+    worst: Decimal,
+}
+impl Outcomes {
+    fn add(&mut self, pnl: &Decimal, outcome: Option<&(Decimal, Decimal)>) {
+        self.count += 1;
+        self.net += pnl;
+        if pnl < &Decimal::zero() {
+            self.losses += 1;
+            self.worst = self.worst.clone().max(-pnl);
+        }
+        if let Some((multiple, excess)) = outcome {
+            self.measured += 1;
+            self.total_r += multiple;
+            self.excess += excess;
+        }
+    }
+    fn record(&self) -> Value {
+        let average = (self.measured > 0).then(|| {
+            (&self.total_r / Decimal::from(self.measured as u64))
+                .with_scale_round(12, RoundingMode::HalfEven)
+                .to_plain_string()
+        });
+        json!({"closed_count":self.count.to_string(),"loss_count":self.losses.to_string(),"risk_count":self.measured.to_string(),
+        "pnl_after_funding":amount(&self.net),"average_r":average,"worst_loss":amount(&self.worst),
+        "excess_loss":(self.measured>0).then(||amount(&self.excess))})
+    }
+}
+
+#[derive(Default)]
+pub(in crate::publication) struct RiskSummary {
+    flows: Option<Vec<(i128, Decimal)>>,
+    entry: Option<(i128, Value)>,
+    next: usize,
+    streak: usize,
+    longest: usize,
+    all: Outcomes,
+    exits: BTreeMap<String, Outcomes>,
+}
+impl RiskSummary {
+    pub(in crate::publication) fn new(members: &[Member], stats: &Value) -> Result<Self> {
+        Ok(Self {
+            flows: funding(members, stats)?,
+            ..Self::default()
+        })
+    }
+    pub(in crate::publication) fn observe(
+        &mut self,
+        row: &Value,
+        positions: &[Value],
+    ) -> Result<()> {
+        for trade in array(&row["trades"])? {
+            let position = positions.get(self.next).ok_or(Error::Integrity)?;
+            ensure(position["trade"] == *trade)?;
+            self.next += 1;
+            let at = timestamp(&trade["event_ns"])?;
+            match text(&trade["side"])? {
+                "BUY" => {
+                    ensure(self.entry.is_none())?;
+                    self.entry = Some((at, row["management"]["planned_risk"].clone()));
+                }
+                "SELL" => {
+                    let (open, risk) = self.entry.take().ok_or(Error::Integrity)?;
+                    let (pnl, _) = net_with_funding(
+                        &position["closed"]["net_pnl"],
+                        open,
+                        at,
+                        self.flows.as_deref(),
+                    )?;
+                    let outcome = risk_outcome(&risk, &pnl)?;
+                    self.streak = if pnl < 0 { self.streak + 1 } else { 0 };
+                    self.longest = self.longest.max(self.streak);
+                    self.all.add(&pnl, outcome.as_ref());
+                    self.exits
+                        .entry(text(&row["reason"])?.to_owned())
+                        .or_default()
+                        .add(&pnl, outcome.as_ref());
+                }
+                _ => return Err(Error::Integrity),
+            }
+        }
+        Ok(())
+    }
+    pub(in crate::publication) fn finish(self, fills: usize) -> Result<Value> {
+        ensure(self.next == fills)?;
+        let groups = self
+            .exits
+            .into_iter()
+            .map(|(reason, data)| json!({"reason":reason,"outcomes":data.record()}))
+            .collect::<Vec<_>>();
+        Ok(
+            json!({"overall":self.all.record(),"max_consecutive_losses":self.longest.to_string(),"by_exit":groups}),
+        )
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn funding_risk_groups_and_open_tail_use_different_denominators() {
+    let mut summary = RiskSummary {
+        flows: Some(vec![(11, Decimal::from(-1))]),
+        ..Default::default()
+    };
+    let mut positions = Vec::new();
+    for (i, (sell, reason, net, risk)) in [
+        (false, "entry", 0, Some("2")),
+        (true, "stop-loss", -2, None),
+        (false, "entry", 0, Some("2")),
+        (true, "breakeven-stop", -1, None),
+        (false, "entry", 0, None),
+        (true, "signal", 0, None),
+        (false, "entry", 0, Some("5")),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let trade = json!({"side":if sell{"SELL"}else{"BUY"},"event_ns":((i+1)*10).to_string()});
+        positions.push(json!({"trade":trade,"closed":{"net_pnl":net.to_string()}}));
+        summary
+            .observe(
+                &json!({"reason":reason,"management":{"planned_risk":risk},"trades":[trade]}),
+                &positions,
+            )
+            .unwrap();
+    }
+    let result = summary.finish(7).unwrap();
+    assert_eq!(
+        result["overall"],
+        json!({"closed_count":"3","loss_count":"2","risk_count":"2","pnl_after_funding":"-4.00000000",
+        "average_r":"-1.000000000000","worst_loss":"3.00000000","excess_loss":"1.00000000"})
+    );
+    assert_eq!(result["max_consecutive_losses"], "2");
+    assert_eq!(result["by_exit"][0]["reason"], "breakeven-stop");
+    assert!(result["by_exit"][1]["outcomes"]["average_r"].is_null());
+    let mut round = Round::default();
+    let mut position = json!({"quantity":"2","opened_ns":"15"});
+    round
+        .fill(
+            &json!({"management":{"planned_risk":"2"}}),
+            &json!({"side":"BUY","quantity":"2","price":"50","applied_ns":"15"}),
+        )
+        .unwrap();
+    round.open(&mut position).unwrap();
+    assert!(position["detail"]["floating_pnl"].is_null());
+    round.observe(&json!({"timestamp_ns":"20","management":{"average_cost":"50","close":"53","held_bars":0,"stop_loss":"49","breakeven_stop":"50","effective_stop":"50"}}),&Decimal::from(2)).unwrap();
+    round.open(&mut position).unwrap();
+    assert_eq!(position["detail"]["floating_pnl"], "6.00000000");
+    assert_eq!(position["detail"]["risk"]["breakeven_activated_ns"], "20");
+    assert!(position["detail"]["risk"]["risk_multiple"].is_null());
+}
 #[cfg(test)]
 #[test]
 fn attribution_uses_the_event_cutoff_before_account_posting() {
+    let flows = [
+        (1, Decimal::from(10)),
+        (10, Decimal::from(20)),
+        (11, Decimal::from(-1)),
+        (30, Decimal::from(30)),
+        (31, Decimal::from(40)),
+    ];
+    assert_eq!(
+        net_with_funding(&json!("0"), 10, 30, Some(&flows))
+            .unwrap()
+            .1,
+        Decimal::from(-1)
+    );
+    assert_eq!(
+        net_with_funding(&json!("0"), 30, 30, Some(&flows))
+            .unwrap()
+            .1,
+        Decimal::from(0)
+    );
     // 受控时钟，买卖事件和入账各相隔十纳秒。11 的资金费属于本轮，31 的属于下一轮。
     let mut round = Round::default();
     for (side, event, applied) in [("BUY", "10", "20"), ("SELL", "30", "40")] {
@@ -145,13 +405,24 @@ pub(super) fn cycles(
     report: &mut Value,
 ) -> Result<()> {
     let n = array(&report["items"])?.len();
-    if n == 0 || stats.get("profile").is_none() {
+    let active = !report["open_position"].is_null();
+    if (n == 0 && !active) || stats.get("profile").is_none() {
         return Ok(());
     }
     let mut rounds = BTreeMap::new();
     for item in array(&report["items"])? {
         rounds.insert(text(&item["cycle"])?.to_owned(), Round::default());
     }
+    let open_id = if active {
+        let count = text(&report["closed_count"])?
+            .parse::<usize>()
+            .map_err(|_| Error::Integrity)?;
+        let id = count.checked_add(1).ok_or(Error::Integrity)?.to_string();
+        rounds.insert(id.clone(), Round::default());
+        Some(id)
+    } else {
+        None
+    };
     let mut held = false;
     let mut cycle = 0usize;
     observe(members, stats, |row| {
@@ -162,10 +433,7 @@ pub(super) fn cycles(
                 cycle += 1;
             }
             if let Some(round) = rounds.get_mut(&cycle.to_string()) {
-                let pnl = (decimal(&state["close"])? - decimal(&state["average_cost"])?)
-                    * quantity.clone();
-                round.high = round.high.clone().max(pnl.clone());
-                round.low = round.low.clone().min(pnl);
+                round.observe(&row, &quantity)?;
             }
         }
         held = !quantity.is_zero();
@@ -177,6 +445,12 @@ pub(super) fn cycles(
         }
         Ok(())
     })?;
+    if let Some(id) = open_id {
+        rounds
+            .remove(&id)
+            .ok_or(Error::Integrity)?
+            .open(&mut report["open_position"])?;
+    }
     let flows = funding(members, stats)?;
     for i in 0..n {
         let item = &mut report["items"][i];

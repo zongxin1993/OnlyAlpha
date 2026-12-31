@@ -49,6 +49,9 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         result["optional_parameters"] = json!({"open_threshold":"decimal","close_threshold":"decimal","signal_direction":"integer"});
     }
     for name in onlyalpha_strategy::management::PARAMETERS {
+        if !is_conditional(entry) && name.ends_with("_atr_milli") {
+            continue;
+        }
         result["optional_parameters"][name] = json!("integer");
     }
     Ok(result)
@@ -94,14 +97,13 @@ fn plan_aliases<'a>(
     params: &'a BTreeMap<String, StrategyParameter>,
 ) -> Result<Vec<&'a str>> {
     if is_conditional(entry) {
-        return Ok(onlyalpha_strategy::conditions::plan(params)
-            .map_err(|_| Error::Invalid)?
-            .aliases());
+        return onlyalpha_strategy::conditions::declared_aliases(params)
+            .map_err(|_| Error::Invalid);
     }
     Ok(callback_factors(entry)?.to_vec())
 }
 
-fn parse_trade_parameters(
+pub(super) fn parse_trade_parameters(
     plan: &Value,
     rules: &Value,
     entry: &str,
@@ -153,6 +155,9 @@ fn parse_trade_parameters(
             if value.get("equity_bps").is_some() {
                 tag = "equity_bps"
             }
+            if value.get("risk_bps").is_some() {
+                tag = "risk_bps";
+            }
         }
         if tag == "conditions" {
             let rules = onlyalpha_strategy::conditions::Conditions::from_record(value)
@@ -165,12 +170,16 @@ fn parse_trade_parameters(
         if raw.len() > 64 {
             return Err(Error::Invalid);
         }
-        let parameter = if tag == "equity_bps" {
+        let parameter = if matches!(tag, "equity_bps" | "risk_bps") {
             let bps = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
             if bps.to_string() != raw || !(1..=10000).contains(&bps) {
                 return Err(Error::Invalid);
             }
-            StrategyParameter::EquityBps(bps)
+            if tag == "risk_bps" {
+                StrategyParameter::RiskBps(bps)
+            } else {
+                StrategyParameter::EquityBps(bps)
+            }
         } else if tag == "integer" {
             let n = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
             if n.to_string() != raw
@@ -208,7 +217,8 @@ fn parse_trade_parameters(
         };
         params.insert(name.to_owned(), parameter);
     }
-    onlyalpha_strategy::management::Management::parse(&params).map_err(|_| Error::Invalid)?;
+    onlyalpha_strategy::management::Management::validate_plan(&params)
+        .map_err(|_| Error::Invalid)?;
     if let (Some(StrategyParameter::Integer(open)), Some(StrategyParameter::Integer(close))) =
         (params.get("open_at_ns"), params.get("close_at_ns"))
         && open >= close
@@ -236,6 +246,7 @@ pub(in crate::admission) fn public_parameters(definition: &StrategyDefinition) -
             StrategyParameter::Notional(n) => {
                 json!({"notional":canonical_decimal(n).ok_or(Error::Corrupt)?})
             }
+            StrategyParameter::RiskBps(n) => json!({"risk_bps":n.to_string()}),
             StrategyParameter::EquityBps(n) => json!({"equity_bps":n.to_string()}),
             StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
             StrategyParameter::Decimal(n) => {
@@ -307,6 +318,9 @@ pub(super) fn assemble(
         descriptor["blend_revision_fingerprint"] = config["revision_fingerprint"].clone();
         descriptor["configuration_fingerprint"] = config["configuration_fingerprint"].clone();
     }
+    let needs_atr = onlyalpha_strategy::management::Management::validate_plan(&params)
+        .map_err(|_| Error::Invalid)?
+        .uses_atr();
     let mut bindings = BTreeMap::new();
     let mut publications = json!({});
     for (alias, source) in sources.as_object().ok_or(Error::Invalid)? {
@@ -316,6 +330,12 @@ pub(super) fn assemble(
             &parse_parameters(&source["parameters"])?,
         )
         .map_err(build_error)?;
+        if needs_atr
+            && alias == "atr"
+            && (factor.asset_name() != "atr" || !crate::factor_build::is_atr(&preview.expression))
+        {
+            return Err(Error::Conflict);
+        }
         bindings.insert(
             alias.to_owned(),
             FactorBinding {
@@ -353,6 +373,7 @@ async fn prepare(
     plan: &Value,
     manager: &MemoryManager,
     expected: Option<&BTreeMap<&str, &crate::publication::ResearchComparison>>,
+    template: Option<&Value>,
 ) -> std::result::Result<(Value, Value), Value> {
     validate_strategy_plan(plan).map_err(admission_error)?;
     let saved = if plan["blend"].is_null() {
@@ -402,6 +423,15 @@ async fn prepare(
             for (alias, factor) in factors {
                 let ready = factor.ready;
                 let expr = factor.plan.expression();
+                if let Some(hints) = template {
+                    let publication = published.get(&alias).ok_or(Error::Corrupt)?;
+                    templates::verify_hint(
+                        &hints[&alias],
+                        publication.asset_name(),
+                        expr,
+                        &factor.plan.parameters.payload,
+                    )?;
+                }
                 if let Some(expected) = expected {
                     let publication = published.get(&alias).ok_or(Error::Corrupt)?;
                     let study = expected.get(alias.as_str()).ok_or(Error::Corrupt)?;
@@ -547,7 +577,7 @@ async fn from_research(
         .iter()
         .map(|(&alias, (study, _, _))| (alias, &study.identity))
         .collect();
-    let (callback, _) = prepare(service, subject, &plan, manager, Some(&expected)).await?;
+    let (callback, _) = prepare(service, subject, &plan, manager, Some(&expected), None).await?;
     let result = editor::editable(&callback).map_err(admission_error)?;
     for (&alias, r) in &refs {
         let (_, attempt, _) = &studies[alias];
@@ -598,12 +628,27 @@ pub(in crate::admission) async fn author_strategy(
             Ok(view)
         }
         "strategy_from_research" => from_research(service, subject, body, manager).await,
+        "list_strategy_templates" => templates::catalog(body).map_err(admission_error),
+        "strategy_from_template" => {
+            let (plan, hints) = templates::plan(body).map_err(admission_error)?;
+            let (callback, _) = prepare(
+                service,
+                subject,
+                &plan,
+                manager,
+                None,
+                plan["blend"].is_null().then_some(&hints),
+            )
+            .await?;
+            editor::editable(&callback).map_err(admission_error)
+        }
         "describe_strategy" => strategy_requirements(body).map_err(admission_error),
-        "preview_strategy" => prepare(service, subject, body, manager, None)
+        "preview_strategy" => prepare(service, subject, body, manager, None, None)
             .await
             .map(|(_, v)| v),
         "save_strategy_draft" => {
-            let (callback, _) = prepare(service, subject, &body["plan"], manager, None).await?;
+            let (callback, _) =
+                prepare(service, subject, &body["plan"], manager, None, None).await?;
             let request = save_request(body, callback).map_err(admission_error)?;
             service
                 .strategy_operation(subject, "save_private_strategy_draft", &request)
@@ -759,6 +804,43 @@ pub(super) mod tests {
                 assemble(&plan, descriptor(entry), &plan["factors"], None, &sources).unwrap();
             let restored = editor::editable(&callback).unwrap();
             assert_eq!(restored["strategy_parameters"], plan["strategy_parameters"]);
+            let mut protected = plan.clone();
+            protected["strategy_parameters"][qty] = json!({"risk_bps":"10"});
+            assert!(validate_strategy_plan(&protected).is_err());
+            protected["strategy_parameters"]["stop_atr_milli"] = json!({"integer":"1500"});
+            assert!(validate_strategy_plan(&protected).is_err());
+            protected["factors"]["atr"] = plan["factors"]["fast"].clone();
+            let mut bound = sources.clone();
+            bound.insert(
+                "atr".to_string(),
+                PublishedFactor::test_publication("atr", crate::factor_build::PRICE_ASSETS[0].1),
+            );
+            assert!(
+                assemble(
+                    &protected,
+                    descriptor(entry),
+                    &protected["factors"],
+                    None,
+                    &bound
+                )
+                .is_err()
+            );
+            bound.insert(
+                "atr".to_string(),
+                PublishedFactor::test_publication("atr", crate::factor_build::VOLUME_ASSETS[0].1),
+            );
+            let frozen = assemble(
+                &protected,
+                descriptor(entry),
+                &protected["factors"],
+                None,
+                &bound,
+            )
+            .unwrap();
+            assert_eq!(
+                editor::editable(&frozen).unwrap()["strategy_parameters"],
+                protected["strategy_parameters"]
+            );
             for size in [json!({"notional":"200"}), json!({"equity_bps":"2000"})] {
                 let mut scaled = plan.clone();
                 scaled["strategy_parameters"][qty] = size.clone();

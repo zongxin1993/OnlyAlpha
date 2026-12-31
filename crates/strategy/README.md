@@ -16,11 +16,11 @@
 
 ## 公开接口
 
-[开仓规模](src/sizing.rs)由 `StrategyParameter` 的 `Decimal`、`Notional` 或 `EquityBps` 表示。`InstrumentContext::opening_quantity` 按买入限价、权益、乘数和数量步长换算。金额不足一步返回零，冻结规则缺失或标的不符时报错。`sizing::opening_hold_reason` 区分零手与换算数量超出目标精度，二者均维持原仓。动态参数只用于原生分钟策略。
+[开仓规模](src/sizing.rs)由 `StrategyParameter` 的 `Decimal`、`Notional`、`EquityBps` 或 `RiskBps` 表示。`risk_budget` 返回按权益计算的单笔预算，`managed_size` 分别按止损距离和名义上限向下取整后取较小量。`InstrumentContext::opening_block` 在 ATR 缺失、非正或止损距离无效时给出维持原因。`InstrumentContext::opening_quantity` 按买入限价、权益、乘数和数量步长换算。金额不足一步返回零，冻结规则缺失或标的不符时报错。`sizing::opening_hold_reason` 区分零手与换算数量超出目标精度，二者均维持原仓。动态参数只用于原生分钟策略。
 
-[条件策略](src/conditions.rs)的 `Conditions::from_record` 校验两个独立的非空条件组，`aliases` 提供精确的绑定集合。`ConditionClock::advance` 读取当前值、前一柱的值和持仓状态，按单标的跟踪两层条件的连续确认、变化触发和归零后重置。`Evaluation::confirming` 表示当前方向已具备触发资格、仍需后续柱确认。按需输出逐项证据。`interrupt_sequence` 在同标的时间缺口处清空连续确认，保留归零后等待状态。缺值返回未就绪，未声明的别名返回错误。`StrategyParameter::Conditions` 仅供原生入口。订单管理在平仓确认后计数冷却期，按持仓内最高可见收盘价判断移动止损。
+[条件策略](src/conditions.rs)的 `Conditions::from_record` 校验两个独立的非空条件组，`aliases` 列出条件引用，`declared_aliases` 按冻结参数调用 `required_aliases`，补入止损需要的 `atr`，去重后至多八项。`ConditionClock::advance` 读取当前值、前一柱的值和持仓状态，按单标的跟踪两层条件的连续确认、变化触发和归零后重置。`Evaluation::confirming` 表示当前方向已具备触发资格、仍需后续柱确认。按需输出逐项证据。`interrupt_sequence` 在同标的时间缺口处清空连续确认，保留归零后等待状态。缺值返回未就绪，未声明的别名返回错误。`StrategyParameter::Conditions` 仅供原生入口。订单管理在平仓确认后计数冷却期，按持仓内最高可见收盘价判断移动止损。
 
-[独立信号](src/weighted.rs)通过 `DualSignals` 校验两组方向和阈值，按可见因子决定开多或退出。[订单管理](src/management.rs)的 `Management::parse` 校验冻结的整数参数，`OrderClock::apply` 按单标的有序收盘和实际仓位生成决策。每次回放使用独立计数，未知订单不重复提交。撤销决策仅表达请求，成交和终态由执行端口确认。
+[独立信号](src/weighted.rs)通过 `DualSignals` 校验两组方向和阈值，按可见因子决定开多或退出。[订单管理](src/management.rs)的 `Management::parse` 校验冻结的整数参数，`validate_plan` 另查规模与止损的组合。`distance` 返回初始止损距离。`protection` 从实际成本、可见峰值和入场 ATR 计算各条保护线，`Protection::effective_stop` 取有效下限中的最高值。价格输入非法时返回错误。`OrderClock::apply` 按单标的有序收盘和实际仓位生成决策。每次回放使用独立计数，未知订单不重复提交。撤销决策仅表达请求，成交和终态由执行端口确认。
 
 [限价参数](src/limits.rs)由 `CloseOffsets::from_params` 校验。成对固定限价返回 `None`，成对基点偏移返回定价规则。原生回调通过 `InstrumentContext::limit_price` 取得价格。相对限价只接受当前收盘价和正的价格步长，买入向下、卖出向上取整，缺少基准或取整后非正时报错。[单因子阈值](src/weighted.rs)按 `SignalThresholds` 中的方向比较，等于边界时维持。
 

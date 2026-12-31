@@ -28,7 +28,16 @@ impl<'a> Holding<'a> {
             super::text(m, "quantity")?.to_owned()
         } else {
             let read = |r, k| super::checked(super::text(r, k)?.parse());
-            let size = super::super::order_size(m)?;
+            // 首根开盘没有可见的入场 ATR。风险策略的买入持有基准按名义上限建仓。
+            use onlyalpha_strategy::callback::StrategyParameter;
+            let size = match super::super::order_size(m)? {
+                StrategyParameter::RiskBps(_) => StrategyParameter::EquityBps(
+                    m["management"]["max_position_bps"]
+                        .as_i64()
+                        .unwrap_or(10000),
+                ),
+                size => size,
+            };
             super::checked(size.opening_size(
                 &read(m, "initial_cash")?,
                 &read(open, "value")?,

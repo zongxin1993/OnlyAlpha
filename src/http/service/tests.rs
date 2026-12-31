@@ -449,8 +449,8 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "execution_prefix":"2","nav":"1000.00000000","high_water_mark":"1000.00000000","drawdown":null}]);
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
-        "configuration_changes":{"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},
-        "first_divergence":{"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "configuration_changes":{"management":[],"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},
+        "left_risk":null,"right_risk":null,"first_divergence":{"sizing_ns":null,"protection_ns":null,"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
@@ -466,7 +466,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     let analysis = json!({"statistics":statistics,"offset":"0","next_cursor":null,"closed_count":"0",
         "winning":"0","losing":"0","break_even":"0","win_rate":null,"profit_factor":null,"payoff_ratio":null,
         "expectancy":null,"gross_pnl":"0.00000000","net_pnl":"0.00000000","fees":"0.00000000",
-        "open_position":{"opened_ns":"1796085000000000001","quantity":"0.00300","fees":"0.00000000"},"items":[]});
+        "open_position":{"detail":null,"opened_ns":"1796085000000000001","quantity":"0.00300","fees":"0.00000000"},"items":[]});
     let other = json!({"run_id":"1c1dd957-907f-4a3d-b0f3-8798c2d9a1ed","publication_fingerprint":"9".repeat(64)});
     let group = json!({"runs":[publication,other],"limit":1,"cursor":null});
     let first = json!({"details":details,"input_differences":[],"total_return":"0.00000000",
@@ -1112,6 +1112,11 @@ fn check_report_responses() {
     original["items"][0]["run"]["owner"] = json!("writer");
     assert!(history::<BacktestHistory>(original).is_err());
     assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
+    analysis["open_position"]
+        .as_object_mut()
+        .unwrap()
+        .remove("detail");
+    assert!(decode::<BacktestAnalysis>(&analysis).is_err());
     analysis["open_position"] = Value::Null;
     analysis["items"] = json!([{"attribution":null,"cycle":"1","opened_ns":"100","closed_ns":"200","holding_ns":"100",
         "quantity":"0.001","gross_pnl":"1","fees":"0.002","net_pnl":"0.998","fill_count":"2"}]);
@@ -1356,7 +1361,7 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let current = json!({"strategy_id":id});
     let copy = json!({"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64)});
     let pair = json!({"strategy_id":id,"left_revision_fingerprint":"b".repeat(64),"right_revision_fingerprint":"c".repeat(64)});
-    let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"configuration_changes":{"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},"changed_factors":[],"changed_parameters":[]});
+    let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"configuration_changes":{"management":[],"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},"changed_factors":[],"changed_parameters":[]});
     let edit = json!({"plan":plan,"status":status});
     let directory = json!({"items":[status],"next_cursor":null});
     let refs = json!([{"alias":"fast","run_id":ID,"publication_fingerprint":"a".repeat(64)},{"alias":"slow","run_id":PREP,"publication_fingerprint":"b".repeat(64)}]);
@@ -1387,6 +1392,17 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     study_inner["target"] = conditional_inner["target"].clone();
     let mut draft = save.clone();
     draft["plan"] = conditional.clone();
+    let list =
+        json!({"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE","template_id":"average"});
+    let templates = json!({"items":[{"target":target,"template_id":"average","title":"双均线",
+        "strategy_parameters":{"target_quantity":{"notional":"200"},"buy_offset_bps":{"integer":"35"},"sell_offset_bps":{"integer":"-35"}},
+        "factors":{"fast":{"asset":"ema","period":5},"slow":{"asset":"ema","period":20}},"requires_saved_blend":false}]});
+    let binding = json!({"factor_confirmation_command_id":ID,"factor_publication_command_id":PREP});
+    let mut from_template = list.clone();
+    from_template["factors"] = json!({"fast":binding,"slow":binding});
+    from_template["blend"] = Value::Null;
+    let mut derived = plan.clone();
+    derived["strategy_parameters"] = templates["items"][0]["strategy_parameters"].clone();
     let mut draft_inner = draft.clone();
     draft_inner["plan"] = conditional_inner.clone();
     vec![
@@ -1403,6 +1419,20 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
             plan,
             inner,
             preview,
+        ),
+        (
+            "strategies/templates",
+            "list_strategy_templates",
+            list.clone(),
+            list,
+            templates,
+        ),
+        (
+            "strategies/from-template",
+            "strategy_from_template",
+            from_template.clone(),
+            from_template,
+            derived,
         ),
         (
             "strategies/drafts",
@@ -1541,6 +1571,8 @@ fn check_factor_roles() {
         }
         match op {
             "describe_strategy" => check::<StrategyRequirements>(reply),
+            "list_strategy_templates" => check::<StrategyTemplates>(reply),
+            "strategy_from_template" => check::<StrategyPlan>(reply),
             "preview_strategy" => check::<StrategyPreview>(reply),
             "save_strategy_draft" => check::<StrategySaved>(reply),
             "list_strategy_drafts" => check::<StrategyDraftDirectory>(reply),
@@ -1624,6 +1656,16 @@ fn check_factor_roles() {
 
 #[test]
 fn strict_grants_and_exact_protocol_values() {
+    let mut query = json!({"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE"});
+    assert!(decode::<StrategyTemplatesQuery>(&query).is_err());
+    query["template_id"] = Value::Null;
+    let query = decode::<StrategyTemplatesQuery>(&query)
+        .unwrap()
+        .record()
+        .unwrap();
+    let listing = crate::admission::templates::catalog(&query).unwrap();
+    assert_eq!(listing["items"].as_array().unwrap().len(), 12);
+    assert!(decode::<StrategyTemplates>(&listing).is_ok());
     check_factor_roles();
     check_report_responses();
     let filters = json!({"strategy_id":"private.strategy.moving_average","strategy_revision_fingerprint":"e".repeat(64),

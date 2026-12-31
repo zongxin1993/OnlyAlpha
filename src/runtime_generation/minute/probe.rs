@@ -653,7 +653,7 @@ mod tests {
     fn weighted_usdm(
         buy: &str,
         sell: &str,
-        bind: fn(&mut Value),
+        bind: impl FnOnce(&mut Value),
         check: impl FnOnce(&[&Value]),
     ) -> (Value, Value) {
         use calculation::{official_history, slices};
@@ -675,7 +675,9 @@ mod tests {
         request["references"] = frozen.references().unwrap();
         calculation::validate_verified(request, &result, replay, check).unwrap();
         let benchmark = &result["close_curve"]["benchmark"];
-        if projected["minute"]["model"]["quantity"].is_object() {
+        if projected["minute"]["model"]["quantity"].is_object()
+            || projected["minute"]["model"]["quantity"] == "0.003"
+        {
             // 200 USDT / 58900.20 按 0.001 向下取整。独立核算八槽资金费和 0.08835030 开仓费。
             assert_eq!(benchmark["quantity"], "0.003");
             assert_eq!(benchmark["funding"]["net"], "-0.03325482");
@@ -887,6 +889,31 @@ mod tests {
             |events| official_history::check_condition(events, false, "cross_trail"),
         );
         check_condition_usdm(result, projected);
+    }
+    #[test]
+    fn official_three_day_ema_risk_usdm() {
+        check_protected_usdm("ema_risk")
+    }
+    #[test]
+    fn official_three_day_macd_protected_usdm() {
+        check_protected_usdm("macd_protected")
+    }
+    #[test]
+    fn official_three_day_reentry_atr_usdm() {
+        check_protected_usdm("reentry_atr")
+    }
+    #[test]
+    fn official_three_day_breakout_risk_usdm() {
+        check_protected_usdm("breakout_risk")
+    }
+    fn check_protected_usdm(name: &str) {
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| calculation::official_history::bind_compound(r, name),
+            calculation::official_history::check_compound,
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
     }
     #[test]
     fn official_three_day_ema_trend_usdm() {

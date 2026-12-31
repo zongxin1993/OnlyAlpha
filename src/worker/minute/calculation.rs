@@ -226,6 +226,9 @@ fn order_size(model: &Value) -> Result<StrategyParameter> {
     } else if size.get("notional").is_some() {
         checked(crate::admission::exact_fields(size, &["notional"]))?;
         StrategyParameter::Notional(checked(text(size, "notional")?.parse())?)
+    } else if size.get("risk_bps").is_some() {
+        checked(crate::admission::exact_fields(size, &["risk_bps"]))?;
+        StrategyParameter::RiskBps(number(size, "risk_bps")?)
     } else {
         checked(crate::admission::exact_fields(size, &["equity_bps"]))?;
         StrategyParameter::EquityBps(number(size, "equity_bps")?)
@@ -258,7 +261,6 @@ pub(super) fn strategy(
                     .is_some_and(|o| o.len() == params.len()),
             "MINUTE_MANAGEMENT",
         )?;
-        checked(onlyalpha_strategy::management::Management::parse(&params))?;
     }
     let conditional = crate::admission::is_conditional(text(model, "entry_point")?);
     if conditional {
@@ -452,12 +454,24 @@ impl<'a> Run<'a> {
             )
         };
         let calendar = calendar(profile)?;
+        let records = factor_records(input, probe);
         let factors = checked(crate::admission::minute_factors(
             text(m, "entry_point")?,
-            &factor_records(input, probe),
+            &records,
             count,
         ))?;
         let definition = strategy(replay.as_ref(), &calendar, m, manifest, &factors)?;
+        if checked(onlyalpha_strategy::management::Management::validate_plan(
+            definition.params(),
+        ))?
+        .uses_atr()
+        {
+            require(
+                crate::admission::frozen_atr(&records, &factors),
+                "MINUTE_ATR_BINDING",
+            )?;
+        }
+        drop(records);
         let artifact = text(input, "artifact")?;
         let (runtime, generation) = if probe {
             ("minute-execution-probe", artifact)

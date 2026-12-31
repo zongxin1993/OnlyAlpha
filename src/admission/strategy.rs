@@ -74,7 +74,12 @@ pub(super) fn configuration_changes(left: &Value, right: &Value) -> Value {
             .cloned()
     };
     let (x, y) = (size(left), size(right));
-    json!({"conditions":conditions,"size_changed":x!=y,"left_size":x,"right_size":y})
+    let management = onlyalpha_strategy::management::PARAMETERS
+        .into_iter()
+        .filter(|&k| left[k] != right[k])
+        .map(|k| json!({"path":k,"left":left[k]["integer"],"right":right[k]["integer"]}))
+        .collect::<Vec<_>>();
+    json!({"conditions":conditions,"management":management,"size_changed":x!=y,"left_size":x,"right_size":y})
 }
 
 #[cfg(test)]
@@ -97,6 +102,7 @@ fn diff_keeps_nested_clause_paths_and_sizing_units() {
 pub(super) mod editor;
 mod history;
 mod product;
+pub(crate) mod templates;
 pub(super) use product::{author_strategy, public_parameters};
 pub(crate) use product::{
     strategy_requirements, validate_research_strategy, validate_strategy_plan,
@@ -132,7 +138,7 @@ mod weighted_spot_strategy;
 #[path = "../../examples/strategy/weighted_usdm_strategy.rs"]
 mod weighted_usdm_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
-pub(crate) use minute::{minute_callback, minute_factors};
+pub(crate) use minute::{frozen_atr, minute_callback, minute_factors};
 
 use history::original_revision;
 use moving_average_strategy::MovingAverageStrategy;
@@ -502,6 +508,9 @@ async fn verify_published_factors(
     let entry = text(&callback["entry_point"])?;
     let definition = callback_definition(callback)?;
     let blend = weighted::linked(tx, subject, callback, &definition).await?;
+    let needs_atr = onlyalpha_strategy::management::Management::validate_plan(definition.params())
+        .map_err(|_| Error::Invalid)?
+        .uses_atr();
     let factors = definition.factors().clone();
     let minute_mean = is_average(entry)
         && definition.params().len()
@@ -527,7 +536,8 @@ async fn verify_published_factors(
         let published = load_confirmed_publication(tx, subject, &confirmation, &publication)
             .await
             .map_err(factor_error)?;
-        if source["factor_id"] != published.factor_id()
+        if (needs_atr && alias == "atr" && published.asset_name() != "atr")
+            || source["factor_id"] != published.factor_id()
             || binding.revision != published.revision_fingerprint()
         {
             return Err(Error::Conflict);
@@ -550,7 +560,9 @@ async fn verify_published_factors(
                 || is_dual(entry)
                 || is_conditional(entry),
         )?;
-        if binding.expression_sha256 != plan.binding().expression_sha256() {
+        if (needs_atr && alias == "atr" && !crate::factor_build::is_atr(plan.expression()))
+            || binding.expression_sha256 != plan.binding().expression_sha256()
+        {
             return Err(Error::Conflict);
         }
         if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY)

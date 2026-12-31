@@ -100,6 +100,8 @@ impl Contract {
                                 "observe_factor_proposal"
                                     | "read_factor_bases"
                                     | "factor_build_status"
+                                    | "list_strategy_templates"
+                                    | "strategy_from_template"
                                     | "describe_strategy"
                                     | "preview_strategy"
                                     | "list_strategy_drafts"
@@ -168,6 +170,8 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             list_strategies::CONTRACT,
             "分页列出本人已发布的策略修订、入口和绑定因子。首次 cursor 传 null。",
         ),
+        (list_strategy_templates::CONTRACT,"按市场和标的查模板。可指定模板 ID 读取默认参数和所需因子。"),
+        (strategy_from_template::CONTRACT,"用本人明确指定的因子或组合发布生成可编辑计划。仅预检，不保存或启动回测。"),
         (describe_strategy::CONTRACT, "按分钟回测入口、市场和标的查询必需的参数及因子别名。"),
         (preview_strategy::CONTRACT, "按本人因子或已保存的组合修订试装分钟策略，复核 READY、参数和预热，只返回绑定摘要，不写入。"),
         (save_strategy_draft::CONTRACT, "凭预检指纹和原发布、草稿双指纹保存本人分钟策略。首次两个预期指纹均传 null。"),

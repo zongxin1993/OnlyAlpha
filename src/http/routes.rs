@@ -351,6 +351,20 @@ post!(
     "list_strategies"
 );
 post!(
+    list_strategy_templates,
+    "/v1/strategies/templates",
+    StrategyTemplatesQuery,
+    StrategyTemplates,
+    "list_strategy_templates"
+);
+post!(
+    strategy_from_template,
+    "/v1/strategies/from-template",
+    StrategyFromTemplate,
+    StrategyPlan,
+    "strategy_from_template"
+);
+post!(
     describe_strategy,
     "/v1/strategies/describe",
     StrategyTarget,
@@ -802,6 +816,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(list_factors))
         .routes(routes!(list_strategies))
         .routes(routes!(inspect_strategy))
+        .routes(routes!(list_strategy_templates))
+        .routes(routes!(strategy_from_template))
         .routes(routes!(describe_strategy))
         .routes(routes!(preview_strategy))
         .routes(routes!(save_strategy_draft))

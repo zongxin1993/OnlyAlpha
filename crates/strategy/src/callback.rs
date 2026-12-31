@@ -358,6 +358,7 @@ pub enum StrategyParameter {
     Conditions(crate::conditions::Conditions),
     Notional(OnlyDecimal),
     EquityBps(i64),
+    RiskBps(i64),
     Integer(i64),
     Decimal(OnlyDecimal),
 }

@@ -105,11 +105,15 @@ pub(crate) fn bar_reference(
         .then_some((name, bound))
 }
 
+/// 保护线需要价格单位的已认证 ATR，不能单凭别名或作者声明判断。
+pub(crate) fn is_atr(expr: &FactorExpr) -> bool {
+    CaseSuite::is_atr(expr)
+}
+
 pub(crate) fn supports_certification(expr: &FactorExpr) -> bool {
     CaseSuite::supports(expr)
 }
 
-#[cfg(test)]
 pub(crate) const PRICE_ASSETS: [(&str, &str, u64); 4] = [
     (
         "ema",

@@ -13,7 +13,7 @@ impl InstrumentStrategy for ConditionalUsdmStrategy {
     const FACTORS: &'static [&'static str] = &[];
 
     fn declared_factors(params: &BTreeMap<String, StrategyParameter>) -> StrategyResult<Vec<&str>> {
-        Ok(conditions::plan(params)?.aliases())
+        conditions::declared_aliases(params)
     }
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {

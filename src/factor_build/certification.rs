@@ -377,6 +377,10 @@ impl CaseSuite {
             .then_some(CasePlan::Fixed(golden))
     }
 
+    pub(super) fn is_atr(expr: &FactorExpr) -> bool {
+        // 周期 1 的 Where 在编译时折叠为已认证的真实波幅。
+        matches!(Self::plan(expr), Some(CasePlan::Bar("atr" | "trange")))
+    }
     pub(super) fn supports(expr: &FactorExpr) -> bool {
         Self::plan(expr).is_some()
     }
@@ -779,6 +783,7 @@ fn volume_assets_certify_dependencies_and_resume_each_vector_page() {
                 .certify()
                 .unwrap_or_else(|e| panic!("{name} {period} {e:?}"));
             let expr = build.expression();
+            assert_eq!(super::is_atr(expr), name == "atr");
             let request = json!({"signal":{"revision":published.revision_fingerprint(),
                 "asset":{"name":name,"source":source,"parameters":if *period==0{json!({})}else{json!({"period":period})}},
                 "expression":expr.canonical()}});

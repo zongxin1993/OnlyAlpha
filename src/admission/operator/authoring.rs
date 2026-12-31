@@ -27,7 +27,9 @@ impl Actor<'_> {
             }
             (
                 Self::StrategyAuthor,
-                "describe_strategy"
+                "list_strategy_templates"
+                | "strategy_from_template"
+                | "describe_strategy"
                 | "preview_strategy"
                 | "list_strategy_drafts"
                 | "strategy_from_research"
