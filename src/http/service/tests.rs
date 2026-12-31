@@ -431,7 +431,10 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     signals["total"] = json!("1440");
     signals["offset"] = json!("0");
     signals["next_cursor"] = json!(format!("1.{}", "c".repeat(64)));
-    signals["items"] = json!([{"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
+    signals["summary"] = json!({"bar_count":"1440","trigger_count":"0","no_order_count":"1440",
+        "open_count":"0","close_count":"0","order_count":"0","filled_count":"0","expired_count":"0",
+        "fill_rate":null,"expiry_rate":null,"unfilled_reasons":{}});
+    signals["items"] = json!([{"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
         "target_quantity":null,"action":null,"reason":"预热","order_id":null,"order_status":null,"unfilled_reason":"NO_ORDER","trades":[]}]);
     let mut curve = page;
     curve["total"] = json!("1440");
@@ -949,6 +952,14 @@ fn check_report_responses() {
         routes::input::<BacktestSignalsQuery>(&query).unwrap(),
         query
     );
+    let mut filtered = query.clone();
+    filtered["filter"] = json!("UNFILLED");
+    assert_eq!(
+        routes::input::<BacktestSignalsQuery>(&filtered).unwrap(),
+        filtered
+    );
+    filtered["filter"] = json!("SHORT");
+    assert!(routes::input::<BacktestSignalsQuery>(&filtered).is_err());
     assert!(decode::<BacktestSignals>(&signals).is_ok());
     signals["items"][0]["factors"]["fast"] = json!(1.0);
     assert!(decode::<BacktestSignals>(&signals).is_err());
@@ -1298,7 +1309,7 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let mut target_inner = target.clone();
     target_inner["market"] = json!("SPOT");
     let requirements = json!({"entry_point":"moving_average_strategy","requires_saved_blend":false,
-        "factor_aliases":["fast","slow"],"required_parameters":{"target_quantity":"decimal","buy_limit":"decimal","sell_limit":"decimal"}});
+        "factor_aliases":["fast","slow"],"relative_limit_parameters":{"buy_offset_bps":"integer","sell_offset_bps":"integer"},"required_parameters":{"target_quantity":"decimal","buy_limit":"decimal","sell_limit":"decimal"}});
     let source = |period: &str| json!({"factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,"parameters":{"period":{"integer":period}}});
     let parameters = json!({"target_quantity":{"decimal":"0.003"},"buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59600"}});
     let plan = json!({"target":target,"strategy_parameters":parameters,"factors":{"fast":source("5"),"slow":source("20")},"blend":null});
@@ -1330,6 +1341,12 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"changed_factors":[],"changed_parameters":[]});
     let edit = json!({"plan":plan,"status":status});
     let directory = json!({"items":[status],"next_cursor":null});
+    let refs = json!([{"alias":"fast","run_id":ID,"publication_fingerprint":"a".repeat(64)},{"alias":"slow","run_id":PREP,"publication_fingerprint":"b".repeat(64)}]);
+    let from_wire = json!({"target":target,"strategy_parameters":parameters,"research":refs});
+    let from_inner =
+        json!({"target":target_inner,"strategy_parameters":parameters,"research":refs});
+    let history = json!({"strategy_id":id,"limit":2,"cursor":null});
+    let history_reply = json!({"items":[{"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64),"parent_revision_fingerprint":null,"entry_point":target["entry_point"],"definition_fingerprint":detail["definition_fingerprint"],"editable":true,"blend":null}],"next_cursor":null});
     let template = plan.clone();
     vec![
         (
@@ -1373,6 +1390,20 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
             publish.clone(),
             publish,
             result,
+        ),
+        (
+            "strategies/from-research",
+            "strategy_from_research",
+            from_wire,
+            from_inner,
+            template.clone(),
+        ),
+        (
+            "strategies/publications/history",
+            "strategy_revision_history",
+            history.clone(),
+            history,
+            history_reply,
         ),
         (
             "strategies/drafts/list",
@@ -1452,6 +1483,8 @@ fn check_factor_roles() {
             "save_strategy_draft" => check::<StrategySaved>(reply),
             "list_strategy_drafts" => check::<StrategyDraftDirectory>(reply),
             "current_strategy_draft" => check::<StrategyEdit>(reply),
+            "strategy_from_research" => check::<StrategyPlan>(reply),
+            "strategy_revision_history" => check::<StrategyHistory>(reply),
             "copy_strategy_revision" => check::<StrategyPlan>(reply),
             "compare_strategy_revisions" => check::<StrategyRevisionDiff>(reply),
             "observe_strategy_draft" => check::<StrategyDraftStatus>(reply),

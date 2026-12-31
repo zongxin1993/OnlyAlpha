@@ -38,15 +38,30 @@ fn frozen_prices_must_match_spot_precision_tick_and_bounds() {
     let rules = rules();
     let price = |value: &str| OnlyPrice::new(value.parse().unwrap(), 2).unwrap();
     let policy = SpotLimitPolicy::new(rules.clone(), price("1"), price("100")).unwrap();
-    assert_eq!(policy.price(OnlyOrderSide::Buy), &price("1"));
-    assert_eq!(policy.price(OnlyOrderSide::Sell), &price("100"));
+    let close = "52.03".parse().unwrap();
+    assert_eq!(
+        policy.price(OnlyOrderSide::Buy, &close).unwrap(),
+        price("1")
+    );
+    assert_eq!(
+        policy.price(OnlyOrderSide::Sell, &close).unwrap(),
+        price("100")
+    );
+    let relative =
+        SpotLimitPolicy::relative(rules.clone(), 2, CloseOffsets::new(0, 0).unwrap()).unwrap();
+    assert_eq!(
+        relative.price(OnlyOrderSide::Buy, &close).unwrap(),
+        price("52")
+    );
+    assert_eq!(
+        relative.price(OnlyOrderSide::Sell, &close).unwrap(),
+        price("52.05")
+    );
     assert_eq!(policy.record()["rules"], rules.to_record());
     let expires = OnlyTimestamp::from_datetime(rules.effective_to().unwrap());
     let quantity = OnlyQuantity::new("5".parse().unwrap(), 2).unwrap();
-    assert!(
-        matches!(policy.permits(OnlyOrderSide::Buy, &quantity, &expires),
-        Err(Error(code)) if code == "BACKTEST_REPLAY_SPOT_LIMIT_RULES")
-    );
+    assert!(matches!(policy.permits(&price("1"), &quantity, &expires),
+        Err(Error(code)) if code == "BACKTEST_REPLAY_SPOT_LIMIT_RULES"));
     for invalid in ["0.95", "1.01", "100.05"] {
         assert!(SpotLimitPolicy::new(rules.clone(), price(invalid), price("2")).is_err());
         assert!(SpotLimitPolicy::new(rules.clone(), price("1"), price(invalid)).is_err());

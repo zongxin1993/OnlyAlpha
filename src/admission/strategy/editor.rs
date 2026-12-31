@@ -20,7 +20,7 @@ pub(super) fn verify_target(callback: &Value, definition: &StrategyDefinition) -
     Ok(())
 }
 
-fn editable(callback: &Value) -> Result<Value> {
+pub(super) fn editable(callback: &Value) -> Result<Value> {
     let target = callback.get("author_target").ok_or(Error::Conflict)?;
     let definition = callback_definition(callback).map_err(|_| Error::Corrupt)?;
     let entry = text(&callback["entry_point"])?;
@@ -92,7 +92,7 @@ fn differences(left: &Value, right: &Value) -> Result<Value> {
 // 与查回原保存命令相同，返回前还要按当前凭据重开研究来源。目录逐项检查，版本比较覆盖两端。
 pub(super) fn blend_references<'a>(op: &str, view: &'a Value) -> Result<Vec<&'a Value>> {
     let rows: Vec<_> = match op {
-        "list_strategy_drafts" => view["items"]
+        "list_strategy_drafts" | "strategy_revision_history" => view["items"]
             .as_array()
             .ok_or(Error::Corrupt)?
             .iter()
@@ -190,6 +190,7 @@ pub(super) async fn read(
                 let plan = editable(&observation["draft"]["callback"])?;
                 Ok(json!({"status":product::status(observation)?,"plan":plan}))
             }
+            "strategy_revision_history" => history::page(authority, subject, id, body).await,
             "copy_strategy_revision" => {
                 exact_fields(body, &["strategy_id", "strategy_revision_fingerprint"])?;
                 published(
@@ -232,6 +233,10 @@ mod tests {
         let mut page = json!({"items":[a,{"blend":null},b,a]});
         assert_eq!(
             blend_references("list_strategy_drafts", &page).unwrap(),
+            [&a["blend"], &b["blend"]]
+        );
+        assert_eq!(
+            blend_references("strategy_revision_history", &page).unwrap(),
             [&a["blend"], &b["blend"]]
         );
         let pair = json!({"left":a,"right":b});

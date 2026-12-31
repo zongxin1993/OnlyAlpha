@@ -1,7 +1,7 @@
 //! 只读组合只引用原发布。按别名固定顺序与权重，不生成可发布的因子、策略或回测资格。
 use super::*;
 use crate::admission::{
-    strategy::MOVING_AVERAGE_ENTRY,
+    strategy::is_average,
     strategy_view::{self, View},
 };
 use onlyalpha_runtime::research::time_series::Descriptive;
@@ -184,7 +184,7 @@ impl Recipe<'_> {
                 differences.push("configuration");
             }
             Some(blend["weights"].clone())
-        } else if view.entry == MOVING_AVERAGE_ENTRY {
+        } else if is_average(&view.entry) {
             Some(json!({"fast":"0.5","slow":"-0.5"}))
         } else {
             None
@@ -450,6 +450,12 @@ mod tests {
         }
         params["weight_q18_fast"] = json!({"integer":500_000_000_000_000_000i64});
         params["weight_q18_slow"] = json!({"integer":-500_000_000_000_000_000i64});
+        // 两市场各自的双均线也能绑定同一方向的研究，跨市场仍会被拒绝。
+        let (_, means, assets) = strategy_view::tests::average_fixture(perpetual);
+        let average = strategy_view::resolve(&subject, &means, assets).unwrap();
+        let paired = check_view(&average, &body, fingerprint, studies).unwrap();
+        assert_eq!(paired["all_matched"], true);
+        assert_eq!(paired["handoff"]["research"].as_array().unwrap().len(), 2);
         let mut weighted = strategy_view::resolve(&subject, &pinned, publications).unwrap();
         let matched = check_view(&weighted, &body, fingerprint, studies).unwrap();
         crate::http::assert_blend_response(&matched, true);
@@ -518,6 +524,6 @@ mod tests {
             assert_eq!(mismatched["comparisons"][0]["same_graph"], false);
             studies.swap(0, 1);
         }
-        response["handoff"].clone()
+        paired["handoff"].clone()
     }
 }

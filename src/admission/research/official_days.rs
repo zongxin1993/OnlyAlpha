@@ -36,7 +36,17 @@ pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     input["sampling"]["replicates"] = json!(400);
     input["rows"] = Value::Array(rows);
     let mut assets = Vec::new();
-    if volume {
+    if events[0]["factors"].get("macd_bar").is_some() {
+        for (file, source) in crate::factor_build::macd::MEMBERS {
+            let name = file.strip_suffix(".json").unwrap();
+            assets.push((
+                name,
+                source,
+                if name.ends_with("_cross") { 34 } else { 33 },
+                json!({}),
+            ));
+        }
+    } else if volume {
         for (name, source) in crate::factor_build::VOLUME_ASSETS {
             assets.push((
                 name,
@@ -677,7 +687,7 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
                 verify_analysis(&signals, perpetual, period);
             }
             profiles.push(signals);
-            if !perpetual && horizon == 1 {
+            if horizon == 1 {
                 let alias = if period == 5 { "fast" } else { "slow" };
                 by_alias.insert(alias, study);
             }
@@ -692,16 +702,13 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
         profiles.drain(1..4);
         let handoff = crate::admission::report::verify_blend(&mut profiles, perpetual);
         verify_correlations(&mut profiles, perpetual);
-        // 双均线只接入现货。永续的单因子研究不推导开平仓策略。
-        if !perpetual {
-            let closes = days
-                .iter()
-                .flatten()
-                .map(|bar| bar.close().value().as_big_decimal().clone())
-                .collect::<Vec<_>>();
-            crate::admission::strategy_view::tests::verify_event_handoff(
-                &closes, by_alias, &handoff,
-            );
-        }
+        let closes = days
+            .iter()
+            .flatten()
+            .map(|bar| bar.close().value().as_big_decimal().clone())
+            .collect::<Vec<_>>();
+        crate::admission::strategy_view::tests::verify_event_handoff(
+            &closes, by_alias, &handoff, perpetual,
+        );
     }
 }

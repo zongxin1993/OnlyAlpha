@@ -9,8 +9,11 @@ class ThresholdSpotStrategy(Strategy):
         signal = ctx.factors["signal"]
         if signal is None:
             return ctx.hold(reason="threshold-hold")
-        if signal > ctx.params["open_threshold"] and ctx.position is None:
+        reverse = ctx.params.get("signal_direction", 1) == -1
+        enter = signal < ctx.params["open_threshold"] if reverse else signal > ctx.params["open_threshold"]
+        leave = signal > ctx.params["close_threshold"] if reverse else signal < ctx.params["close_threshold"]
+        if enter and ctx.position is None:
             return ctx.target_quantity(ctx.params["target_quantity"], reason="threshold-open")
-        if signal < ctx.params["close_threshold"] and ctx.position is not None:
+        if leave and ctx.position is not None:
             return ctx.target_quantity(0, reason="threshold-close")
         return ctx.hold(reason="threshold-hold")

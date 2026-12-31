@@ -232,6 +232,88 @@ pub(super) async fn authoring_state(
     Ok(Some(state))
 }
 
+fn history_token(
+    namespace: &str,
+    subject: &AuthenticatedSubject,
+    id: &str,
+    head: &Option<String>,
+    limit: u32,
+    next: &str,
+) -> Result<String> {
+    let hash = canonical(&json!([
+        "ONLYALPHA_STRATEGY_HISTORY_V1",
+        namespace,
+        subject.id(),
+        subject.research_sources(),
+        id,
+        head,
+        limit,
+        next
+    ]))?
+    .1;
+    Ok(format!("{next}.{hash}"))
+}
+
+pub(super) async fn page(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    id: &str,
+    body: &Value,
+) -> Result<Value> {
+    exact_fields(body, &["strategy_id", "limit", "cursor"])?;
+    let limit = body["limit"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or(Error::Invalid)?;
+    let cursor = match &body["cursor"] {
+        Value::Null => None,
+        v => Some(text(v)?),
+    };
+    let anchor = crate::admission::directory::page_arguments(limit, cursor)?;
+    let tx = authority.sql();
+    let state = authoring_state(tx, subject, id)
+        .await?
+        .ok_or(Error::Denied)?;
+    let token = |key: &str| {
+        history_token(
+            authority.semantic_store(),
+            subject,
+            id,
+            &state.current,
+            limit,
+            key,
+        )
+    };
+    // authoring_state 已重开完整父链并核对总数。游标仅用于在该链中定位本页。
+    let mut next = if let Some(raw) = cursor {
+        if raw != token(anchor)? || !state.versions.contains(anchor) {
+            return Err(Error::Conflict);
+        }
+        Some(anchor.to_owned())
+    } else {
+        state.current.clone()
+    };
+    let mut items = Vec::new();
+    for _ in 0..limit {
+        let Some(key) = next.take() else { break };
+        let original = read_revision(tx, subject, id, &key).await?;
+        let view =
+            crate::admission::strategy_view::load_record(authority, subject, &original).await?;
+        let callback = &original["callback"];
+        let blend = if view.blend.is_some() {
+            json!({"blend_id":callback["blend_id"],"revision_fingerprint":callback["blend_revision_fingerprint"]})
+        } else {
+            Value::Null
+        };
+        next = original["parent_revision_fingerprint"]
+            .as_str()
+            .map(str::to_owned);
+        items.push(json!({"strategy_id":id,"strategy_revision_fingerprint":key,"parent_revision_fingerprint":next,"entry_point":callback["entry_point"],
+        "definition_fingerprint":callback_definition(callback)?.fingerprint(),"editable":callback.get("author_target").is_some(),"blend":blend}));
+    }
+    Ok(json!({"items":items,"next_cursor":next.as_deref().map(token).transpose()?}))
+}
+
 fn draft_query<'a>(
     subject: &AuthenticatedSubject,
     request: &'a Value,
@@ -325,6 +407,27 @@ mod tests {
         (digest, link)
     }
 
+    #[test]
+    fn history_cursor_follows_one_head_and_strategy() {
+        let subject = owner();
+        let revision = "f".repeat(64);
+        let key = |space, id, head: &str, limit| {
+            history_token(space, &subject, id, &Some(head.into()), limit, &revision).unwrap()
+        };
+        let token = key("s", "a", "head", 2);
+        assert_eq!(
+            crate::admission::directory::page_arguments(2, Some(&token)).unwrap(),
+            revision
+        );
+        for other in [
+            key("other", "a", "head", 2),
+            key("s", "b", "head", 2),
+            key("s", "a", "changed", 2),
+            key("s", "a", "head", 3),
+        ] {
+            assert_ne!(token, other);
+        }
+    }
     #[test]
     fn draft_receipts_reject_rollback_forks_and_broken_history() {
         let (a, first) = save_link(FIRST, None, None);

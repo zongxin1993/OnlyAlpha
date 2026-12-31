@@ -70,7 +70,7 @@ pub(super) fn admit(
     )
 }
 
-fn intent_record(intent: &OrderIntent) -> Value {
+pub(super) fn intent_record(intent: &OrderIntent) -> Value {
     json!({"instrument":intent.instrument().to_string(),"side":intent.side().as_str(),
         "type":intent.order_type().as_str(),"quantity":intent.quantity().or_else(||intent.contract_quantity()).map(ToString::to_string),
         "price":intent.limit_price().map(ToString::to_string),"time_in_force":intent.time_in_force().as_str(),
@@ -163,7 +163,13 @@ pub(super) fn run(
     } else {
         None
     };
-    type Outcome = (OnlyTimestamp, Value, Option<Value>, Option<String>);
+    type Outcome = (
+        OnlyTimestamp,
+        Value,
+        Option<Value>,
+        Option<String>,
+        Option<String>,
+    );
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let continuous = mean
         || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
@@ -175,7 +181,9 @@ pub(super) fn run(
     let mut cursor = 0;
     let mut append = |batch: Vec<Value>, outcomes: &mut Vec<Outcome>| -> Result<()> {
         require(batch.len() == outcomes.len(), "MINUTE_CALLBACK_COUNT")?;
-        for (mut row, (at, values, intent, close)) in batch.into_iter().zip(outcomes.drain(..)) {
+        for (mut row, (at, values, intent, close, rejected)) in
+            batch.into_iter().zip(outcomes.drain(..))
+        {
             require(
                 row["timestamp_ns"] == checked(i64::try_from(at.unix_nanos()))?,
                 "MINUTE_CALLBACK_TIME",
@@ -211,6 +219,13 @@ pub(super) fn run(
                 row["intent"] == intent.unwrap_or(Value::Null),
                 "MINUTE_CALLBACK_INTENT",
             )?;
+            if let Some(code) = rejected {
+                require(
+                    row["decision"]["blocked"].is_null(),
+                    "MINUTE_ADMISSION_REJECTION",
+                )?;
+                row["decision"]["blocked"] = json!(code);
+            }
             if run.probe {
                 probe_rows.push(row);
             } else {
@@ -241,9 +256,13 @@ pub(super) fn run(
             }
             if bar.timestamp() != market.timestamp()
                 || bar.intents().len() > 1
-                || bar
-                    .decision_block()
-                    .is_some_and(|reason| !mean || reason != "CALLBACK_OPEN_ORDER_CONFLICT")
+                || bar.decision_block().is_some_and(|reason| match reason {
+                    "CALLBACK_OPEN_ORDER_CONFLICT" => !mean,
+                    "SPOT_LIMIT_RULES" => {
+                        run.policy.is_none() || run.model.get("offsets_bps").is_none()
+                    }
+                    _ => true,
+                })
             {
                 return Err(Error("MINUTE_DECISION_BLOCK".into()));
             }
@@ -261,6 +280,32 @@ pub(super) fn run(
             } else {
                 None
             };
+            let mut rejected = None;
+            for fact in bar.facts() {
+                let spot = match fact["kind"].as_str() {
+                    Some("SPOT_ADMISSION_REJECTED") => true,
+                    Some("PERPETUAL_ADMISSION_REJECTED") => false,
+                    _ => continue,
+                };
+                let reason = fact["reason"]
+                    .as_str()
+                    .ok_or_else(|| Error("MINUTE_ADMISSION_REJECTION".into()))?;
+                if rejected.is_some()
+                    || spot != run.policy.is_some()
+                    || bar.intents().len() != 1
+                    || !matches!(
+                        (spot, reason),
+                        (_, "EXECUTION_RISK_DENIED")
+                            | (
+                                false,
+                                "EXECUTION_MARKET_LIMIT_RULES" | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+                            )
+                    )
+                {
+                    return Err(Error("MINUTE_ADMISSION_REJECTION".into()));
+                }
+                rejected = Some(reason.to_owned());
+            }
             outcomes.push((
                 bar.timestamp().clone(),
                 // Runtime 将算子列无损转换为策略的规范十进制，去掉 Q12 的尾零。
@@ -269,6 +314,7 @@ pub(super) fn run(
                     .first()
                     .map(|item| intent_record(item.intent())),
                 close,
+                rejected,
             ));
         }
         Ok(())
@@ -318,7 +364,7 @@ pub(super) fn run(
                         &row.decision,
                         row.intent.as_ref(),
                     )?;
-                    if mean {
+                    if mean || row.decision_block.is_some() {
                         item["decision"]["blocked"] = json!(row.decision_block);
                     }
                     item["decision"]["identity"] = Value::String(row.decision_identity);

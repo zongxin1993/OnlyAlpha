@@ -10,9 +10,9 @@ use onlyalpha_runtime::trading::{
 use onlyalpha_strategy::callback::NativeInstrumentStrategy;
 
 pub(super) fn signals(entry: &str, definition: &StrategyDefinition) -> Result<[OnlyTimestamp; 2]> {
-    let names: &[&str] = match entry {
-        SPOT_MINUTE_ENTRY => &["target_quantity", "buy_limit", "sell_limit"],
-        USDM_MINUTE_ENTRY => &["quantity", "buy_limit", "sell_limit"],
+    let quantity = match entry {
+        SPOT_MINUTE_ENTRY => "target_quantity",
+        USDM_MINUTE_ENTRY => "quantity",
         _ => return Err(Error::Invalid),
     };
     let params = definition.params();
@@ -22,15 +22,11 @@ pub(super) fn signals(entry: &str, definition: &StrategyDefinition) -> Result<[O
         return Err(Error::Invalid);
     };
     const MINUTE: i64 = 60_000_000_000;
-    if params.len() != names.len() + 2
+    if !trade_fields(params, quantity, 5)
         || *open <= 0
         || open >= close
         || open % MINUTE != 0
         || close % MINUTE != 0
-        || names.iter().any(|name| {
-            !matches!(params.get(*name), Some(StrategyParameter::Decimal(q))
-                if !q.is_zero() && !q.is_negative())
-        })
     {
         return Err(Error::Invalid);
     }
@@ -119,8 +115,11 @@ pub(super) fn threshold_parameters(definition: &StrategyDefinition, entry: &str)
         _ => return Err(Error::Invalid),
     };
     let params = definition.params();
-    if params.len()!=5 || ![quantity,"buy_limit","sell_limit"].iter().all(|name|
-        matches!(params.get(*name),Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())) {
+    if !trade_fields(
+        params,
+        quantity,
+        5 + usize::from(params.contains_key("signal_direction")),
+    ) {
         return Err(Error::Invalid);
     }
     onlyalpha_strategy::weighted::thresholds(params).map_err(|_| Error::Invalid)?;
@@ -128,31 +127,29 @@ pub(super) fn threshold_parameters(definition: &StrategyDefinition, entry: &str)
 }
 
 pub(super) fn contract_mean_parameters(definition: &StrategyDefinition) -> Result<()> {
-    validate_trade_parameters(
-        definition.params(),
-        &["quantity", "buy_limit", "sell_limit"],
-    )
+    trade_fields(definition.params(), "quantity", 3)
+        .then_some(())
+        .ok_or(Error::Invalid)
 }
 
 pub(super) fn mean_parameters(definition: &StrategyDefinition, limit: bool) -> Result<()> {
-    let params = definition.params();
-    let names: &[&str] = if limit {
-        &["target_quantity", "buy_limit", "sell_limit"]
-    } else {
-        &["target_quantity"]
-    };
-    validate_trade_parameters(params, names)
+    trade_fields(
+        definition.params(),
+        "target_quantity",
+        if limit { 3 } else { 1 },
+    )
+    .then_some(())
+    .ok_or(Error::Invalid)
 }
 
-fn validate_trade_parameters(
+pub(super) fn trade_fields(
     params: &BTreeMap<String, StrategyParameter>,
-    names: &[&str],
-) -> Result<()> {
-    if params.len()!=names.len() || !names.iter().all(|name|
-        matches!(params.get(*name),Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())) {
-        return Err(Error::Invalid);
-    }
-    Ok(())
+    quantity: &str,
+    count: usize,
+) -> bool {
+    params.len() == count
+        && matches!(params.get(quantity),Some(StrategyParameter::Decimal(q)) if !q.is_zero()&&!q.is_negative())
+        && (count == 1 || onlyalpha_strategy::limits::CloseOffsets::from_params(params).is_ok())
 }
 
 /// 准备与执行共用装载路径。实际映像由装载方核验，不能由策略定义指定。
@@ -766,8 +763,14 @@ mod tests {
             )
         };
         let (strategy, factors) = load(&request["factors"]).unwrap();
-        let validation =
-            validate_minute(&replay, &strategy, &factors, &"2500.25".parse().unwrap()).unwrap();
+        let validation = validate_minute(
+            &replay,
+            &strategy,
+            &factors,
+            &"2500.25".parse().unwrap(),
+            &request["model"],
+        )
+        .unwrap();
         assert_eq!(validation["minimum_observations"], json!([5, 20]));
         assert_eq!(validation["complete_rows"], 113);
         for (key, value) in [
@@ -1699,8 +1702,14 @@ mod tests {
                 minute_callback(entry, image, def, factors, &replay, &calendar)
             };
             let (strategy, factors) = load(&definition, &close).unwrap();
-            let receipt =
-                validate_minute(&replay, &strategy, &factors, &"1000".parse().unwrap()).unwrap();
+            let receipt = validate_minute(
+                &replay,
+                &strategy,
+                &factors,
+                &"1000".parse().unwrap(),
+                &Value::Null,
+            )
+            .unwrap();
             assert_eq!(receipt["contract"], "ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1");
             assert_eq!(receipt["minimum_observations"], json!([1]));
             assert_eq!(receipt["complete_rows"], count);
@@ -1722,7 +1731,14 @@ mod tests {
                 )
                 .unwrap();
                 assert_eq!(
-                    validate_minute(&paged, &strategy, &factors, &"1000".parse().unwrap()).unwrap(),
+                    validate_minute(
+                        &paged,
+                        &strategy,
+                        &factors,
+                        &"1000".parse().unwrap(),
+                        &Value::Null
+                    )
+                    .unwrap(),
                     receipt
                 );
             }

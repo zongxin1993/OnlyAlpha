@@ -45,6 +45,130 @@ fn official_three_day_cross_spot() {
     );
 }
 
+#[test]
+fn official_three_day_macd_spot() {
+    check_signal_orders_spot(
+        crate::worker::minute::calculation::official_history::bind_macd,
+        35,
+        None,
+    );
+}
+
+#[test]
+fn official_three_day_insufficient_spot() {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_timed_insufficient(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_weighted_orders(events, true, &[], None);
+    })
+    .unwrap();
+    assert_eq!(
+        result["economic_result"]["final_account"]["cash"],
+        "120.00000000"
+    );
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
+fn official_three_day_timed_expiry_spot() {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_timed_relative(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_weighted_orders(events, true, &[], Some((1, "BUY")));
+    })
+    .unwrap();
+    assert_eq!(
+        result["economic_result"]["final_account"]["reserved"],
+        "0.00000000"
+    );
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
+fn official_three_day_rule_block_spot() {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    use onlyalpha_broker::digest;
+    let (mut request, mut dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    // 受控模拟的 175 USDT 单笔上限，前 61 次开仓条件成立但价格超限，直到第 322 根才可下单。
+    request["model"]["source_rules"]["maximum_notional"] = json!("175");
+    dataset["source_rules"] = request["model"]["source_rules"].clone();
+    request["source"] = onlyalpha_runtime::trading::backtest::Source::new(
+        &digest(&dataset["selection"]),
+        dataset["bars_fingerprint"].as_str().unwrap(),
+        &digest(&dataset),
+        request["bar_revision"].as_str().unwrap(),
+        0,
+        4320,
+    )
+    .unwrap()
+    .record();
+    official_history::bind_relative(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_weighted_orders(
+            events,
+            true,
+            &[(322, 323, "BUY", "58288.22")],
+            None,
+        );
+    })
+    .unwrap();
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
+fn official_three_day_relative_spot() {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_relative(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        // 三次信号的收盘价依次为 59114.99、59555.66、59008.82。买价向下，卖价向上取到分。
+        official_history::check_weighted_orders(
+            events,
+            true,
+            &[
+                (6, 7, "BUY", "59233.21"),
+                (102, 103, "SELL", "59436.55"),
+                (276, 277, "BUY", "59126.83"),
+            ],
+            None,
+        );
+    })
+    .unwrap();
+    let account = &result["economic_result"]["final_account"];
+    assert_eq!(account["cash"], "2323.47953000");
+    assert_eq!(account["reserved"], "0.00000000");
+    assert_eq!(account["asset_balances"]["BTC"]["available"], "0.00300000");
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
 fn check_positive_signals_spot(bind: fn(&mut Value)) {
     check_signal_orders_spot(bind, 6, None);
 }

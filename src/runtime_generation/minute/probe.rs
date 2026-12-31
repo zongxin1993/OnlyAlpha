@@ -717,6 +717,99 @@ mod tests {
         );
     }
 
+    #[test]
+    fn official_three_day_macd_usdm() {
+        check_signal_orders_usdm(calculation::official_history::bind_macd, 35, None);
+    }
+
+    #[test]
+    fn official_three_day_insufficient_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            official_history::bind_timed_insufficient,
+            |events| {
+                official_history::check_weighted_orders(events, false, &[], None);
+            },
+        );
+        assert_eq!(
+            result["economic_result"]["final_account"]["cash"],
+            "1000.00000000"
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
+    fn official_three_day_timed_expiry_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            official_history::bind_timed_relative,
+            |events| {
+                official_history::check_weighted_orders(events, false, &[], Some((2875, "BUY")));
+            },
+        );
+        assert_eq!(
+            result["economic_result"]["final_account"]["reserved_margin"],
+            "0.00000000"
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
+    fn official_three_day_rule_block_usdm() {
+        use calculation::official_history;
+        // 受控买入偏移让首个限价为 2382.40，乘以 0.002 后不足 5 USDT。全部意图都在受理前被拒绝。
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            official_history::bind_rejected_usdm,
+            |events| {
+                official_history::check_weighted_orders(events, false, &[], None);
+            },
+        );
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.00000000");
+        assert_eq!(account["cash"], "1000.00000000");
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
+    fn official_three_day_relative_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            official_history::bind_relative,
+            |events| {
+                // 59083.90、59530.30、59074.60 按 ±20 基点分别取到 0.10 的价格网格。
+                official_history::check_weighted_orders(
+                    events,
+                    false,
+                    &[
+                        (6, 7, "BUY", "59202.00"),
+                        (103, 104, "SELL", "59411.30"),
+                        (265, 266, "BUY", "59192.70"),
+                    ],
+                    None,
+                );
+            },
+        );
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.17780600");
+        assert_eq!(account["reserved_margin"], "0.00000000");
+        assert_eq!(
+            result["execution_facts"]["funding"]
+                .as_object()
+                .unwrap()
+                .len(),
+            9
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
     fn check_positive_signals_usdm(bind: fn(&mut Value)) {
         check_signal_orders_usdm(bind, 6, None);
     }

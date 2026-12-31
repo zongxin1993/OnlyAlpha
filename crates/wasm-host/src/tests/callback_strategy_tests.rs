@@ -462,6 +462,7 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
         |strategy: &WasmCallbackStrategy, name: &str, factor, visible_until: &OnlyTimestamp| {
             let factors = StrategyFactors::new(BTreeMap::from([(name.into(), factor)]));
             let context = InstrumentContext {
+                limit_basis: None,
                 time: DecisionTime {
                     visible_until,
                     ..decision_time.clone()
@@ -473,6 +474,14 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
                 account: (&account).into(),
                 params: strategy.definition().params(),
             };
+            let mut context = context;
+            let basis = "1".parse().unwrap();
+            context.limit_basis = Some(onlyalpha_strategy::limits::LimitBasis {
+                close: &basis,
+                tick: &basis,
+            });
+            assert!(strategy.on_bar(&context).is_err());
+            context.limit_basis = None;
             let outcome = strategy.on_bar(&context);
             if let Ok(expected) = &outcome {
                 assert_eq!(

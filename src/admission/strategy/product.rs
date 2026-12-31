@@ -34,8 +34,11 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         callback_factors(entry)?
     };
     let mut result = json!({"entry_point":entry,"required_parameters":parameters,
-        "factor_aliases":aliases,"requires_saved_blend":is_blend(entry)});
-    if is_blend(entry) {
+        "factor_aliases":aliases,"requires_saved_blend":is_blend(entry),
+        "relative_limit_parameters":{"buy_offset_bps":"integer","sell_offset_bps":"integer"}});
+    if is_threshold(entry) {
+        result["optional_parameters"] = json!({"signal_direction":"integer"});
+    } else if is_blend(entry) {
         result["optional_parameters"] = json!({"open_threshold":"decimal","close_threshold":"decimal","signal_direction":"integer"});
     }
     Ok(result)
@@ -72,6 +75,14 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
             }
         }
     }
+    parse_trade_parameters(plan, &rules, entry)
+}
+
+fn parse_trade_parameters(
+    plan: &Value,
+    rules: &Value,
+    entry: &str,
+) -> Result<BTreeMap<String, StrategyParameter>> {
     let values = plan["strategy_parameters"]
         .as_object()
         .ok_or(Error::Invalid)?;
@@ -79,9 +90,19 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
         .as_object()
         .ok_or(Error::Corrupt)?
         .clone();
-    if is_blend(entry) && values.len() != required.len() {
+    if (is_blend(entry) || is_threshold(entry)) && values.len() != required.len() {
         required.extend(
             rules["optional_parameters"]
+                .as_object()
+                .ok_or(Error::Corrupt)?
+                .clone(),
+        );
+    }
+    if values.contains_key("buy_offset_bps") || values.contains_key("sell_offset_bps") {
+        required.remove("buy_limit");
+        required.remove("sell_limit");
+        required.extend(
+            rules["relative_limit_parameters"]
                 .as_object()
                 .ok_or(Error::Corrupt)?
                 .clone(),
@@ -104,6 +125,8 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
             if n.to_string() != raw
                 || (if name == "signal_direction" {
                     !matches!(n, -1 | 1)
+                } else if name.ends_with("_offset_bps") {
+                    n <= -10000
                 } else {
                     n <= 0 || n % 60_000_000_000 != 0
                 })
@@ -261,6 +284,7 @@ async fn prepare(
     subject: &AuthenticatedSubject,
     plan: &Value,
     manager: &MemoryManager,
+    expected: Option<&BTreeMap<&str, &crate::publication::ResearchComparison>>,
 ) -> std::result::Result<(Value, Value), Value> {
     validate_strategy_plan(plan).map_err(admission_error)?;
     let saved = if plan["blend"].is_null() {
@@ -310,6 +334,16 @@ async fn prepare(
             for (alias, factor) in factors {
                 let ready = factor.ready;
                 let expr = factor.plan.expression();
+                if let Some(expected) = expected {
+                    let publication = published.get(&alias).ok_or(Error::Corrupt)?;
+                    let study = expected.get(alias.as_str()).ok_or(Error::Corrupt)?;
+                    check_study_binding(
+                        study,
+                        publication,
+                        expr.fingerprint(),
+                        ready.parameters_fingerprint(),
+                    )?;
+                }
                 let count = expr.minimum_observations().saturating_sub(1);
                 warmup = warmup.max(count);
                 rows.push(json!({
@@ -363,6 +397,97 @@ pub(super) fn status(mut value: Value) -> Result<Value> {
     Ok(value)
 }
 
+pub(crate) fn validate_research_strategy(body: &Value) -> Result<()> {
+    exact_fields(body, &["target", "strategy_parameters", "research"])?;
+    let rules = strategy_requirements(&body["target"])?;
+    let entry = text(&body["target"]["entry_point"])?;
+    parse_trade_parameters(body, &rules, entry)?;
+    let refs = crate::admission::strategy_view::references(body)?;
+    if !(is_average(entry) || is_threshold(entry))
+        || !refs
+            .keys()
+            .copied()
+            .eq(callback_factors(entry)?.iter().copied())
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(())
+}
+
+fn check_study_binding(
+    study: &crate::publication::ResearchComparison,
+    factor: &crate::factor_confirmation::PublishedFactor,
+    graph: &str,
+    parameters: &str,
+) -> Result<()> {
+    if study.factor != crate::runtime_generation::research_factor_record(factor)
+        || study.graph != graph
+        || study.parameters != parameters
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+// 重新打开本人每份研究的发布和原请求。只返回经预检的计划，不写入草稿。
+async fn from_research(
+    service: &AdmissionService,
+    subject: &AuthenticatedSubject,
+    body: &Value,
+    manager: &MemoryManager,
+) -> Reply {
+    use crate::admission::{application::read_error, report, strategy_view};
+    validate_research_strategy(body).map_err(admission_error)?;
+    let refs = strategy_view::references(body).map_err(admission_error)?;
+    let target = &body["target"];
+    let mut studies = BTreeMap::new();
+    for (&alias, r) in &refs {
+        let (study, attempt, hold) =
+            crate::publication::read_signals(subject, &r.run, r.publication, manager, None)
+                .await
+                .map_err(read_error)?;
+        if target["market"] != study.market_kind
+            || target["instrument_id"] != study.info["instrument_id"]
+        {
+            return Err(admission_error(Error::Conflict));
+        }
+        studies.insert(alias, (study, attempt, hold));
+    }
+    if let (Some((fast, _, _)), Some((slow, _, _))) = (studies.get("fast"), studies.get("slow"))
+        && (fast.revisions != slow.revisions
+            || fast.info["start_ns"] != slow.info["start_ns"]
+            || fast.info["end_ns"] != slow.info["end_ns"])
+    {
+        return Err(admission_error(Error::Conflict));
+    }
+    let factors = AuthoritySession::connect(&service.settings)
+        .await
+        .map_err(|e| admission_error(e.into()))?
+        .control_snapshot(async |tx| {
+            let mut factors = json!({});
+            for (&alias, r) in &refs {
+                factors[alias] = blend::original_inputs(tx, subject, &r.run, r.publication)
+                    .await?
+                    .ok_or(Error::Denied)?;
+            }
+            Ok(factors)
+        })
+        .await
+        .map_err(admission_error)?;
+    let plan = json!({"target":target,"strategy_parameters":body["strategy_parameters"],"factors":factors,"blend":null});
+    let expected = studies
+        .iter()
+        .map(|(&alias, (study, _, _))| (alias, &study.identity))
+        .collect();
+    let (callback, _) = prepare(service, subject, &plan, manager, Some(&expected)).await?;
+    let result = editor::editable(&callback).map_err(admission_error)?;
+    for (&alias, r) in &refs {
+        let (_, attempt, _) = &studies[alias];
+        report::recheck_study(subject, &r.run, r.publication, attempt).await?;
+    }
+    Ok(result)
+}
+
 fn save_request(body: &Value, callback: Value) -> Result<Value> {
     if body["preview_fingerprint"] != canonical(&callback)?.1 {
         return Err(Error::Conflict);
@@ -386,6 +511,7 @@ pub(in crate::admission) async fn author_strategy(
     match op {
         "list_strategy_drafts"
         | "current_strategy_draft"
+        | "strategy_revision_history"
         | "copy_strategy_revision"
         | "compare_strategy_revisions" => {
             let view = editor::read(&service.settings, subject, op, body)
@@ -403,12 +529,13 @@ pub(in crate::admission) async fn author_strategy(
             }
             Ok(view)
         }
+        "strategy_from_research" => from_research(service, subject, body, manager).await,
         "describe_strategy" => strategy_requirements(body).map_err(admission_error),
-        "preview_strategy" => prepare(service, subject, body, manager)
+        "preview_strategy" => prepare(service, subject, body, manager, None)
             .await
             .map(|(_, v)| v),
         "save_strategy_draft" => {
-            let (callback, _) = prepare(service, subject, &body["plan"], manager).await?;
+            let (callback, _) = prepare(service, subject, &body["plan"], manager, None).await?;
             let request = save_request(body, callback).map_err(admission_error)?;
             service
                 .strategy_operation(subject, "save_private_strategy_draft", &request)
@@ -495,6 +622,55 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn research_plan_requires_matching_targets_aliases_and_original_publication() {
+        use crate::admission::strategy_view::tests::{FAST, SLOW};
+        let (plan, factors) = inputs();
+        let mut query = json!({"target":plan["target"],"strategy_parameters":plan["strategy_parameters"],"research":[
+            {"alias":"slow","run_id":SLOW,"publication_fingerprint":"2".repeat(64)},
+            {"alias":"fast","run_id":FAST,"publication_fingerprint":"1".repeat(64)}]});
+        validate_research_strategy(&query).unwrap();
+        query["research"][0]["alias"] = json!("fast");
+        assert!(validate_research_strategy(&query).is_err());
+        query["research"] =
+            json!([{"alias":"signal","run_id":FAST,"publication_fingerprint":"1".repeat(64)}]);
+        assert!(validate_research_strategy(&query).is_err());
+        query["target"]["entry_point"] = json!(SPOT_THRESHOLD_ENTRY);
+        query["strategy_parameters"]["open_threshold"] = json!({"decimal":"2"});
+        query["strategy_parameters"]["close_threshold"] = json!({"decimal":"-2"});
+        validate_research_strategy(&query).unwrap();
+        query["target"]["entry_point"] = json!(USDM_THRESHOLD_ENTRY);
+        assert!(validate_research_strategy(&query).is_err());
+        query["target"]["market"] = json!("USDM");
+        query["target"]["instrument_id"] = json!(crate::integration::USDM_INSTRUMENT);
+        query["strategy_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("target_quantity");
+        query["strategy_parameters"]["quantity"] = json!({"decimal":"0.002"});
+        validate_research_strategy(&query).unwrap();
+        let factor = &factors["fast"];
+        let mut study = crate::publication::ResearchComparison {
+            factor: crate::runtime_generation::research_factor_record(factor),
+            graph: "graph".into(),
+            parameters: "params".into(),
+        };
+        check_study_binding(&study, factor, "graph", "params").unwrap();
+        assert_eq!(
+            check_study_binding(&study, factor, "other", "params"),
+            Err(Error::Conflict)
+        );
+        assert_eq!(
+            check_study_binding(&study, factor, "graph", "other"),
+            Err(Error::Conflict)
+        );
+        study.factor["publication_command_id"] = json!(SLOW);
+        assert_eq!(
+            check_study_binding(&study, factor, "graph", "params"),
+            Err(Error::Conflict)
+        );
+    }
+
+    #[test]
     fn single_signal_freezes_thresholds_and_exact_parameters() {
         for (entry, market, instrument) in [
             (SPOT_THRESHOLD_ENTRY, "SPOT", "BTCUSDT.BINANCE"),
@@ -518,6 +694,21 @@ pub(super) mod tests {
             params["close_threshold"] = json!({"decimal":"-1"});
             let build = |v: &Value| assemble(v, descriptor(entry), &v["factors"], None, &factors);
             let callback = build(&plan).unwrap();
+            let mut relative = plan.clone();
+            let p = &mut relative["strategy_parameters"];
+            p.as_object_mut().unwrap().remove("buy_limit");
+            p["buy_offset_bps"] = json!({"integer":"5"});
+            assert!(build(&relative).is_err());
+            let p = &mut relative["strategy_parameters"];
+            p.as_object_mut().unwrap().remove("sell_limit");
+            p["sell_offset_bps"] = json!({"integer":"-5"});
+            let parsed = callback_definition(&build(&relative).unwrap()).unwrap();
+            assert_eq!(
+                public_parameters(&parsed).unwrap(),
+                relative["strategy_parameters"]
+            );
+            relative["strategy_parameters"]["sell_offset_bps"]["integer"] = json!("-10000");
+            assert!(build(&relative).is_err());
             let definition = callback_definition(&callback).unwrap();
             assert_eq!(
                 public_parameters(&definition).unwrap(),
@@ -527,6 +718,17 @@ pub(super) mod tests {
                 callback["factor_publications"]["signal"]["parameters"],
                 json!({"period":5})
             );
+            let mut reverse = plan.clone();
+            reverse["strategy_parameters"]["signal_direction"] = json!({"integer":"-1"});
+            assert!(build(&reverse).is_err());
+            reverse["strategy_parameters"]["open_threshold"]["decimal"] = json!("-2");
+            let reversed = build(&reverse).unwrap();
+            assert_eq!(
+                public_parameters(&callback_definition(&reversed).unwrap()).unwrap(),
+                reverse["strategy_parameters"]
+            );
+            reverse["strategy_parameters"]["signal_direction"]["integer"] = json!("0");
+            assert!(build(&reverse).is_err());
             plan["strategy_parameters"]["open_threshold"]["decimal"] = json!("0");
             assert_ne!(
                 canonical(&build(&plan).unwrap()).unwrap().1,

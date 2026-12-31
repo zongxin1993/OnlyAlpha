@@ -30,6 +30,8 @@ impl Actor<'_> {
                 "describe_strategy"
                 | "preview_strategy"
                 | "list_strategy_drafts"
+                | "strategy_from_research"
+                | "strategy_revision_history"
                 | "current_strategy_draft"
                 | "copy_strategy_revision"
                 | "compare_strategy_revisions"

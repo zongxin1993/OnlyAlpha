@@ -64,7 +64,7 @@
 
 ### 单因子阈值
 
-现货（[Python](../../../examples/strategy/threshold_spot_strategy.py)、[Rust](../../../examples/strategy/threshold_spot_strategy.rs)）和永续（[Python](../../../examples/strategy/threshold_usdm_strategy.py)、[Rust](../../../examples/strategy/threshold_usdm_strategy.rs)）声明单一 `signal`。只有严格高于 `open_threshold` 或低于 `close_threshold` 时才分别考虑开多、平多。信号缺失、相等或存在在途订单时维持。与下列加权信号相同，Python 示例仅说明作者接口。
+现货（[Python](../../../examples/strategy/threshold_spot_strategy.py)、[Rust](../../../examples/strategy/threshold_spot_strategy.rs)）和永续（[Python](../../../examples/strategy/threshold_usdm_strategy.py)、[Rust](../../../examples/strategy/threshold_usdm_strategy.rs)）声明单一 `signal`。默认或 `signal_direction=1` 时严格高于 `open_threshold` 开多、低于 `close_threshold` 平多。方向为 −1 时低于开仓阈值开多、高于平仓阈值平多。信号缺失、相等或存在在途订单时维持。与下列加权信号相同，Python 示例仅说明作者接口。
 
 ### 2.1 单标的加权信号
 
@@ -72,7 +72,7 @@
 
 声明 `factors=weighted_aliases` 表示从冻结的 `weight_q18_<别名>` 整数参数取得 2 至 8 个别名。宿主核对每项与原组合修订的因子版本、参数、图和权重一致。参数值除以 10¹⁸ 即为有符号权重，各项绝对值合计为 1。`ctx.weighted_signal()` 按别名对齐当前信号，完整求和后按半偶舍入到 18 位小数，与研究的组合值同口径。预热或缺值时整组缺值。例如，原信号为 3、4，权重为 0.6、−0.4，组合值为 0.2。
 
-默认正值且空仓时现货设为 `target_quantity`，永续用 `quantity` 买入开多。负值且已有多仓时现货目标为零，永续按实际多仓卖出平多并限制只减仓。其他情形及存在未完结订单时维持。两个方向的限价分别由 `buy_limit` 和 `sell_limit` 提供。持仓归属异常或计算错误时拒绝决策。 设定 `open_threshold`、`close_threshold` 和 `signal_direction` 时，方向 1 采用严格高开低平，方向 −1 采用严格低开高平，等于阈值时维持。
+默认正值且空仓时现货设为 `target_quantity`，永续用 `quantity` 买入开多。负值且已有多仓时现货目标为零，永续按实际多仓卖出平多并限制只减仓。其他情形及存在未完结订单时维持。原生永续回调通过 `ctx.limit_price("BUY")` 和 `ctx.limit_price("SELL")` 对应的 Rust 接口取得固定限价或相对限价。相对限价取当前已闭合成交柱的收盘价，按 `buy_offset_bps`、`sell_offset_bps` 和冻结价格网格计算。现货返回目标数量，由 Runtime 按相同规则定价。持仓归属异常或计算错误时拒绝决策。 设定 `open_threshold`、`close_threshold` 和 `signal_direction` 时，方向 1 采用严格高开低平，方向 −1 采用严格低开高平，等于阈值时维持。
 
 ## 3. 多标的示例：每周选动量前十，等权持有
 

@@ -386,6 +386,20 @@ post!(
     "current_strategy_draft"
 );
 post!(
+    strategy_from_research,
+    "/v1/strategies/from-research",
+    StrategyFromResearch,
+    StrategyPlan,
+    "strategy_from_research"
+);
+post!(
+    strategy_revision_history,
+    "/v1/strategies/publications/history",
+    StrategyHistoryQuery,
+    StrategyHistory,
+    "strategy_revision_history"
+);
+post!(
     copy_strategy_revision,
     "/v1/strategies/publications/copy",
     InspectStrategy,
@@ -793,6 +807,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(save_strategy_draft))
         .routes(routes!(list_strategy_drafts))
         .routes(routes!(current_strategy_draft))
+        .routes(routes!(strategy_from_research))
+        .routes(routes!(strategy_revision_history))
         .routes(routes!(copy_strategy_revision))
         .routes(routes!(compare_strategy_revisions))
         .routes(routes!(observe_strategy_draft))
@@ -884,6 +900,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
             T(Schema::Object(object)) if !object.properties.is_empty() => {
                 let optional: &[&str] = match name.as_str() {
                     "StrategyInspection" => &["blend"],
+                    "BacktestSignalsQuery" => &["filter"],
                     "StrategyRequirements" => &["optional_parameters"],
                     "Manual" => &["profile", "initial_cash"],
                     "Confirmation" => &["profile"],

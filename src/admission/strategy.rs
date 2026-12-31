@@ -31,7 +31,9 @@ pub(super) mod editor;
 mod history;
 mod product;
 pub(super) use product::{author_strategy, public_parameters};
-pub(crate) use product::{strategy_requirements, validate_strategy_plan};
+pub(crate) use product::{
+    strategy_requirements, validate_research_strategy, validate_strategy_plan,
+};
 mod manual;
 mod minute;
 mod weighted;

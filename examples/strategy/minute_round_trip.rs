@@ -96,21 +96,19 @@ impl InstrumentStrategy for UsdmDayLong {
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
         let quantity = positive(ctx, "quantity")?;
-        let buy = positive(ctx, "buy_limit")?;
-        let sell = positive(ctx, "sell_limit")?;
         let (side, effect, constraint, price, reason) = match signal(ctx, false)? {
             Signal::Open => (
                 OnlyOrderSide::Buy,
                 OnlyPositionEffect::Open,
                 OnlyExposureConstraint::None,
-                buy,
+                ctx.limit_price(OnlyOrderSide::Buy)?,
                 "open on day signal",
             ),
             Signal::Close => (
                 OnlyOrderSide::Sell,
                 OnlyPositionEffect::Close,
                 OnlyExposureConstraint::ReduceOnly,
-                sell,
+                ctx.limit_price(OnlyOrderSide::Sell)?,
                 "reduce on day signal",
             ),
             Signal::Hold => return InstrumentDecision::hold("hold-perpetual"),

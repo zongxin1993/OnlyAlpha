@@ -37,10 +37,11 @@ pub(crate) fn blend_weights(
     let custom = declared::blend_thresholds(params)
         .map_err(|_| Error::Invalid)?
         .is_some();
-    if params.len()!=weights.len()+(if custom {6}else{3})
-        || !weights.keys().copied().eq(definition.factors().keys().map(String::as_str))
-        || [quantity,"buy_limit","sell_limit"].iter().any(|&key|
-            !matches!(params.get(key),Some(StrategyParameter::Decimal(value)) if !value.is_zero()&&!value.is_negative()))
+    if !minute::trade_fields(params, quantity, weights.len() + if custom { 6 } else { 3 })
+        || !weights
+            .keys()
+            .copied()
+            .eq(definition.factors().keys().map(String::as_str))
     {
         return Err(Error::Invalid);
     }

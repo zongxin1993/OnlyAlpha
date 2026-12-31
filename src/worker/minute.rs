@@ -342,7 +342,13 @@ pub(super) fn validate(input: &Value, objects: [Vec<u8>; 4], image: &str) -> Res
     let initial = text(&model["initial_cash"])?
         .parse()
         .map_err(|_| Error::Invalid)?;
-    super::spot::validate_minute(original.replay.as_ref(), &strategy, &factors, &initial)
+    super::spot::validate_minute(
+        original.replay.as_ref(),
+        &strategy,
+        &factors,
+        &initial,
+        model,
+    )
 }
 
 pub(super) fn compute(mut input: Value, objects: [Vec<u8>; 4], image: &str) -> Result<Value> {

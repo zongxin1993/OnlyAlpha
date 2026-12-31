@@ -11,7 +11,7 @@ pub(super) enum Method<'a> {
     Configuration(blend::Recipe<'a>),
 }
 
-pub(super) async fn recheck_study(
+pub(in crate::admission) async fn recheck_study(
     subject: &AuthenticatedSubject,
     run: &CommandId,
     fingerprint: &str,

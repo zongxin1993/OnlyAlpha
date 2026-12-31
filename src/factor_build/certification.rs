@@ -51,6 +51,7 @@ enum CasePlan {
     Step,
     Price(PriceSignal),
     Bar(&'static str),
+    Macd(super::macd::Reference),
 }
 
 #[derive(Clone, Copy)]
@@ -315,6 +316,9 @@ impl CaseSuite {
                     <= onlyalpha_operators::algebra::MAX_WINDOW_WORK)
                 .then_some(CasePlan::Bar(name));
         }
+        if let Some(reference) = super::macd::reference(expr) {
+            return Some(CasePlan::Macd(reference));
+        }
         if let Some(signal) = PriceSignal::select(expr) {
             return (!expr.has_cross_section()
                 && expr.inputs().len() == 1
@@ -353,6 +357,45 @@ impl CaseSuite {
 
     pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
         let plan = Self::plan(expr).ok_or(BuildError::UnsupportedCertification)?;
+        if let CasePlan::Macd(reference) = plan {
+            let n = expr.minimum_observations();
+            // 先以常数预热到柱值为零。阶跃幅度消去三个 EMA 分母，独立算出首拍变化。
+            let f = reference.fast as i128;
+            let s = reference.slow as i128;
+            let t = reference.signal as i128;
+            let warm = reference.slow + reference.signal - 1;
+            let sample = |sign: i128| -> Result<Sample, BuildError> {
+                let step = (f + 1) * (s + 1) * (t + 1);
+                let base = 2 * step;
+                let dif = sign * 2 * (s - f) * (t + 1);
+                let dea = sign * 4 * (s - f);
+                let bar = dif - dea;
+                let v = match reference.name.as_str() {
+                    "macd_dif" => dif,
+                    "macd_dea" => dea,
+                    "macd_bar" => bar,
+                    "macd_gold_cross" => i128::from(bar > 0),
+                    "macd_dead_cross" => i128::from(bar < 0),
+                    _ => return Err(BuildError::UnsupportedCertification),
+                };
+                let zeroes = if n == warm { "0 " } else { "" };
+                let input = format!(
+                    "{}{} _ _",
+                    format!("{base} ").repeat(warm),
+                    base + sign * step
+                );
+                let output = format!("{}{zeroes}{v} _ _", "_ ".repeat(n - 1));
+                Ok(close_sample((input, output)))
+            };
+            return Ok(Self {
+                formula: expr.canonical().to_owned(),
+                primary: sample(1)?,
+                alternate: sample(-1)?,
+                minimum: n,
+                prefixes: [1, warm, warm + 1],
+                checkpoints: [warm, warm + 1],
+            });
+        }
         if let CasePlan::Bar(name) = plan {
             let n = expr.minimum_observations();
             let [primary, alternate] = bar_samples(name, n)?;
@@ -513,6 +556,94 @@ fn atr_long_sample_and_prefix_keep_the_original_seed_across_pages() {
 }
 
 #[test]
+fn macd_cross_carries_the_long_seed_and_previous_bar_over_pages() {
+    let overrides = [(
+        "slow_period".to_owned(),
+        super::FactorParameter::Integer(1440),
+    )]
+    .into();
+    let group = super::macd::group(&["close".into()].into(), &overrides).unwrap();
+    for m in group
+        .members()
+        .iter()
+        .filter(|m| m.name().ends_with("_cross"))
+    {
+        let expr = m.expr();
+        let suite = CaseSuite::for_expression(expr).unwrap();
+        let (columns, expected) = verified_vector(expr, &suite.primary).unwrap();
+        assert_eq!(expected, expr.evaluate_vector(&columns).unwrap());
+        assert_eq!(
+            expected[1448],
+            Some(if m.name() == "macd_gold_cross" {
+                1.into()
+            } else {
+                0.into()
+            })
+        );
+    }
+}
+
+#[test]
+fn macd_members_certify_reopen_and_resume_across_the_signal_boundary() {
+    use crate::factor_confirmation::PublishedFactor;
+    for (file, source) in super::macd::MEMBERS {
+        let name = file.strip_suffix(".json").unwrap();
+        let published = PublishedFactor::test_publication(name, source);
+        for overrides in [
+            json!({}),
+            json!({"fast_period":3,"slow_period":7,"signal_period":4}),
+            json!({"fast_period":6,"slow_period":4,"signal_period":1}),
+        ] {
+            let params = overrides
+                .as_object()
+                .unwrap()
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.clone(),
+                        super::FactorParameter::Integer(v.as_u64().unwrap()),
+                    )
+                })
+                .collect();
+            let build = super::PreparedBuild::new(&"a".repeat(64), &published, source, &params)
+                .unwrap_or_else(|e| panic!("{name} {overrides} {e:?}"));
+            build
+                .certify()
+                .unwrap_or_else(|e| panic!("{name} {overrides} {e:?}"));
+            let expr = build.expression();
+            let frozen = json!({"signal":{"asset":{"name":name,"source":source,"parameters":overrides},
+                "revision":published.revision_fingerprint(),"expression":expr.canonical()}});
+            let reopened = crate::admission::minute_factors(
+                crate::admission::USDM_THRESHOLD_ENTRY,
+                &frozen,
+                4320,
+            )
+            .unwrap();
+            assert_eq!(
+                reopened[0].expression.expr().fingerprint(),
+                expr.fingerprint()
+            );
+            let suite = CaseSuite::for_expression(expr).unwrap();
+            let (columns, expected) = verified_vector(expr, &suite.primary).unwrap();
+            let mut pages = expr.vector_pages().unwrap();
+            let mut values = Vec::new();
+            for v in &columns["close"] {
+                values.extend(
+                    pages
+                        .evaluate(&BTreeMap::from([("close".into(), vec![v.clone()])]))
+                        .unwrap(),
+                );
+            }
+            assert_eq!(values, expected);
+        }
+        let mut bad: Value =
+            onlyalpha_json::parse_record(source.as_bytes(), super::SOURCE_LIMIT).unwrap();
+        bad["expression"] = json!("$close");
+        assert!(super::DeclaredAsset::read(name, &onlyalpha_json::compact_text(&bad)).is_err());
+    }
+}
+
+#[test]
 fn volume_assets_certify_dependencies_and_resume_each_vector_page() {
     use crate::factor_confirmation::PublishedFactor;
     for (name, source) in super::VOLUME_ASSETS {
@@ -653,9 +784,8 @@ fn minute_mean_certifies_bound_periods_and_rejects_other_formulas() {
         assert_eq!(suite.record()["minimum_observations"], window);
     }
     let source = include_str!("../../examples/tb-lib/indicator/sma.json");
-    let asset = super::FactorAsset::from_json("sma.json", source).unwrap();
+    let (asset, raw) = super::DeclaredAsset::read("sma", source).unwrap();
     let fields = std::collections::BTreeSet::from(["close".to_string()]);
-    let raw = onlyalpha_json::parse_record(source.as_bytes(), 4096).unwrap();
     let bind = |n| {
         super::bind(
             &asset,
@@ -667,12 +797,12 @@ fn minute_mean_certifies_bound_periods_and_rejects_other_formulas() {
     for n in [5, 20, 30] {
         let (expr, _) = bind(n).unwrap();
         assert_eq!(expr.minimum_observations(), n as usize);
-        let asset_binding = super::bind_parameterized(
-            &asset,
-            &fields,
-            &BTreeMap::from([("period".to_owned(), super::FactorParameter::Integer(n))]),
-        )
-        .unwrap();
+        let asset_binding = asset
+            .bound(
+                &fields,
+                &BTreeMap::from([("period".to_owned(), super::FactorParameter::Integer(n))]),
+            )
+            .unwrap();
         let frozen = onlyalpha_runtime::trading::callback::FrozenFactor {
             expression: onlyalpha_runtime::trading::NamedFactorExpr::from_bound_asset_as(
                 "fast",
@@ -717,14 +847,20 @@ fn cells(values: &str) -> Result<Vec<Option<Decimal>>, BuildError> {
 }
 
 type Columns = BTreeMap<String, Vec<Option<Decimal>>>;
-// ATR 的长周期样本包含两段完整预热和缺口。按页计算整段、前缀与分叉，保持同一向量预算。
+// 长周期 ATR 和 MACD 等递推信号按页计算整段、前缀与分叉，保持同一向量预算。
 fn certificate_vector(
     expr: &FactorExpr,
     columns: &Columns,
 ) -> Result<Vec<Option<Decimal>>, BuildError> {
     let len = columns.values().next().ok_or(BuildError::Corrupt)?.len();
     const PAGE: usize = 1440;
-    if len<=PAGE || !expr.instructions().iter().any(|i|matches!(i,onlyalpha_calculation::factor_expr::Instruction::Op{kernel,..} if kernel.operator()==onlyalpha_operators::algebra::Operator::WilderFilter)){
+    use onlyalpha_calculation::factor_expr::Instruction;
+    use onlyalpha_operators::algebra::Operator;
+    let recursive = expr.instructions().iter().any(|step| {
+        matches!(step,Instruction::Op{kernel,..}
+        if matches!(kernel.operator(), Operator::WilderFilter|Operator::ExponentialFilter))
+    });
+    if len <= PAGE || !recursive {
         return calculate(expr.evaluate_vector(columns));
     }
     let mut values = Vec::with_capacity(len);

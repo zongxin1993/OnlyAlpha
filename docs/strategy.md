@@ -36,13 +36,15 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 ### 分钟回测策略
 
-正式 Worker 按[双市场分钟回测契约](job-execution-contract.md#双市场分钟回测的冻结与交接)分别执行现货和 USD-M 线性永续回测。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。两者还须给出 `buy_limit`、`sell_limit`。现货另有 `target_quantity`，永续另有 `quantity`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
+正式 Worker 按[双市场分钟回测契约](job-execution-contract.md#双市场分钟回测的冻结与交接)分别执行现货和 USD-M 线性永续回测。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。两者还须给出一组买卖限价参数。现货另有 `target_quantity`，永续另有 `quantity`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
+
+分钟策略可以使用成对的固定十进制限价 `buy_limit`、`sell_limit`，或成对的整数基点 `buy_offset_bps`、`sell_offset_bps`。每个偏移须大于 −10000。信号触发时，以刚闭合的成交柱收盘价乘以（10000 + 对应偏移）再除以 10000。按该市场冻结的价格网格，买入向下取整，卖出向上取整。两市均检查价格、数量和名义金额等规则。委托价格一经确定就保持不变，最早从下一根柱开始撮合。
 
 [双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。反向目标遇到已有在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
 
 两市场均支持快、慢线各自选择 SMA 或 EMA，周期至少为 2，快线周期小于慢线周期。[永续双均线](../examples/strategy/moving_average_usdm_strategy.rs)在空仓且快线较高时按 `quantity` 开多，快线较低时按实际持仓只减仓。缺值、相等或在途时维持。
 
-[单因子现货](../examples/strategy/threshold_spot_strategy.rs)和[单因子永续](../examples/strategy/threshold_usdm_strategy.rs)绑定一个已认证的 `signal`。高于 `open_threshold` 时空仓开多，低于 `close_threshold` 时平多。两个阈值使用因子本身的单位，可为负数，开仓阈值不得小于平仓阈值。等于边界、预热缺值、区间内或有未完成委托时维持。阈值变化须重新发布。
+[单因子现货](../examples/strategy/threshold_spot_strategy.rs)和[单因子永续](../examples/strategy/threshold_usdm_strategy.rs)绑定一个已认证的 `signal`。默认高于 `open_threshold` 时空仓开多，低于 `close_threshold` 时平多。两个阈值使用因子本身的单位，可为负数。默认方向或显式指定 `signal_direction=1` 时开仓阈值不得小于平仓阈值。指定 `signal_direction=-1` 时开仓阈值不得大于平仓阈值，严格低于开仓阈值开多，严格高于平仓阈值平多。等于边界、预热缺值、区间内或有未完成委托时维持。阈值变化须重新发布。
 
 [现货](../examples/strategy/weighted_spot_strategy.rs)与[永续](../examples/strategy/weighted_usdm_strategy.rs)权重组合入口读取[冻结修订](manual-backtest-strategy-validation.md#分钟权重组合)的原始信号，按研究相同的定点口径求和。默认空仓且组合为正时开多，持有多仓且组合为负时按实际持仓清仓。零值、缺值、已有在途委托或已满足方向时维持。永续只用单向多仓，卖出须为 `ReduceOnly`。两市场期末都只让剩余挂单到期，保留实际仓位。
 

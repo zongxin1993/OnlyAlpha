@@ -141,15 +141,17 @@ impl View {
             (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
                 | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MEAN_ENTRY, 3)
+                | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
+                | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MINUTE_ENTRY, 5)
                 | (
                     Some(MINUTE_SPOT_PROFILE),
-                    strategy::SPOT_MINUTE_ENTRY | strategy::SPOT_THRESHOLD_ENTRY,
-                    5
+                    strategy::SPOT_THRESHOLD_ENTRY,
+                    5..=6
                 )
                 | (
                     Some(MINUTE_USDM_PROFILE),
-                    strategy::USDM_MINUTE_ENTRY | strategy::USDM_THRESHOLD_ENTRY,
-                    5
+                    strategy::USDM_THRESHOLD_ENTRY,
+                    5..=6
                 )
                 | (
                     Some(MINUTE_SPOT_PROFILE),
@@ -446,6 +448,32 @@ pub(super) mod tests {
         mean_fixture(sma_bindings([5, 20]), true)
     }
 
+    pub(crate) fn average_fixture(
+        perpetual: bool,
+    ) -> (
+        AuthenticatedSubject,
+        Value,
+        BTreeMap<String, PublishedFactor>,
+    ) {
+        let (subject, mut record, factors) = strategy_fixture();
+        if perpetual {
+            let entry = strategy::USDM_MEAN_ENTRY;
+            let input =
+                strategy::market_input(entry, "USDM", crate::integration::USDM_INSTRUMENT).unwrap();
+            let mean = &mut record["callback"];
+            mean["entry_point"] = json!(entry);
+            mean["definition"]["universe_sha256"] = json!(input.universe_sha256);
+            mean["definition"]["calendar_version"] = json!(input.calendar_version);
+            let p = &mut mean["definition"]["params"];
+            p["quantity"] = p
+                .as_object_mut()
+                .unwrap()
+                .remove("target_quantity")
+                .unwrap();
+        }
+        (subject, record, factors)
+    }
+
     type TestBindings = [(&'static str, PublishedFactor, Value); 2];
 
     #[test]
@@ -540,11 +568,15 @@ pub(super) mod tests {
         closes: &[bigdecimal::BigDecimal],
         mut evidence: BTreeMap<&str, publication::Study>,
         query: &Value,
+        perpetual: bool,
     ) {
-        let (subject, record, factors) = strategy_fixture();
+        let (subject, record, factors) = average_fixture(perpetual);
         let view = resolve(&subject, &record, factors.clone()).unwrap();
         validate_strategy_query(query, true).unwrap();
-        crate::admission::report::verify_official(&view, query, &mut evidence);
+        // 联合分析夹具另带现货回测原件。两市均核对下方全部事件点。
+        if !perpetual {
+            crate::admission::report::verify_official(&view, query, &mut evidence);
+        }
         let refs = references(query).unwrap();
         let mut results = BTreeMap::new();
         let mut values = BTreeMap::new();
@@ -560,8 +592,7 @@ pub(super) mod tests {
             results.insert(alias, (reference, study.identity));
         }
         assert_eq!(view.compare(query, results).unwrap()["all_matched"], true);
-        let loaded =
-            crate::admission::minute_factors(MOVING_AVERAGE_ENTRY, &frozen, closes.len()).unwrap();
+        let loaded = crate::admission::minute_factors(&view.entry, &frozen, closes.len()).unwrap();
         assert_eq!(loaded.len(), 2);
         for factor in loaded {
             let alias = factor.expression.name();

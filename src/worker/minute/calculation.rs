@@ -260,12 +260,30 @@ pub(super) fn strategy(
             text(model, key)?.parse(),
         )?))
     };
-    if model["profile"] == SPOT {
-        params.insert("target_quantity".into(), value("quantity")?);
-        params.insert("buy_limit".into(), value("buy_limit")?);
-        params.insert("sell_limit".into(), value("sell_limit")?);
+    let quantity = if model["profile"] == SPOT {
+        "target_quantity"
     } else {
-        for key in ["quantity", "buy_limit", "sell_limit"] {
+        "quantity"
+    };
+    params.insert(quantity.into(), value("quantity")?);
+    if let Some(offsets) = model.get("offsets_bps") {
+        require(
+            offsets.as_array().is_some_and(|v| v.len() == 2)
+                && model.get("buy_limit").is_none()
+                && model.get("sell_limit").is_none(),
+            "MINUTE_OFFSETS",
+        )?;
+        for (i, k) in ["buy_offset_bps", "sell_offset_bps"]
+            .into_iter()
+            .enumerate()
+        {
+            params.insert(
+                k.into(),
+                StrategyParameter::Integer(offsets[i].as_i64().ok_or("MINUTE_OFFSETS")?),
+            );
+        }
+    } else {
+        for key in ["buy_limit", "sell_limit"] {
             params.insert(key.into(), value(key)?);
         }
     }
@@ -444,11 +462,20 @@ impl<'a> Run<'a> {
                     *spec.price_precision(),
                 ))
             };
-            let policy = checked(SpotLimitPolicy::new(
-                rules,
-                price("buy_limit")?,
-                price("sell_limit")?,
-            ))?;
+            let policy = match checked(onlyalpha_strategy::limits::CloseOffsets::from_params(
+                definition.params(),
+            ))? {
+                Some(offsets) => checked(SpotLimitPolicy::relative(
+                    rules,
+                    *spec.price_precision(),
+                    offsets,
+                ))?,
+                None => checked(SpotLimitPolicy::new(
+                    rules,
+                    price("buy_limit")?,
+                    price("sell_limit")?,
+                ))?,
+            };
             let pin = MemoryBacktestVenue::input_fingerprint(
                 checked(replay.flat())?.panel(),
                 checked(replay.flat())?.inputs(),

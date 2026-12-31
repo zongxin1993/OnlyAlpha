@@ -14,6 +14,8 @@
 
 ## 公开接口
 
+[`BoundFactorAsset::from_group_member`](src/factor_expr/asset.rs) 从已校验的组绑定按名称取得单一成员，保留组的参数和计算图。成员不存在时拒绝绑定。
+
 [`finite_input::requirements`](src/finite_input.rs) 以及同模块的 `node_execution_starts` 分别计算图的累计预热长度、外部输入引用和每节点首次执行前的上游阻塞长度，不处理行情时间轴、权限、Target 未来窗口，也不执行受控案例。
 
 TypeReference / TypeDefinition / Definition 和 Graph 构造可指纹化定义；Registry 注册解析 Provider。ExecutionBinding、ExecutionCursor、CalculationState 通过 prepare / commit / capture / restore 管理执行位置及输出；ReadinessPlan 评估明确要求。[`product`](src/product.rs) 模块读取当前产品计算记录。`product::Graph::from_record_with_work` 返回已校验的图和扫描、小数展开实际计入的工作量，便于调用方在多份记录间共享上限。
