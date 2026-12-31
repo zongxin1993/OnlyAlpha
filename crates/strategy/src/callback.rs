@@ -529,6 +529,7 @@ pub struct InstrumentDecision(InstrumentAction);
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InstrumentAction {
     Hold(String),
+    Cancel(&'static str),
     TargetQuantity {
         quantity: OnlyDecimal,
         reason: String,
@@ -537,6 +538,19 @@ enum InstrumentAction {
 }
 
 impl InstrumentDecision {
+    pub fn cancel_entry() -> Self {
+        Self(InstrumentAction::Cancel("reverse-entry"))
+    }
+    pub(crate) fn cancel_timeout() -> Self {
+        Self(InstrumentAction::Cancel("pending-timeout"))
+    }
+    pub fn cancel_reason(&self) -> Option<&'static str> {
+        if let InstrumentAction::Cancel(reason) = &self.0 {
+            Some(reason)
+        } else {
+            None
+        }
+    }
     pub fn hold(reason: &str) -> StrategyResult<Self> {
         Ok(Self(InstrumentAction::Hold(decision_reason(reason)?)))
     }
@@ -576,6 +590,7 @@ impl InstrumentDecision {
             InstrumentAction::Hold(reason) | InstrumentAction::TargetQuantity { reason, .. } => {
                 reason
             }
+            InstrumentAction::Cancel(reason) => reason,
             InstrumentAction::ContractOrder(intent) => intent.reason_code(),
         }
     }

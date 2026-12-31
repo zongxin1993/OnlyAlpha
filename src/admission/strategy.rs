@@ -42,6 +42,10 @@ pub(crate) use minute::official_signals;
 pub(super) use weighted::nodes as blend_nodes;
 pub(crate) use weighted::{blend_value, blend_weights};
 pub(super) use weighted::{bound_aliases, verify_blend_instrument};
+#[path = "../../examples/strategy/dual_spot_strategy.rs"]
+mod dual_spot_strategy;
+#[path = "../../examples/strategy/dual_usdm_strategy.rs"]
+mod dual_usdm_strategy;
 #[path = "../../examples/strategy/minute_round_trip.rs"]
 mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
@@ -77,6 +81,13 @@ pub(crate) const SPOT_THRESHOLD_ENTRY: &str =
 pub(crate) const USDM_THRESHOLD_ENTRY: &str =
     threshold_usdm_strategy::ThresholdUsdmStrategy::ENTRY_POINT;
 
+pub(crate) const SPOT_DUAL_ENTRY: &str = dual_spot_strategy::DualSpotStrategy::ENTRY_POINT;
+pub(crate) const USDM_DUAL_ENTRY: &str = dual_usdm_strategy::DualUsdmStrategy::ENTRY_POINT;
+
+pub(crate) fn is_dual(entry: &str) -> bool {
+    matches!(entry, SPOT_DUAL_ENTRY | USDM_DUAL_ENTRY)
+}
+
 pub(crate) fn is_threshold(entry: &str) -> bool {
     matches!(entry, SPOT_THRESHOLD_ENTRY | USDM_THRESHOLD_ENTRY)
 }
@@ -100,14 +111,15 @@ pub(super) fn market_input(
     use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
     let profile = match (entry, market) {
         (
-            MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY,
+            MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY
+            | SPOT_DUAL_ENTRY,
             "SPOT",
         ) if crate::market_source::spot_pair(instrument) => MINUTE_SPOT_PROFILE,
-        (USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_MEAN_ENTRY, "USDM")
-            if instrument == crate::integration::USDM_INSTRUMENT =>
-        {
-            MINUTE_USDM_PROFILE
-        }
+        (
+            USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY
+            | USDM_MEAN_ENTRY,
+            "USDM",
+        ) if instrument == crate::integration::USDM_INSTRUMENT => MINUTE_USDM_PROFILE,
         _ => return Err(Error::Conflict),
     };
     single_instrument_input_binding(
@@ -127,6 +139,8 @@ pub(super) fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
     match entry {
         MOVING_AVERAGE_ENTRY => Ok(MovingAverageStrategy::FACTORS),
         USDM_MEAN_ENTRY => Ok(moving_average_usdm_strategy::MovingAverageUsdmStrategy::FACTORS),
+        SPOT_DUAL_ENTRY => Ok(dual_spot_strategy::DualSpotStrategy::FACTORS),
+        USDM_DUAL_ENTRY => Ok(dual_usdm_strategy::DualUsdmStrategy::FACTORS),
         SPOT_THRESHOLD_ENTRY => Ok(threshold_spot_strategy::ThresholdSpotStrategy::FACTORS),
         USDM_THRESHOLD_ENTRY => Ok(threshold_usdm_strategy::ThresholdUsdmStrategy::FACTORS),
         SPOT_MINUTE_ENTRY => Ok(minute_round_trip::SpotRoundTrip::FACTORS),
@@ -143,8 +157,10 @@ pub(crate) fn registry_for_executable(
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
     // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
-    static ENTRIES: [NativeInstrumentEntry; 8] = [
+    static ENTRIES: [NativeInstrumentEntry; 10] = [
         NativeInstrumentEntry::of::<MovingAverageStrategy>(),
+        NativeInstrumentEntry::of::<dual_spot_strategy::DualSpotStrategy>(),
+        NativeInstrumentEntry::of::<dual_usdm_strategy::DualUsdmStrategy>(),
         NativeInstrumentEntry::of::<moving_average_usdm_strategy::MovingAverageUsdmStrategy>(),
         NativeInstrumentEntry::of::<threshold_spot_strategy::ThresholdSpotStrategy>(),
         NativeInstrumentEntry::of::<threshold_usdm_strategy::ThresholdUsdmStrategy>(),
@@ -310,7 +326,7 @@ pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition
         pin(&callback["blend_revision_fingerprint"])?;
         pin(&callback["configuration_fingerprint"])?;
         blend_weights(&definition, entry)?;
-    } else if is_threshold(entry) {
+    } else if is_threshold(entry) || is_dual(entry) {
         minute::threshold_parameters(&definition, entry)?;
     } else if entry == USDM_MEAN_ENTRY {
         minute::contract_mean_parameters(&definition)?;
@@ -350,7 +366,7 @@ pub(super) fn verify_factor_expression(
     bound_asset: bool,
 ) -> Result<()> {
     // 信号策略可以绑定已认证的原资产和参数，定时入口只接受原始收盘价。
-    if is_blend(entry) || is_threshold(entry) {
+    if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
         weighted::nodes(expr)?;
         return Ok(());
     }
@@ -392,7 +408,9 @@ async fn verify_published_factors(
     let definition = callback_definition(callback)?;
     let blend = weighted::linked(tx, subject, callback, &definition).await?;
     let factors = definition.factors().clone();
-    let minute_mean = is_average(entry) && definition.params().len() == 3;
+    let minute_mean = is_average(entry)
+        && definition.params().len()
+            == 3 + onlyalpha_strategy::management::Management::count(definition.params());
     if let Some(registry) = loaded {
         registry
             .load(entry, definition)
@@ -431,7 +449,7 @@ async fn verify_published_factors(
             &published,
             &plan,
             &source["parameters"],
-            minute_mean || is_blend(entry) || is_threshold(entry),
+            minute_mean || is_blend(entry) || is_threshold(entry) || is_dual(entry),
         )?;
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);

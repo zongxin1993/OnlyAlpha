@@ -157,14 +157,16 @@ enum PageState {
 }
 
 impl VectorKernelPages {
-    /// 限定为可按本页长度独立核算预算的递推、累计和滞后算子。
+    /// 使用已有可增量状态，按页校验预算并保留完整滚动窗口。
     pub fn new(kernel: Kernel) -> Result<Self> {
         let state = match kernel.operator() {
-            Operator::ExponentialFilter | Operator::WilderFilter | Operator::SignedAccumulation => {
-                PageState::Incremental(Box::new(
-                    Incremental::new(&kernel)?.ok_or(Error::InvalidParameters)?,
-                ))
-            }
+            Operator::ExactRollingMean
+            | Operator::ExactRollingStd
+            | Operator::ExponentialFilter
+            | Operator::WilderFilter
+            | Operator::SignedAccumulation => PageState::Incremental(Box::new(
+                Incremental::new(&kernel)?.ok_or(Error::InvalidParameters)?,
+            )),
             Operator::CumSum => {
                 PageState::Sum(RecurrenceState::new(&kernel).ok_or(Error::InvalidParameters)?)
             }

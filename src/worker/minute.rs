@@ -152,6 +152,7 @@ pub(crate) fn retained_with_references<'a>(
                             crate::admission::USDM_MINUTE_ENTRY
                                 | crate::admission::USDM_BLEND_ENTRY
                                 | crate::admission::USDM_THRESHOLD_ENTRY
+                                | crate::admission::USDM_DUAL_ENTRY
                                 | crate::admission::USDM_MEAN_ENTRY
                         )
                     ),

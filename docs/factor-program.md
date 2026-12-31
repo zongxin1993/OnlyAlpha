@@ -15,6 +15,8 @@
 | [动量 MOM](../examples/tb-lib/indicator/mom.json) | 当前收盘价减 n 根前的收盘价 | 第 n+1 根 |
 | [收盘价偏离](../examples/factor/onlyalpha/price/close_deviation.json) | 当前收盘价减含当期的 n 期简单均线，n 至少为 2 | 第 n 根 |
 
+[布林带组](../examples/tb-lib/indicator/bbands.group.json)按原件分别发布 `bbands_upper`、`bbands_middle`、`bbands_lower`。Backend 当前支持 `ma_type=0` 的简单均线，周期 `period` 默认 20。上下轨分别加减同一窗口总体标准差乘以对应的 `upper_multiplier`、`lower_multiplier`，默认均为 2。三轨从第一个完整窗口起有效，倍率和周期均随发布参数与图复核。
+
 [MACD 组](../examples/tb-lib/indicator/macd.group.json)每次选一个原成员文件作为发布源码。主线、信号线和柱值分别使用 [DIF](../examples/tb-lib/indicator/macd_dif.json)、[DEA](../examples/tb-lib/indicator/macd_dea.json)、[BAR](../examples/tb-lib/indicator/macd_bar.json)，交叉使用[金叉](../examples/tb-lib/indicator/macd_gold_cross.json)或[死叉](../examples/tb-lib/indicator/macd_dead_cross.json)。参数为 `fast_period`、`slow_period` 和 `signal_period`。组绑定沿用组清单的周期归一化和共享定义，每个成员单独出具证书。默认前 33 根预热，交叉多预热一根。
 
 ## 多列信号

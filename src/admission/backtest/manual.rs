@@ -238,6 +238,30 @@ fn signal_minimum(nodes: &[Value]) -> Result<u64> {
     };
     ensure(close["field"] == "close")?;
     let op = |node: &Value| Operator::from_type_id(node["type_id"].as_str()?);
+    if let Some(std) = rest
+        .iter()
+        .find(|v| op(v) == Some(Operator::ExactRollingStd))
+    {
+        use crate::factor_build::bbands;
+        let period = std["window"].as_u64().ok_or(Error::Corrupt)?;
+        let scale = rest
+            .iter()
+            .find(|n| op(n) == Some(Operator::Scale))
+            .map(|n| text(&n["factor"])?.parse().map_err(|_| Error::Corrupt))
+            .transpose()?;
+        let group = bbands::group(&["close".into()].into(), &bbands::parameters(period, scale))
+            .map_err(|_| Error::Corrupt)?;
+        for member in group.members() {
+            if strategy::blend_nodes(member.expr())
+                .map_err(|_| Error::Corrupt)?
+                .as_array()
+                .is_some_and(|v| v.as_slice() == nodes)
+            {
+                return Ok(member.expr().minimum_observations() as u64);
+            }
+        }
+        return Err(Error::Corrupt);
+    }
     // MACD 的三个 EMA 分别以收盘价、自身慢线种子及 DIF 为输入。
     // 周期只用于重建候选组。每个节点和边都必须与某个已认证的单一成员一致。
     if rest.len() > 2 {
@@ -379,7 +403,29 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let mean = strategy::is_average(entry);
     let weighted = strategy::is_blend(entry);
     let threshold = strategy::is_threshold(entry);
-    let slow = if weighted {
+    let dual = strategy::is_dual(entry);
+    let slow = if dual {
+        ensure(
+            minute
+                && material["strategy"].get("blend").is_none()
+                && matches!(
+                    (entry, input["market"].as_str()),
+                    (strategy::SPOT_DUAL_ENTRY, Some("BINANCE_SPOT"))
+                        | (strategy::USDM_DUAL_ENTRY, Some("BINANCE_USDM"))
+                ),
+        )?;
+        let factors = &material["strategy"]["factors"];
+        exact_fields(factors, &["entry_signal", "exit_signal"])?;
+        let mut lengths = Vec::new();
+        for name in ["entry_signal", "exit_signal"] {
+            let signal = &factors[name];
+            let minimum = signal_minimum(signal["nodes"].as_array().ok_or(Error::Corrupt)?)?;
+            ensure(minimum > 0 && signal["minimum_observations"] == minimum)?;
+            lengths.push(minimum);
+        }
+        ensure(minima == &json!(lengths))?;
+        lengths[0].max(lengths[1])
+    } else if weighted {
         ensure(minute)?;
         blend_minimum(
             &material["strategy"],
@@ -489,6 +535,7 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
                 result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
             })
             && (weighted
+                || dual
                 || threshold
                 || if mean {
                     (if entry == strategy::USDM_MEAN_ENTRY {
@@ -1100,6 +1147,34 @@ pub(crate) async fn verify_manual_decision(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn bands_graphs_keep_period_multiplier_and_edges() {
+        use crate::factor_build::bbands;
+        let nodes = |factor: &str| {
+            let group = bbands::group(
+                &["close".into()].into(),
+                &bbands::parameters(7, Some(factor.parse().unwrap())),
+            )
+            .unwrap();
+            let upper = group
+                .members()
+                .iter()
+                .find(|v| v.name() == "bbands_upper")
+                .unwrap();
+            strategy::blend_nodes(upper.expr()).unwrap()
+        };
+        let mut record = nodes("2.25");
+        assert_ne!(record, nodes("2.5"));
+        let graph = record.as_array_mut().unwrap();
+        assert_eq!(signal_minimum(graph).unwrap(), 7);
+        let scale = graph
+            .iter_mut()
+            .find(|n| n.get("factor").is_some())
+            .unwrap();
+        scale.as_object_mut().unwrap().remove("factor");
+        assert!(signal_minimum(graph).is_err());
+    }
+
     #[test]
     fn macd_graphs_reopen_original_periods_and_reject_changed_inputs() {
         use crate::factor_build::{FactorParameter, macd};

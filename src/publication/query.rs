@@ -219,6 +219,9 @@ pub(crate) struct BacktestRead {
 }
 
 impl BacktestRead {
+    pub(crate) fn trace(&self, manager: &MemoryManager) -> Result<super::Trace> {
+        super::Trace::read(&self.members, &self.statistics, manager)
+    }
     pub(crate) fn into_headers(self) -> (Value, Value) {
         (self.binding, self.statistics)
     }

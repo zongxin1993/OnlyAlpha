@@ -51,6 +51,7 @@ enum Window<'a> {
     Average(&'a OnlyDecimal),
     MinuteAverage(&'a OnlyDecimal),
     ContractAverage,
+    MinuteDual,
     MinuteThreshold,
     MinuteBlend,
     Minute,
@@ -222,6 +223,20 @@ impl StrategyPort for ValidateCallback<'_> {
                 }
                 self.minute_action(instrument, open, &decision, basis)?
             }
+            Window::MinuteDual => {
+                let [entry, exit] = values else {
+                    return Err(mismatch());
+                };
+                let bounds = onlyalpha_strategy::weighted::DualSignals::new(
+                    self.callback.definition().params(),
+                )
+                .map_err(|_| mismatch())?;
+                let open = bounds.triggers(entry.value(), exit.value()).0;
+                if decision.reason() != if open { "dual-open" } else { "dual-hold" } {
+                    return Err(mismatch());
+                }
+                self.minute_action(instrument, open, &decision, basis)?
+            }
             Window::MinuteThreshold => {
                 let [signal] = values else {
                     return Err(mismatch());
@@ -352,6 +367,12 @@ pub(crate) fn validate_minute(
         } else if strategy
             .definition()
             .params()
+            .contains_key("entry_direction")
+        {
+            Window::MinuteDual
+        } else if strategy
+            .definition()
+            .params()
             .contains_key("open_threshold")
         {
             Window::MinuteThreshold
@@ -380,7 +401,7 @@ struct FactorPages<'a> {
 
 impl<'a> FactorPages<'a> {
     fn new(expr: &'a FactorExpr) -> Result<Self> {
-        let recursive=expr.instructions().iter().any(|i| matches!(i,Instruction::Op{kernel,..} if matches!(kernel.operator(),Operator::ExponentialFilter|Operator::WilderFilter|Operator::SignedAccumulation|Operator::CumSum)));
+        let recursive=expr.instructions().iter().any(|i| matches!(i,Instruction::Op{kernel,..} if matches!(kernel.operator(),Operator::ExponentialFilter|Operator::WilderFilter|Operator::SignedAccumulation|Operator::CumSum|Operator::ExactRollingStd)));
         let continuous = recursive
             .then(|| checked(expr.vector_pages()))
             .transpose()?;
@@ -565,6 +586,15 @@ fn validate_window(
         {
             ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *minimum)
         }
+        (Window::MinuteDual, [a, b])
+            if n >= 3
+                && (1..=n).contains(a)
+                && (1..=n).contains(b)
+                && factors[0].expression.name() == "entry_signal"
+                && factors[1].expression.name() == "exit_signal" =>
+        {
+            ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *a.max(b))
+        }
         (Window::MinuteBlend, minima)
             if n >= 3
                 && (2..=8).contains(&minima.len())
@@ -616,6 +646,7 @@ fn validate_window(
                 Window::Minute
                     | Window::MinuteBlend
                     | Window::MinuteThreshold
+                    | Window::MinuteDual
                     | Window::ContractAverage
             ) =>
         {

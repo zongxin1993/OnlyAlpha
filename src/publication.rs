@@ -10,6 +10,8 @@ use std::collections::BTreeMap;
 mod analysis;
 mod curve;
 mod daily;
+mod divergence;
+pub(crate) use divergence::Trace;
 mod signals;
 mod study;
 pub(crate) use curve::CurveRisk;

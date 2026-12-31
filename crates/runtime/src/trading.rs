@@ -433,6 +433,7 @@ pub trait TradingEventPort {
 pub enum InstrumentProposal {
     Intents(Vec<OrderIntent>),
     Blocked(&'static str),
+    Cancel(&'static str),
 }
 
 /// 策略端口：只读取已绑定因子与只读账户快照，产出规范化下单意图。
@@ -501,6 +502,15 @@ pub trait ExecutionPort {
     }
     /// 报错时原命令可能已经持久准入或派发，调用方须按原身份核对结果。
     fn submit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Submission>;
+
+    fn cancel_open(
+        &mut self,
+        _: &onlyalpha_strategy::callback::OpenOrder,
+        _: &'static str,
+        _: &OnlyTimestamp,
+    ) -> Result<()> {
+        Err(error("TRADING_CANCEL_UNAVAILABLE"))
+    }
     fn submit_verified(&mut self, input: VerifiedOrderIntent<'_>) -> Result<Submission> {
         if input.portfolio.is_some() {
             return Err(error("TRADING_PORTFOLIO_ADMISSION_UNSUPPORTED"));
@@ -701,6 +711,7 @@ struct PreparedBar {
     factors: Vec<BoundFactor>,
     outcome: BarOutcome,
     next_intent: usize,
+    cancellation: Option<(Box<onlyalpha_strategy::callback::OpenOrder>, &'static str)>,
 }
 
 #[derive(Clone, Debug)]
@@ -967,6 +978,7 @@ impl TradingEngine {
         }
 
         let mut intents = Vec::new();
+        let mut cancellation = None;
         let mut decision_block = None;
         let mut portfolio = None;
         let mut facts = execution.prior_admission_facts();
@@ -1038,14 +1050,28 @@ impl TradingEngine {
                 for (index, instrument) in self.instruments.iter().enumerate() {
                     let bindings = self.named_values(&values[index])?;
                     let orders = || execution.instrument_open_orders(bar.timestamp(), instrument);
-                    let decisions =
-                        match strategy.propose(instrument, &bindings, &account, &orders)? {
-                            InstrumentProposal::Intents(decisions) => decisions,
-                            InstrumentProposal::Blocked(reason) => {
-                                decision_block = Some(reason);
-                                continue;
-                            }
-                        };
+                    let decisions = match strategy
+                        .propose(instrument, &bindings, &account, &orders)?
+                    {
+                        InstrumentProposal::Intents(decisions) => decisions,
+                        InstrumentProposal::Cancel(reason) => {
+                            let orders = orders()?;
+                            let [order] = orders.as_slice() else {
+                                return Err(error("TRADING_CANCEL_OPEN_ORDER"));
+                            };
+                            if self.instruments.len() != 1 || order.instrument != *instrument ||
+                                    !matches!(order.status, onlyalpha_strategy::callback::OpenOrderStatus::Known(
+                                        onlyalpha_domain::enums::OnlyOrderStatus::Accepted | onlyalpha_domain::enums::OnlyOrderStatus::PartiallyFilled)) {
+                                    return Err(error("TRADING_CANCEL_OPEN_ORDER"));
+                                }
+                            cancellation = Some((Box::new(order.clone()), reason));
+                            continue;
+                        }
+                        InstrumentProposal::Blocked(reason) => {
+                            decision_block = Some(reason);
+                            continue;
+                        }
+                    };
                     for intent in decisions {
                         if intent.instrument() != instrument {
                             return Err(error("TRADING_INTENT_INSTRUMENT_MISMATCH"));
@@ -1073,6 +1099,7 @@ impl TradingEngine {
                 portfolio: portfolio.map(Box::new),
             },
             next_intent: 0,
+            cancellation,
         })
     }
 
@@ -1081,6 +1108,13 @@ impl TradingEngine {
         mut prepared: PreparedBar,
         execution: &mut E,
     ) -> Result<EventOutcome> {
+        if let Some((order, reason)) = prepared.cancellation.take()
+            && let Err(failure) = execution.cancel_open(&order, reason, prepared.bar.timestamp())
+        {
+            self.submission_failed = true;
+            self.recovery_only |= execution.requires_durable_input();
+            return Err(failure);
+        }
         while let Some(decision) = prepared.outcome.intents.get(prepared.next_intent) {
             match execution.submit_verified(VerifiedOrderIntent {
                 intent: decision.intent(),

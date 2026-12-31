@@ -193,6 +193,103 @@ fn relative_signal(request: &mut Value, reject: bool) {
     );
 }
 
+pub(crate) fn bind_managed(request: &mut Value, condition: &str) {
+    let start = request["start_ns"].as_i64().unwrap();
+    let params = &mut request["definition"]["params"];
+    params["open_at_ns"] = json!({"integer":start+super::MINUTE});
+    params["close_at_ns"] = json!({"integer":start+8*super::MINUTE});
+    params[condition] = json!({"integer":if condition=="cancel_on_reverse" {1}else{2}});
+    if matches!(
+        condition,
+        "max_holding_bars" | "stop_loss_bps" | "take_profit_bps"
+    ) {
+        if condition == "take_profit_bps" {
+            params["buy_limit"] = json!({"decimal":"59000"});
+            params["max_pending_bars"] = json!({"integer":1});
+        }
+        params["stop_loss_bps"] = json!({"integer":if condition=="stop_loss_bps"{100}else{500}});
+        params["take_profit_bps"] = json!({"integer":if condition=="take_profit_bps"{5}else{500}});
+        params["sell_limit"] = json!({"decimal":"59000"});
+        request["model"] = super::run_model(
+            request["profile"].as_str().unwrap(),
+            &request["model"]["source_rules"],
+            &request["definition"],
+            Some(&request["model"]["initial_cash"]),
+            start,
+            request["end_ns"].as_i64().unwrap(),
+        )
+        .unwrap();
+    } else {
+        timed_offsets(request, -5000);
+    }
+}
+pub(crate) fn check_managed(events: &[&Value], spot: bool, condition: &str) {
+    if condition == "stop_loss_bps" {
+        check_weighted_orders(
+            events,
+            spot,
+            &[
+                (1, 2, "BUY", "59900.00"),
+                (2, if spot { 3 } else { 4 }, "SELL", "59000.00"),
+            ],
+            None,
+        );
+        return;
+    }
+    if condition == "take_profit_bps" {
+        check_weighted_orders(
+            events,
+            spot,
+            &[(1, 2, "BUY", "59000.00"), (4, 5, "SELL", "59000.00")],
+            None,
+        );
+        assert!(!events.iter().any(|e| e["op"] == "CANCEL"));
+        return;
+    }
+    if condition == "max_holding_bars" {
+        check_weighted_orders(
+            events,
+            spot,
+            &[(1, 2, "BUY", "59900.00"), (4, 5, "SELL", "59000.00")],
+            None,
+        );
+        return;
+    }
+    let at = |n: i64| (DECEMBER + 2 * DAY_MS) * 1_000_000 + n * super::MINUTE;
+    let (minute, expected) = if condition == "max_pending_bars" {
+        (3, "pending-timeout")
+    } else {
+        (8, "reverse-entry")
+    };
+    let rows = events
+        .iter()
+        .copied()
+        .filter(|e| {
+            matches!(
+                e["op"].as_str(),
+                Some("ADMIT" | "CANCEL" | "FILL" | "TERMINAL")
+            )
+        })
+        .collect::<Vec<_>>();
+    let [open, cancel, terminal] = rows.as_slice() else {
+        panic!("expected single cancelled entry, got {} events", rows.len())
+    };
+    assert_eq!(open["op"], "ADMIT");
+    assert_eq!(open["time"], at(1));
+    assert_eq!(cancel["op"], "CANCEL");
+    assert_eq!(cancel["time"], at(minute));
+    assert_eq!(cancel["payload"]["reason"], expected);
+    assert_eq!(terminal["op"], "TERMINAL");
+    assert_eq!(terminal["payload"]["order"], open["payload"]["order"]);
+    assert_eq!(cancel["payload"]["order"], open["payload"]["order"]);
+    let status = if spot {
+        &terminal["payload"]["outcome"]
+    } else {
+        &terminal["payload"]["broker"]["record"]["kind"]
+    };
+    assert_eq!(status, "CANCELLED");
+}
+
 pub(crate) fn bind_timed_relative(request: &mut Value) {
     timed_offsets(request, -5000)
 }
@@ -224,6 +321,72 @@ fn timed_offsets(request: &mut Value, buy: i64) {
         request["end_ns"].as_i64().unwrap(),
     )
     .unwrap();
+}
+
+pub(crate) fn bind_dual(request: &mut Value) {
+    use super::StrategyParameter::{Decimal, Integer};
+    use crate::factor_build::{PreparedBuild, macd};
+    use crate::factor_confirmation::PublishedFactor;
+    let spot = request["profile"] == super::SPOT;
+    let mut factors = json!({});
+    for (alias, name) in [
+        ("entry_signal", "macd_gold_cross"),
+        ("exit_signal", "macd_dead_cross"),
+    ] {
+        let (_, source) = macd::MEMBERS
+            .iter()
+            .find(|(file, _)| file.strip_suffix(".json") == Some(name))
+            .unwrap();
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &Default::default(),
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        factors[alias] = json!({"asset":{"name":name,"source":source,"parameters":{}},"revision":published.revision_fingerprint(),"expression":plan.expression().canonical()});
+    }
+    let entry = if spot {
+        crate::admission::SPOT_DUAL_ENTRY
+    } else {
+        crate::admission::USDM_DUAL_ENTRY
+    };
+    bind_strategy(
+        request,
+        entry,
+        factors,
+        [
+            ("entry_direction".into(), Integer(1)),
+            ("exit_direction".into(), Integer(1)),
+            ("open_threshold".into(), Decimal("0.5".parse().unwrap())),
+            ("close_threshold".into(), Decimal("0.5".parse().unwrap())),
+            (
+                "sell_limit".into(),
+                Decimal((if spot { "59635" } else { "59614" }).parse().unwrap()),
+            ),
+        ],
+    );
+}
+
+pub(crate) fn check_dual(events: &[&Value], spot: bool) {
+    // 首对金叉、死叉在第 63、70 根。第二次金叉与现货首笔平仓成交同柱。
+    let (sell, price, pending) = if spot {
+        (124, "59635.00", 127)
+    } else {
+        (123, "59614.00", 126)
+    };
+    check_weighted_orders(
+        events,
+        spot,
+        &[
+            (63, 64, "BUY", "59900.00"),
+            (70, sell, "SELL", price),
+            (124, 125, "BUY", "59900.00"),
+        ],
+        Some((pending, "SELL")),
+    );
 }
 
 pub(crate) fn bind_macd(request: &mut Value) {
@@ -338,6 +501,58 @@ pub(crate) fn bind_cross(request: &mut Value) {
             "sell_limit".to_owned(),
             super::StrategyParameter::Decimal("70000".parse().unwrap()),
         )],
+    );
+}
+
+// 收盘价减去中轨再加一倍标准差，按绝对权重和为 1 缩放一半。
+pub(crate) fn bind_bands(request: &mut Value) {
+    use super::StrategyParameter::{Decimal, Integer};
+    use crate::{
+        factor_build::{PreparedBuild, bbands},
+        factor_confirmation::PublishedFactor,
+    };
+    let mut records = json!({"price":{"expression":"$close","revision":sha256_hex(b"$close")}});
+    for (file, source) in bbands::MEMBERS {
+        let name = file.strip_suffix(".json").unwrap();
+        let published = PublishedFactor::test_publication(name, source);
+        let build = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &Default::default(),
+        )
+        .unwrap();
+        build.certify().unwrap();
+        records[name] = json!({"asset":{"name":name,"source":source,"parameters":{}},"revision":published.revision_fingerprint(),"expression":build.expression().canonical()});
+    }
+    let entry = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_BLEND_ENTRY
+    } else {
+        crate::admission::USDM_BLEND_ENTRY
+    };
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [
+            ("weight_q18_price".into(), Integer(500_000_000_000_000_000)),
+            (
+                "weight_q18_bbands_upper".into(),
+                Integer(-50_000_000_000_000_000),
+            ),
+            (
+                "weight_q18_bbands_middle".into(),
+                Integer(-150_000_000_000_000_000),
+            ),
+            (
+                "weight_q18_bbands_lower".into(),
+                Integer(-300_000_000_000_000_000),
+            ),
+            ("sell_limit".into(), Decimal("70000".parse().unwrap())),
+            ("signal_direction".into(), Integer(-1)),
+            ("open_threshold".into(), Decimal("-0.1".parse().unwrap())),
+            ("close_threshold".into(), Decimal("0.1".parse().unwrap())),
+        ],
     );
 }
 
@@ -471,8 +686,14 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
     if request["definition"]["params"].get("open_at_ns").is_some() {
         assert_eq!(report["minimum_observations"], json!([1]));
         assert_eq!(report["complete_rows"], 4320);
+    } else if request["factors"].get("entry_signal").is_some() {
+        assert_eq!(report["minimum_observations"], json!([35, 35]));
+        assert_eq!(report["complete_rows"], 4286);
     } else if request["factors"].as_object().unwrap().len() == 2 {
         assert_eq!(report["minimum_observations"], json!([5, 20]));
+        assert_eq!(report["complete_rows"], 4301);
+    } else if request["factors"].get("bbands_upper").is_some() {
+        assert_eq!(report["minimum_observations"], json!([20, 20, 20, 1]));
         assert_eq!(report["complete_rows"], 4301);
     } else if request["factors"].get("macd_bar").is_some() {
         assert_eq!(report["minimum_observations"], json!([34, 34, 35, 34, 35]));

@@ -137,8 +137,14 @@ impl View {
 
         let params = self.definition.params();
         matches!(
-            (profile, self.entry.as_str(), params.len()),
+            (
+                profile,
+                self.entry.as_str(),
+                params.len() - onlyalpha_strategy::management::Management::count(params)
+            ),
             (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
+                | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_DUAL_ENTRY, 7)
+                | (Some(MINUTE_USDM_PROFILE), strategy::USDM_DUAL_ENTRY, 7)
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
                 | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MEAN_ENTRY, 3)
                 | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
@@ -304,7 +310,8 @@ pub(super) fn resolve(
         }
         strategy::verify_factor_expression(
             entry,
-            definition.params().len() == 3,
+            definition.params().len()
+                == 3 + onlyalpha_strategy::management::Management::count(definition.params()),
             &preview.expression,
             &preview.effective.payload,
             preview.bound_asset,

@@ -393,6 +393,16 @@ impl EconomicOwner for PerpetualSessionOwner {
         self.funding_pending = pending;
     }
 
+    fn cancel_open(
+        &mut self,
+        order: &onlyalpha_strategy::callback::OpenOrder,
+        reason: &'static str,
+        at: &OnlyTimestamp,
+    ) -> Result<BrokerCommand> {
+        let request = self.session.strategy_cancel_request(order, reason, at)?;
+        self.cancel_command(&request, at)
+    }
+
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
         let (Some(execution), Some(quantity), Some(price)) = (
             intent.execution_intent(),

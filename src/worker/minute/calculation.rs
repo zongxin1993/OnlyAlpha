@@ -227,14 +227,38 @@ pub(super) fn strategy(
     factors: &[FrozenFactor],
 ) -> Result<StrategyDefinition> {
     let mut params = std::collections::BTreeMap::new();
+    let dual = crate::admission::is_dual(text(model, "entry_point")?);
+    if let Some(management) = model.get("management") {
+        for key in onlyalpha_strategy::management::PARAMETERS {
+            if management.get(key).is_some() {
+                params.insert(
+                    key.to_string(),
+                    StrategyParameter::Integer(number(management, key)?),
+                );
+            }
+        }
+        require(
+            onlyalpha_strategy::management::Management::count(&params) > 0
+                && management
+                    .as_object()
+                    .is_some_and(|o| o.len() == params.len()),
+            "MINUTE_MANAGEMENT",
+        )?;
+        checked(onlyalpha_strategy::management::Management::parse(&params))?;
+    }
     let threshold = crate::admission::is_threshold(text(model, "entry_point")?);
+    if dual {
+        for key in ["entry_direction", "exit_direction"] {
+            params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
+        }
+    }
     if model.get("signal_direction").is_some() {
         params.insert(
             "signal_direction".into(),
             StrategyParameter::Integer(number(model, "signal_direction")?),
         );
     }
-    if threshold || model.get("signal_direction").is_some() {
+    if dual || threshold || model.get("signal_direction").is_some() {
         for name in ["open_threshold", "close_threshold"] {
             params.insert(
                 name.into(),
@@ -250,7 +274,7 @@ pub(super) fn strategy(
                 StrategyParameter::Integer(number(weights, name)?),
             );
         }
-    } else if !threshold && !crate::admission::is_average(text(model, "entry_point")?) {
+    } else if !dual && !threshold && !crate::admission::is_average(text(model, "entry_point")?) {
         for key in ["open_at_ns", "close_at_ns"] {
             params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
         }

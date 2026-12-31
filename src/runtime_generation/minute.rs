@@ -33,12 +33,14 @@ fn entries(profile: &str) -> &'static [&'static str] {
             MOVING_AVERAGE_ENTRY,
             SPOT_BLEND_ENTRY,
             SPOT_THRESHOLD_ENTRY,
+            crate::admission::SPOT_DUAL_ENTRY,
         ],
         MINUTE_USDM_PROFILE => &[
             USDM_MINUTE_ENTRY,
             USDM_BLEND_ENTRY,
             USDM_THRESHOLD_ENTRY,
             crate::admission::USDM_MEAN_ENTRY,
+            crate::admission::USDM_DUAL_ENTRY,
         ],
         _ => &[],
     }

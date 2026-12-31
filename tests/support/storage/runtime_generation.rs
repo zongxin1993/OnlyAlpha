@@ -244,14 +244,16 @@ fn assert_worker_capabilities(descriptor: &Value) {
                     "official_minute_spot_round_trip",
                     "moving_average_strategy",
                     "weighted_spot_strategy",
-                    "threshold_spot_strategy"
+                    "threshold_spot_strategy",
+                    "dual_spot_strategy"
                 ])
             } else {
                 json!([
                     "official_minute_usdm_day_long",
                     "weighted_usdm_strategy",
                     "threshold_usdm_strategy",
-                    "moving_average_usdm_strategy"
+                    "moving_average_usdm_strategy",
+                    "dual_usdm_strategy"
                 ])
             }
         );

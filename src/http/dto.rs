@@ -329,16 +329,16 @@ record!(StrategyRequirements {
     factor_aliases:Vec<String>, requires_saved_blend:bool,
     /// 两个相对价格参数同时替代 buy_limit 与 sell_limit，单位为有符号基点。
     relative_limit_parameters:BTreeMap<String,String>,
-    /// 单因子可选方向。组合策略的三个可选参数整组给出，方向为 1 或 -1。
+    /// 分钟订单和持仓管理参数可独立指定。单因子可选方向，组合的开平阈值及方向须整组给出。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     optional_parameters:Option<BTreeMap<String,String>>,
 });
 record!(StrategyPlan {
     target:StrategyTarget,
-    /// 数量与限价用 decimal，开平仓纳秒用 integer。权重从组合原版本取得。
+    /// 数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。权重从组合原版本取得。
     strategy_parameters:BTreeMap<String,Parameter>,
-    /// 双均线给 fast 和 slow，定时策略给 close，单因子给 signal，组合传空对象。
+    /// 双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，组合传空对象。
     factors:BTreeMap<String,Factor>,
     blend:Option<InspectResearchBlend>,
 });
@@ -1079,7 +1079,17 @@ macro_rules! report_page {
 }
 report_page!(BacktestTradesQuery, BacktestTrades, BacktestTrade);
 report_page!(BacktestCurveQuery, BacktestCurve, BacktestCurvePoint);
+record!(OrderLifecycle{
+    submitted_ns:String,accepted_ns:String,
+    /// 信号之后第一根可参与撮合的完整分钟柱的收盘时间。窗口内无机会时为空。
+    first_eligible_close_ns:Option<String>,waiting_bars:String,
+    cancel_requested_ns:Option<String>,terminal_ns:String,terminal_reason:String,
+    /// 已开仓或对应减仓的持仓周期，未成交的开仓不分配编号。
+    cycle:Option<String>,exit_reason:Option<String>,
+});
 record!(BacktestSignalRow {
+    /// 仅已受理的分钟限价单有值。
+    lifecycle:Option<OrderLifecycle>,
     timestamp_ns:String,
     factors:BTreeMap<String,Option<String>>,
     reason:String,
@@ -1106,6 +1116,15 @@ pub(super) enum SignalFilter {
     Filled,
     Unfilled,
     NoOrder,
+    Cancelled,
+    Expired,
+    Rejected,
+    PendingTimeout,
+    ReverseEntry,
+    TakeProfit,
+    StopLoss,
+    MaxHolding,
+    SignalExit,
 }
 record!(BacktestSignalsQuery{
     run_id:String,publication_fingerprint:String,
@@ -1143,7 +1162,12 @@ record!(BacktestDifferences {
     fees: BTreeMap<String, String>,
     funding: Option<String>,
 });
+record!(BacktestDivergence{
+    signal_ns:Option<String>,order_ns:Option<String>,terminal_ns:Option<String>,trade_ns:Option<String>,position_ns:Option<String>,fee_ns:Option<String>,nav_ns:Option<String>,
+});
 record!(BacktestComparison {
+    /// 同输入时按原始事件时间分别给出首个差异。各项相同则该项为空。
+    first_divergence:Option<BacktestDivergence>,
     left: BacktestDetails,
     right: BacktestDetails,
     same_inputs: bool,

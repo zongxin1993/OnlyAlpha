@@ -30,6 +30,7 @@ fn positive(ctx: &InstrumentContext<'_>, name: &str) -> StrategyResult<OnlyDecim
 #[derive(PartialEq, Eq)]
 enum Signal {
     Open,
+    CancelEntry,
     Close,
     Hold,
 }
@@ -41,7 +42,7 @@ fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<Signal> {
         return Err(StrategyError::InvalidInput("minute signals required"));
     };
     const MINUTE: i64 = 60_000_000_000;
-    if ctx.params.len() != 5
+    if ctx.params.len() != 5 + onlyalpha_strategy::management::Management::count(ctx.params)
         || *open <= 0
         || open >= close
         || open % MINUTE != 0
@@ -57,6 +58,16 @@ fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<Signal> {
         return Err(StrategyError::InvalidInput(
             "invalid minute strategy binding",
         ));
+    }
+    if ctx.time.as_of == &OnlyTimestamp::from_unix_nanos((*close).into())
+        && matches!(
+            ctx.params.get("cancel_on_reverse"),
+            Some(StrategyParameter::Integer(1))
+        )
+        && matches!(ctx.open_orders,[order] if order.side==OnlyOrderSide::Buy)
+        && ctx.factors.get("close")?.is_some()
+    {
+        return Ok(Signal::CancelEntry);
     }
     if ctx.factors.get("close")?.is_none() || !ctx.open_orders.is_empty() {
         return Ok(Signal::Hold);
@@ -84,6 +95,7 @@ impl InstrumentStrategy for SpotRoundTrip {
         match signal(ctx, true)? {
             Signal::Open => InstrumentDecision::target_quantity(target, "open-spot"),
             Signal::Close => InstrumentDecision::target_quantity("0".parse()?, "close-spot"),
+            Signal::CancelEntry => Ok(InstrumentDecision::cancel_entry()),
             Signal::Hold => InstrumentDecision::hold("hold-spot"),
         }
     }
@@ -111,6 +123,7 @@ impl InstrumentStrategy for UsdmDayLong {
                 ctx.limit_price(OnlyOrderSide::Sell)?,
                 "reduce on day signal",
             ),
+            Signal::CancelEntry => return Ok(InstrumentDecision::cancel_entry()),
             Signal::Hold => return InstrumentDecision::hold("hold-perpetual"),
         };
         let execution = OnlyExecutionIntent::new(

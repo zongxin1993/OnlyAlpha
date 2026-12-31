@@ -1,4 +1,4 @@
-//! 单因子阈值与组合策略的净多决策。组合按别名冻结 Q18 权重。
+//! 单因子阈值、独立开平信号与组合策略的净多决策。组合按别名冻结 Q18 权重。
 use crate::callback::{
     InstrumentContext, InstrumentDecision, StrategyError, StrategyFactor, StrategyParameter,
     StrategyResult, canonical_decimal,
@@ -87,6 +87,7 @@ pub fn signal_inputs<'a>(
 /// 净多策略在当前已知仓位下的动作。平仓量来自只读状态。
 pub enum LongAction {
     Open,
+    CancelEntry,
     Close(OnlyDecimal),
     Hold,
 }
@@ -112,6 +113,7 @@ impl LongAction {
             }
             LongAction::Close(_) => InstrumentDecision::target_quantity("0".parse()?, close),
             LongAction::Hold => InstrumentDecision::hold(hold),
+            LongAction::CancelEntry => Ok(InstrumentDecision::cancel_entry()),
         }
     }
     /// 单向净仓合约使用限价，按已持有数量只减仓。
@@ -144,6 +146,7 @@ impl LongAction {
                 close,
             ),
             LongAction::Hold => return InstrumentDecision::hold(hold),
+            LongAction::CancelEntry => return Ok(InstrumentDecision::cancel_entry()),
         };
         let execution = OnlyExecutionIntent::new(
             side,
@@ -180,6 +183,15 @@ pub fn long_when(
         return Err(StrategyError::InvalidInput("expected net long position"));
     }
     let position = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
+    if close
+        && matches!(
+            ctx.params.get("cancel_on_reverse"),
+            Some(StrategyParameter::Integer(1))
+        )
+        && matches!(ctx.open_orders,[order] if order.side==OnlyOrderSide::Buy)
+    {
+        return Ok(LongAction::CancelEntry);
+    }
     if open && close {
         return Err(StrategyError::InvalidInput("conflicting long signals"));
     }
@@ -244,6 +256,92 @@ pub fn blend_thresholds(
     }
 }
 
+/// 两个信号可以有不同量纲，方向 1 为严格大于，-1 为严格小于。
+pub struct DualSignals<'a> {
+    entry: (&'a OnlyDecimal, i64),
+    exit: (&'a OnlyDecimal, i64),
+}
+
+impl<'a> DualSignals<'a> {
+    pub fn new(params: &'a BTreeMap<String, StrategyParameter>) -> StrategyResult<Self> {
+        let condition =
+            |threshold: &str, direction: &str| match (params.get(threshold), params.get(direction))
+            {
+                (
+                    Some(StrategyParameter::Decimal(value)),
+                    Some(StrategyParameter::Integer(sign @ (-1 | 1))),
+                ) => Ok((value, *sign)),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "invalid dual signal condition",
+                )),
+            };
+        Ok(Self {
+            entry: condition("open_threshold", "entry_direction")?,
+            exit: condition("close_threshold", "exit_direction")?,
+        })
+    }
+
+    pub fn triggers(
+        &self,
+        entry: Option<&OnlyDecimal>,
+        exit: Option<&OnlyDecimal>,
+    ) -> (bool, bool) {
+        let hit = |value: Option<&OnlyDecimal>, (threshold, sign): (&OnlyDecimal, i64)| {
+            value.is_some_and(|v| {
+                if sign == 1 {
+                    v > threshold
+                } else {
+                    v < threshold
+                }
+            })
+        };
+        (
+            exit.is_some() && hit(entry, self.entry),
+            hit(exit, self.exit),
+        )
+    }
+}
+
+/// 开仓前等待两项预热。持仓后独立判断退出，入场信号缺失不会阻止退出。
+pub fn dual_action(ctx: &InstrumentContext<'_>) -> StrategyResult<LongAction> {
+    let conditions = DualSignals::new(ctx.params)?;
+    let (enter, leave) = conditions.triggers(
+        ctx.factors.get("entry_signal")?,
+        ctx.factors.get("exit_signal")?,
+    );
+    let holding = ctx
+        .position
+        .is_some_and(|p| p.side() == OnlyPositionSide::Long);
+    long_when(
+        ctx,
+        !holding && ctx.open_orders.is_empty() && enter,
+        (holding || !ctx.open_orders.is_empty()) && leave,
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn dual_thresholds_are_independent_and_skip_missing_values() {
+    use StrategyParameter::{Decimal, Integer};
+    let mut params = BTreeMap::from([
+        ("entry_direction".into(), Integer(-1)),
+        ("exit_direction".into(), Integer(1)),
+        ("open_threshold".into(), Decimal("-5".parse().unwrap())),
+        ("close_threshold".into(), Decimal("2".parse().unwrap())),
+    ]);
+    let d = DualSignals::new(&params).unwrap();
+    let low = "-6".parse().unwrap();
+    let high = "3".parse().unwrap();
+    assert_eq!(d.triggers(Some(&low), Some(&high)), (true, true));
+    assert_eq!(d.triggers(None, Some(&high)), (false, true));
+    assert_eq!(d.triggers(Some(&low), None), (false, false));
+    assert_eq!(d.triggers(Some(d.entry.0), Some(d.exit.0)), (false, false));
+    params.insert("entry_direction".into(), Integer(0));
+    assert!(DualSignals::new(&params).is_err());
+    params.remove("exit_direction");
+    assert!(DualSignals::new(&params).is_err());
+}
+
 pub fn threshold_action(ctx: &InstrumentContext<'_>) -> StrategyResult<LongAction> {
     let bounds = thresholds(ctx.params)?;
     let (open, close) = ctx
@@ -272,7 +370,13 @@ pub fn long_action<E>(
             )
         }),
     )?;
-    let Some(inputs) = inputs.filter(|_| ctx.open_orders.is_empty()) else {
+    let Some(inputs) = inputs.filter(|_| {
+        ctx.open_orders.is_empty()
+            || matches!(
+                ctx.params.get("cancel_on_reverse"),
+                Some(StrategyParameter::Integer(1))
+            )
+    }) else {
         return long_when(ctx, false, false);
     };
     let signal: OnlyDecimal = combine(&inputs)

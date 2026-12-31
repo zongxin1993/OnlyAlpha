@@ -174,7 +174,8 @@ pub(super) fn run(
     let continuous = mean
         || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
         || run.model.get("weights_q18").is_some()
-        || crate::admission::is_threshold(super::text(run.model, "entry_point")?);
+        || crate::admission::is_threshold(super::text(run.model, "entry_point")?)
+        || crate::admission::is_dual(super::text(run.model, "entry_point")?);
     let mut outcomes = Vec::new();
     let mut decisions = super::super::pages::Builder::default();
     let mut probe_rows = Vec::new();

@@ -62,6 +62,10 @@
 
 例如冻结参数 `target_quantity` 为 `100` 时，已有 60、另有已确认仍有效的买单 40，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
 
+### 独立开平与撤单
+
+[现货 Python](../../../examples/strategy/dual_spot_strategy.py)、[现货 Rust](../../../examples/strategy/dual_spot_strategy.rs)、[永续 Python](../../../examples/strategy/dual_usdm_strategy.py)和[永续 Rust](../../../examples/strategy/dual_usdm_strategy.rs)均按 `entry_signal` 和 `exit_signal` 分别决策。启用反向撤单后，Python 草案用 `ctx.cancel_entry()` 表达撤销唯一在途买单，Rust 用 `InstrumentDecision::cancel_entry()`。Runtime 核对状态、身份和撤单回报，挂单时限及收盘退出由[冻结参数](../../strategy.md#分钟回测策略)统一控制。Python 示例说明作者接口，当前分钟入口执行经核验的 Rust 回调。
+
 ### 单因子阈值
 
 现货（[Python](../../../examples/strategy/threshold_spot_strategy.py)、[Rust](../../../examples/strategy/threshold_spot_strategy.rs)）和永续（[Python](../../../examples/strategy/threshold_usdm_strategy.py)、[Rust](../../../examples/strategy/threshold_usdm_strategy.rs)）声明单一 `signal`。默认或 `signal_direction=1` 时严格高于 `open_threshold` 开多、低于 `close_threshold` 平多。方向为 −1 时低于开仓阈值开多、高于平仓阈值平多。信号缺失、相等或存在在途订单时维持。与下列加权信号相同，Python 示例仅说明作者接口。

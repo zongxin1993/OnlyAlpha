@@ -255,9 +255,18 @@ impl StrategyPort for SpotStrategy<'_> {
             visible_until: at,
             calendar_version: &self.callback.definition().input().calendar_version,
         };
-        let decision = self
-            .callback
-            .on_bar(time, instrument, &factors, account, &orders)?;
+        let decision = self.callback.on_bar_with_limits(
+            time,
+            instrument,
+            &factors,
+            account,
+            &orders,
+            Some(onlyalpha_strategy::limits::LimitBasis {
+                close: self.replay.inputs().records()[row].bar().close().value(),
+                tick: self.policy.rules.price_tick(),
+            }),
+        )?;
+        let cancel = decision.cancel_reason();
         let position = match account.positions() {
             [] => None,
             [position] => Some(position),
@@ -318,6 +327,9 @@ impl StrategyPort for SpotStrategy<'_> {
         };
         if self.pending.replace(Some(observation)).is_some() {
             return Err(err("SPOT_DECISION_PENDING"));
+        }
+        if let Some(reason) = cancel {
+            return Ok(InstrumentProposal::Cancel(reason));
         }
         Ok(match decision_block {
             Some(reason) => InstrumentProposal::Blocked(reason),
@@ -481,7 +493,7 @@ impl OnlyAlphaRuntime {
             .as_u64()
             .and_then(|p| u8::try_from(p).ok())
             .ok_or_else(|| err("SPOT_QUANTITY_PRECISION"))?;
-        let callback = InstrumentCallback::new(strategy, factors)?;
+        let callback = InstrumentCallback::new(strategy, factors)?.with_order_management()?;
         let venue = MemoryBacktestVenue::new(
             configuration,
             panel,

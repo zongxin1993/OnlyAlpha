@@ -156,6 +156,17 @@
               }
             ]
           },
+          "first_divergence": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/BacktestDivergence",
+                "description": "同输入时按原始事件时间分别给出首个差异。各项相同则该项为空。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "input_differences": {
             "items": {
               "type": "string"
@@ -179,6 +190,7 @@
           "changed_factor_bindings",
           "changed_strategy_parameters",
           "differences",
+          "first_divergence",
           "input_differences",
           "left",
           "right",
@@ -606,6 +618,63 @@
           "maximum_drawdown",
           "net_pnl",
           "trade_count"
+        ],
+        "type": "object"
+      },
+      "BacktestDivergence": {
+        "additionalProperties": false,
+        "properties": {
+          "fee_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "nav_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "signal_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "terminal_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trade_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "fee_ns",
+          "nav_ns",
+          "order_ns",
+          "position_ns",
+          "signal_ns",
+          "terminal_ns",
+          "trade_ns"
         ],
         "type": "object"
       },
@@ -1344,6 +1413,17 @@
             },
             "type": "object"
           },
+          "lifecycle": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OrderLifecycle",
+                "description": "仅已受理的分钟限价单有值。"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "limit_price": {
             "description": "仅限价单有值。",
             "type": [
@@ -1406,6 +1486,7 @@
         "required": [
           "action",
           "factors",
+          "lifecycle",
           "limit_price",
           "order_id",
           "order_quantity",
@@ -3151,6 +3232,64 @@
         ],
         "type": "object"
       },
+      "OrderLifecycle": {
+        "additionalProperties": false,
+        "properties": {
+          "accepted_ns": {
+            "type": "string"
+          },
+          "cancel_requested_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cycle": {
+            "description": "已开仓或对应减仓的持仓周期，未成交的开仓不分配编号。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exit_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "first_eligible_close_ns": {
+            "description": "信号之后第一根可参与撮合的完整分钟柱的收盘时间。窗口内无机会时为空。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "submitted_ns": {
+            "type": "string"
+          },
+          "terminal_ns": {
+            "type": "string"
+          },
+          "terminal_reason": {
+            "type": "string"
+          },
+          "waiting_bars": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "accepted_ns",
+          "cancel_requested_ns",
+          "cycle",
+          "exit_reason",
+          "first_eligible_close_ns",
+          "submitted_ns",
+          "terminal_ns",
+          "terminal_reason",
+          "waiting_bars"
+        ],
+        "type": "object"
+      },
       "OutcomeChange": {
         "additionalProperties": false,
         "properties": {
@@ -4572,7 +4711,16 @@
           "CLOSE",
           "FILLED",
           "UNFILLED",
-          "NO_ORDER"
+          "NO_ORDER",
+          "CANCELLED",
+          "EXPIRED",
+          "REJECTED",
+          "PENDING_TIMEOUT",
+          "REVERSE_ENTRY",
+          "TAKE_PROFIT",
+          "STOP_LOSS",
+          "MAX_HOLDING",
+          "SIGNAL_EXIT"
         ],
         "type": "string"
       },
@@ -5476,7 +5624,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Factor"
             },
-            "description": "双均线给 fast 和 slow，定时策略给 close，单因子给 signal，组合传空对象。",
+            "description": "双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，组合传空对象。",
             "propertyNames": {
               "type": "string"
             },
@@ -5486,7 +5634,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Parameter"
             },
-            "description": "数量与限价用 decimal，开平仓纳秒用 integer。权重从组合原版本取得。",
+            "description": "数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。权重从组合原版本取得。",
             "propertyNames": {
               "type": "string"
             },
@@ -5579,7 +5727,7 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "单因子可选方向。组合策略的三个可选参数整组给出，方向为 1 或 -1。",
+            "description": "分钟订单和持仓管理参数可独立指定。单因子可选方向，组合的开平阈值及方向须整组给出。",
             "propertyNames": {
               "type": "string"
             },

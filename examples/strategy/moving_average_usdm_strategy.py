@@ -4,10 +4,13 @@ from onlyalpha_strategy import Strategy, strategy
 class MovingAverageUsdmStrategy(Strategy):
     @strategy(scope="instrument", trigger="bar_close", factors=("fast", "slow"))
     def on_bar(self, ctx):
-        if ctx.open_orders:
-            return ctx.hold(reason="average-hold")
         fast, slow = ctx.factors["fast"], ctx.factors["slow"]
         if fast is None or slow is None:
+            return ctx.hold(reason="average-hold")
+        if ctx.open_orders:
+            if (fast < slow and ctx.params.get("cancel_on_reverse", 0) == 1
+                    and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
+                return ctx.cancel_entry()
             return ctx.hold(reason="average-hold")
         if fast > slow and ctx.position is None:
             return ctx.contract_limit(

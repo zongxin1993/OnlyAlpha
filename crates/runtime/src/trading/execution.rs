@@ -73,6 +73,15 @@ pub trait EconomicOwner {
     fn set_funding_pending(&mut self, _: bool) {}
     /// 先完成风控与准入，普通拒绝返回原事实和空命令；持续交易须在持久提交后返回命令。
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission>;
+
+    fn cancel_open(
+        &mut self,
+        _: &onlyalpha_strategy::callback::OpenOrder,
+        _: &'static str,
+        _: &OnlyTimestamp,
+    ) -> Result<BrokerCommand> {
+        Err(error("TRADING_CANCEL_UNAVAILABLE"))
+    }
     /// 按原回报身份和正文核对重复、应用并保存经济事实；结果未知时返回错误供对账。
     fn apply_venue(&mut self, fact: &Fact) -> Result<()>;
 
@@ -678,6 +687,22 @@ impl<O: EconomicOwner, V: VirtualVenue<O>> ExecutionPort for VirtualExecution<O,
             }
             Some(proof) => self.submit_portfolio_at(proof, input.at()),
             None => self.submit(input.intent(), input.at()),
+        }
+    }
+
+    fn cancel_open(
+        &mut self,
+        order: &onlyalpha_strategy::callback::OpenOrder,
+        reason: &'static str,
+        at: &OnlyTimestamp,
+    ) -> Result<()> {
+        let command = self.owner.cancel_open(order, reason, at)?;
+        if command.scope() != self.owner.scope() || command.operation() != Operation::Cancel {
+            return Err(error("TRADING_CANCEL_SCOPE"));
+        }
+        match self.venue.dispatch_simulated(&self.owner, &command)? {
+            CommandState::Known | CommandState::Resolved => Ok(()),
+            _ => Err(error("TRADING_CANCEL_UNRESOLVED")),
         }
     }
 

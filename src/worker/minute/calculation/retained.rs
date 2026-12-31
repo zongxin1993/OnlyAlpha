@@ -183,6 +183,9 @@ fn decimal(record: &Value, key: &str) -> Result<OnlyDecimal> {
 #[derive(Default)]
 struct CallbackBook<'a> {
     pending: Option<&'a Value>,
+    pending_at: usize,
+    held_since: Option<usize>,
+    cancelling: bool,
     long: Option<&'a Value>,
 }
 
@@ -190,8 +193,9 @@ impl<'a> CallbackBook<'a> {
     fn observe(&mut self, input: &'a Value, spot: bool) -> Result<()> {
         let payload = &input["payload"];
         match text(input, "op")? {
-            "ADMIT" => return Err("MINUTE_EXTRA_ADMISSION".into()),
+            "ADMIT" | "CANCEL" => return Err("MINUTE_EXTRA_ADMISSION".into()),
             "FILL" => {
+                require(!self.cancelling, "MINUTE_CANCEL_FILL")?;
                 let pending = self.pending.take().ok_or("MINUTE_FILL_WITHOUT_ORDER")?;
                 let request = &pending["request"];
                 let broker = if spot {
@@ -213,6 +217,21 @@ impl<'a> CallbackBook<'a> {
                 };
             }
             "TERMINAL" if self.pending.is_some_and(|p| p["order"] == payload["order"]) => {
+                let outcome = if spot {
+                    &payload["outcome"]
+                } else {
+                    &payload["broker"]["record"]["kind"]
+                };
+                require(
+                    outcome
+                        == if self.cancelling {
+                            "CANCELLED"
+                        } else {
+                            "EXPIRED"
+                        },
+                    "MINUTE_TERMINAL_REASON",
+                )?;
+                self.cancelling = false;
                 self.pending = None
             }
             _ => {}
@@ -360,6 +379,14 @@ fn check_observations(
         };
     let mut snapshot = snapshots.next().ok_or_else(invalid)??;
     let mut book = CallbackBook::default();
+    let policy = &run.model["management"];
+    let management = onlyalpha_strategy::management::Management {
+        max_pending_bars: policy["max_pending_bars"].as_i64(),
+        cancel_on_reverse: policy["cancel_on_reverse"] == 1,
+        max_holding_bars: policy["max_holding_bars"].as_i64(),
+        take_profit_bps: policy["take_profit_bps"].as_i64(),
+        stop_loss_bps: policy["stop_loss_bps"].as_i64(),
+    };
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
@@ -375,6 +402,7 @@ fn check_observations(
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
+    let dual = crate::admission::is_dual(text(run.model, "entry_point")?);
     let threshold = crate::admission::is_threshold(text(run.model, "entry_point")?);
     for index in 0..run.replay.len() {
         let (bar, identity) = checked(bars.get_with_identity(index))?;
@@ -389,7 +417,7 @@ fn check_observations(
             "intent",
             "input_identity",
         ];
-        if mean || blend || threshold || contract_mean {
+        if dual || mean || blend || threshold || contract_mean {
             fields.push("factors");
         }
         checked(exact_fields(row, &fields))?;
@@ -412,7 +440,8 @@ fn check_observations(
                 continue;
             }
             let time = number(input, "time")?;
-            if time > at || (time == at && input["op"] == "ADMIT") {
+            if time > at || (time == at && matches!(input["op"].as_str(), Some("ADMIT" | "CANCEL")))
+            {
                 break;
             }
             book.observe(input, spot)?;
@@ -431,9 +460,12 @@ fn check_observations(
             "MINUTE_RETAINED_TIMELINE",
         )?;
         book.check(row, &snapshot["snapshot"], instrument)?;
-        let (open, close, reason, target, blocked) = if mean {
+        require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
+        let reverse;
+        let (open, mut close, mut reason, mut target, mut blocked) = if mean {
             let (reason, target) = mean_target(run, row, index + 1)?;
             let want_long = target.as_ref().map(|q| q != "0");
+            reverse = want_long == Some(false);
             let blocked = book.pending.is_some() && want_long == Some(book.long.is_some());
             (
                 book.pending.is_none() && book.long.is_none() && want_long == Some(true),
@@ -449,6 +481,29 @@ fn check_observations(
                 let slow = factor_value(run, &row["factors"], 1, index + 1)?;
                 fast.zip(slow)
                     .map_or((false, false), |(a, b)| (a > b, a < b))
+            } else if dual {
+                checked(exact_fields(
+                    &row["factors"],
+                    &["entry_signal", "exit_signal"],
+                ))?;
+                let entry = factor_value(run, &row["factors"], 0, index + 1)?;
+                let exit = factor_value(run, &row["factors"], 1, index + 1)?;
+                let hit =
+                    |value: Option<&OnlyDecimal>, threshold: &str, dir: &str| -> Result<bool> {
+                        let bound = decimal(run.model, threshold)?;
+                        let direction = number(run.model, dir)?;
+                        Ok(value.is_some_and(|v| {
+                            if direction == 1 {
+                                v > &bound
+                            } else {
+                                v < &bound
+                            }
+                        }))
+                    };
+                (
+                    exit.is_some() && hit(entry.as_ref(), "open_threshold", "entry_direction")?,
+                    hit(exit.as_ref(), "close_threshold", "exit_direction")?,
+                )
             } else if threshold {
                 checked(exact_fields(&row["factors"], &["signal"]))?;
                 let value = factor_value(run, &row["factors"], 0, index + 1)?;
@@ -467,12 +522,16 @@ fn check_observations(
                     run.model["close_at_ns"] == at,
                 )
             };
+            reverse = want_close;
             let open = book.pending.is_none() && book.long.is_none() && want_open;
             let close = book.pending.is_none() && book.long.is_some() && want_close;
             let reason = match (spot, open, close) {
                 (_, true, _) if contract_mean => "average-open",
                 (_, _, true) if contract_mean => "average-close",
                 (_, _, _) if contract_mean => "average-hold",
+                (_, true, _) if dual => "dual-open",
+                (_, _, true) if dual => "dual-close",
+                (_, _, _) if dual => "dual-hold",
                 (_, true, _) if threshold => "threshold-open",
                 (_, _, true) if threshold => "threshold-close",
                 (_, _, _) if threshold => "threshold-hold",
@@ -498,6 +557,56 @@ fn check_observations(
             };
             (open, close, reason, target, false)
         };
+        if let Some(fill) = book.long {
+            let held = index - *book.held_since.get_or_insert(index);
+            if book.pending.is_none()
+                && let Some(exit) = checked(management.exit_reason(
+                    checked(i64::try_from(held))?,
+                    Some((
+                        &decimal(&fill["price"], "value")?,
+                        bar.bar().close().value(),
+                    )),
+                ))?
+            {
+                reason = exit;
+                close = true;
+                target = spot.then(|| "0".to_string());
+            }
+        } else {
+            book.held_since = None;
+        }
+        if let Some(pending) = book.pending {
+            let waited = checked(i64::try_from(index - book.pending_at))?;
+            let cancel = if management.max_pending_bars.is_some_and(|n| waited >= n) {
+                Some("pending-timeout")
+            } else if management.cancel_on_reverse && reverse && pending["request"]["side"] == "BUY"
+            {
+                Some("reverse-entry")
+            } else {
+                None
+            };
+            if let Some(cause) = cancel {
+                let original = inputs.get(prefix).ok_or("MINUTE_CANCEL_MISSING")?;
+                let cancel_id = onlyalpha_domain::execution_history::record_digest(&json!([
+                    pending["request"]["request_id"]["value"],
+                    cause,
+                    at.to_string()
+                ]));
+                require(
+                    original["op"] == "CANCEL"
+                        && original["time"] == at
+                        && original["payload"]
+                            == json!({"schema_version":1,"order":pending["order"],
+                    "request_id":format!("CANCEL-{cancel_id}"),"reason":cause}),
+                    "MINUTE_CANCEL_BINDING",
+                )?;
+                prefix += 1;
+                book.cancelling = true;
+                reason = cause;
+                target = None;
+                blocked = false;
+            }
+        }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
         if let Some(rules) = &relative_rules
@@ -550,6 +659,7 @@ fn check_observations(
                 "MINUTE_MISSING_ADMISSION",
             )?;
             check_intent(run, row, &original["payload"]["request"], open)?;
+            book.pending_at = index;
             book.pending = Some(&original["payload"]);
             prefix += 1;
         } else if matches!(
@@ -615,8 +725,10 @@ fn check_observations(
                     &input["payload"]["broker"]["record"]["kind"]
                 };
                 require(
-                    input["time"] == run.terminal_at
-                        && outcome == "EXPIRED"
+                    ((book.cancelling && outcome == "CANCELLED")
+                        || (!book.cancelling
+                            && input["time"] == run.terminal_at
+                            && outcome == "EXPIRED"))
                         && book
                             .pending
                             .is_some_and(|p| p["order"] == input["payload"]["order"]),
@@ -628,7 +740,9 @@ fn check_observations(
         require(book.pending.is_none(), "MINUTE_UNSETTLED_ORDER")?;
     }
     require(
-        !inputs[prefix..].iter().any(|e| e["op"] == "ADMIT"),
+        !inputs[prefix..]
+            .iter()
+            .any(|e| matches!(e["op"].as_str(), Some("ADMIT" | "CANCEL"))),
         "MINUTE_EXTRA_ADMISSION",
     )
 }

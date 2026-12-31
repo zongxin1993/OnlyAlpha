@@ -1,7 +1,35 @@
 //! Backend authority for certifying a published, immutable factor revision.
 
+pub(crate) mod bbands;
 mod certification;
 pub(crate) mod macd;
+
+fn group_declaration(
+    name: &str,
+    raw: &str,
+    group: &str,
+    members: &[(&str, &str)],
+) -> Result<Option<Value>, BuildError> {
+    let Some((_, source)) = members
+        .iter()
+        .find(|(file, _)| file.strip_suffix(".json") == Some(name))
+    else {
+        return Ok(None);
+    };
+    let read = |s: &str| parse_record(s.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt);
+    let mut input = read(raw)?;
+    if input.get("group").is_none() {
+        return Ok(None);
+    }
+    if input != read(source)? {
+        return Err(BuildError::Corrupt);
+    }
+    let meta = read(group)?;
+    for k in ["parameters", "precision"] {
+        input[k] = meta[k].clone();
+    }
+    Ok(Some(input))
+}
 
 pub(crate) const BAR_ASSETS: [(&str, &str); 3] = [
     ("bop", include_str!("../examples/tb-lib/indicator/bop.json")),
@@ -425,10 +453,14 @@ impl Record {
 pub(crate) enum DeclaredAsset {
     Standalone(FactorAsset),
     Macd(String),
+    Bands(String),
 }
 
 impl DeclaredAsset {
     pub(crate) fn read(name: &str, source: &str) -> Result<(Self, Value), BuildError> {
+        if let Some(declaration) = bbands::declaration(name, source)? {
+            return Ok((Self::Bands(name.into()), declaration));
+        }
         if let Some(declaration) = macd::declaration(name, source)? {
             return Ok((Self::Macd(name.into()), declaration));
         }
@@ -447,6 +479,10 @@ impl DeclaredAsset {
     ) -> Result<BoundFactorAsset, BuildError> {
         match self {
             Self::Standalone(asset) => bind_parameterized(asset, allowed, overrides),
+            Self::Bands(name) => {
+                BoundFactorAsset::from_group_member(&bbands::group(allowed, overrides)?, name)
+                    .map_err(|_| BuildError::Corrupt)
+            }
             Self::Macd(name) => macd::bind_member(name, allowed, overrides),
         }
     }

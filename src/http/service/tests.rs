@@ -434,7 +434,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     signals["summary"] = json!({"bar_count":"1440","trigger_count":"0","no_order_count":"1440",
         "open_count":"0","close_count":"0","order_count":"0","filled_count":"0","expired_count":"0",
         "fill_rate":null,"expiry_rate":null,"unfilled_reasons":{}});
-    signals["items"] = json!([{"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
+    signals["items"] = json!([{"lifecycle":null,"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
         "target_quantity":null,"action":null,"reason":"预热","order_id":null,"order_status":null,"unfilled_reason":"NO_ORDER","trades":[]}]);
     let mut curve = page;
     curve["total"] = json!("1440");
@@ -444,7 +444,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "execution_prefix":"2","nav":"1000.00000000","high_water_mark":"1000.00000000","drawdown":null}]);
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
-        "same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "first_divergence":{"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,

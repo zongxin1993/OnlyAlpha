@@ -709,6 +709,15 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_bands_usdm() {
+        check_signal_orders_usdm(
+            calculation::official_history::bind_bands,
+            50,
+            Some((51, "SELL")),
+        );
+    }
+
+    #[test]
     fn official_three_day_cross_usdm() {
         check_signal_orders_usdm(
             calculation::official_history::bind_cross,
@@ -738,6 +747,54 @@ mod tests {
             "1000.00000000"
         );
         crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
+    fn official_three_day_timeout_usdm() {
+        check_managed_usdm("max_pending_bars", |request| {
+            calculation::official_history::bind_managed(request, "max_pending_bars")
+        });
+    }
+    #[test]
+    fn official_three_day_cancel_entry_usdm() {
+        check_managed_usdm("cancel_on_reverse", |request| {
+            calculation::official_history::bind_managed(request, "cancel_on_reverse")
+        });
+    }
+    #[test]
+    fn official_three_day_holding_usdm() {
+        check_managed_usdm("max_holding_bars", |request| {
+            calculation::official_history::bind_managed(request, "max_holding_bars")
+        });
+    }
+    #[test]
+    fn official_three_day_stop_usdm() {
+        check_managed_usdm("stop_loss_bps", |r| {
+            calculation::official_history::bind_managed(r, "stop_loss_bps")
+        });
+    }
+    #[test]
+    fn official_three_day_profit_usdm() {
+        check_managed_usdm("take_profit_bps", |r| {
+            calculation::official_history::bind_managed(r, "take_profit_bps")
+        });
+    }
+
+    fn check_managed_usdm(condition: &str, bind: fn(&mut Value)) {
+        let (result, projected) = weighted_usdm("59900", "59000", bind, |events| {
+            calculation::official_history::check_managed(events, false, condition)
+        });
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["reserved_margin"], "0.00000000");
+        assert_eq!(
+            account["fees"],
+            match condition {
+                "max_holding_bars" | "stop_loss_bps" => "0.11890000",
+                "take_profit_bps" => "0.11800000",
+                _ => "0.00000000",
+            }
+        );
     }
 
     #[test]
@@ -773,6 +830,21 @@ mod tests {
         let account = &result["economic_result"]["final_account"];
         assert_eq!(account["fees"], "0.00000000");
         assert_eq!(account["cash"], "1000.00000000");
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
+    fn official_three_day_dual_usdm() {
+        use calculation::official_history;
+        let (result, projected) =
+            weighted_usdm("59900", "59614", official_history::bind_dual, |events| {
+                official_history::check_dual(events, false)
+            });
+        let account = &result["economic_result"]["final_account"];
+        // 1000 + (59614 - 59900) × 0.002 − 三笔成交费 − 资金费。
+        assert_eq!(account["fees"], "0.17941400");
+        assert_eq!(account["cash"], "999.22641612");
+        assert_eq!(account["reserved_margin"], "0.00000000");
         crate::publication::check_signal_page(&result, &projected, true, 3);
     }
 

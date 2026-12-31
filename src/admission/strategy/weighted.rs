@@ -99,6 +99,9 @@ pub(in crate::admission) fn nodes(expr: &FactorExpr) -> Result<Value> {
             } => {
                 let mut op =
                     json!({"index":index,"type_id":kernel.operator().type_id(),"inputs":inputs});
+                if let Some(factor) = &parameters.factor {
+                    op["factor"] = json!(factor.normalized().to_plain_string());
+                }
                 if let Some(period) = parameters.period {
                     op["window"] = json!(period.get());
                 }
