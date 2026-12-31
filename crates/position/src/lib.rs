@@ -4,7 +4,7 @@ mod finite;
 mod manager;
 pub use finite::PositionPrefix;
 mod valuation;
-pub use valuation::{CashPositionValue, ValuationEffect};
+pub use valuation::{CashPositionValue, ValuationEffect, ValuationReplay};
 mod model;
 mod reconciliation;
 mod recovery;

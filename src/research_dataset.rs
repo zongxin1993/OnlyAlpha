@@ -4,8 +4,12 @@ mod columnar;
 mod operator;
 mod record;
 mod store;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+pub(crate) use tests::materialize_test_days;
 
-use std::fmt;
+use std::{collections::BTreeSet, fmt};
 
 use onlyalpha_domain::{
     base::OnlyDomainModel,
@@ -16,11 +20,14 @@ use onlyalpha_domain::{
 use onlyalpha_json::{Value, json};
 use onlyalpha_market_data_construction::OnlyConstructionIdentity;
 
-use crate::{market_source::VerifiedDatasetSource, storage::protected_files::ProtectedFileError};
+use crate::{
+    market_source::{MAX_CATALOG_BYTES, VerifiedDatasetSource},
+    storage::protected_files::ProtectedFileError,
+};
 pub use operator::{DatasetInput, materialize_dataset, observe_dataset};
 use record::{
-    bar_row, content_fingerprint, definition, digest_text, fingerprint, integer, nanos, schema,
-    text, utc_record,
+    bar_row, canonical, content_fingerprint, definition, digest_text, fingerprint, integer, nanos,
+    schema, text, utc_record,
 };
 pub(crate) use store::DatasetStore;
 
@@ -82,8 +89,7 @@ impl From<ProtectedFileError> for DatasetError {
     }
 }
 
-/// The authorized Research interval and input requirements supplied by the
-/// original preparation. A verified Source must already cover its exact grid.
+/// 各段完整覆盖同一条研究时间轴。预热只在整窗开头计入，标签只在整窗终点截断。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct DatasetWindow {
     pub(crate) observations_start_ns: i64,
@@ -103,18 +109,19 @@ struct Grid {
 }
 
 impl DatasetWindow {
-    pub(crate) fn validate_scope(self, scope: &Value) -> Result<()> {
-        self.source_grid(scope).map(|_| ())
+    pub(crate) fn validate_scopes(&self, scopes: &[&Value]) -> Result<()> {
+        self.source_grid(scopes).map(|_| ())
     }
 
-    fn source_grid(
-        self,
-        scope: &Value,
-    ) -> Result<(Grid, OnlyConstructionIdentity, OnlyBarSemantic)> {
-        if scope["data_kind"] != "BAR" {
+    fn source_grid(self, scopes: &[&Value]) -> Result<(Grid, OnlyBarSemantic)> {
+        let &first = scopes.first().ok_or(Error::Invalid)?;
+        if scopes.len() > MAX_ROWS {
+            return Err(Error::BudgetExceeded);
+        }
+        if first["data_kind"] != "BAR" {
             return Err(Error::SourceMismatch);
         }
-        let construction = OnlyConstructionIdentity::from_record(&scope["bar_construction"])
+        let construction = OnlyConstructionIdentity::from_record(&first["bar_construction"])
             .map_err(|_| Error::SourceMismatch)?;
         let plan = construction.plan();
         let semantic = plan.target().clone();
@@ -130,12 +137,39 @@ impl DatasetWindow {
             .ok_or(Error::Invalid)?;
         let origin = i64::try_from(plan.grid_origin()).map_err(|_| Error::Invalid)?;
         let grid = self.grid(stride, origin)?;
-        if integer(&scope["start_ns"])?.checked_add(stride) != Some(grid.start)
-            || integer(&scope["end_ns"])?.checked_add(stride) != Some(grid.end)
-        {
+        let mut next = grid.start;
+        for (index, &scope) in scopes.iter().enumerate() {
+            let start = integer(&scope["start_ns"])?;
+            let end = integer(&scope["end_ns"])?;
+            if start.checked_add(stride) != Some(next)
+                || start >= end
+                || (i128::from(end) - i128::from(start)) % i128::from(stride) != 0
+            {
+                return Err(Error::SourceMismatch);
+            }
+            if index != 0 {
+                // 先逐份核验构造指纹。允许变化的只有时间边界、集成绑定及其派生指纹。
+                OnlyConstructionIdentity::from_record(&scope["bar_construction"])
+                    .map_err(|_| Error::SourceMismatch)?;
+                let mut expected = first.clone();
+                expected["start_ns"] = scope["start_ns"].clone();
+                expected["end_ns"] = scope["end_ns"].clone();
+                let actual = &scope["bar_construction"];
+                expected["bar_construction"]["fingerprint"] = actual["fingerprint"].clone();
+                expected["bar_construction"]["plan"]["fingerprint"] =
+                    actual["plan"]["fingerprint"].clone();
+                expected["bar_construction"]["plan"]["integration_revision_fingerprint"] =
+                    actual["plan"]["integration_revision_fingerprint"].clone();
+                if expected != *scope {
+                    return Err(Error::SourceMismatch);
+                }
+            }
+            next = end.checked_add(stride).ok_or(Error::SourceMismatch)?;
+        }
+        if next != grid.end {
             return Err(Error::SourceMismatch);
         }
-        Ok((grid, construction, semantic))
+        Ok((grid, semantic))
     }
 
     fn grid(self, stride: i64, origin: i64) -> Result<Grid> {
@@ -232,13 +266,74 @@ struct Candidate {
     grid: Grid,
 }
 
-fn source_construction(
-    instrument: &str,
-    bar_construction: &str,
-    revision: &str,
-    seal_id: &str,
-) -> Result<String> {
-    fingerprint(&json!([[instrument, bar_construction, revision, seal_id]]))
+/// 每次取得原修订即扣减同一份目录预算，避免留存多份证明后才发现超限。
+pub(crate) fn charge_source_proof(
+    source: &VerifiedDatasetSource,
+    remaining: &mut usize,
+) -> Result<()> {
+    for part in [source.scope(), source.evidence(), source.segments()] {
+        *remaining = remaining
+            .checked_sub(canonical(part)?.len())
+            .ok_or(Error::BudgetExceeded)?;
+    }
+    Ok(())
+}
+
+// 单段 V2 是四元组数组。多段还需绑定每道分界，防止在总窗口不变时挪动相邻边界。
+fn source_construction(provenance: &Value) -> Result<String> {
+    let entries = provenance
+        .as_array()
+        .filter(|items| !items.is_empty())
+        .ok_or(Error::SourceMismatch)?;
+    if entries.len() > MAX_ROWS {
+        return Err(Error::BudgetExceeded);
+    }
+    let mut revisions = BTreeSet::new();
+    let mut seals = BTreeSet::new();
+    let mut bindings = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let metadata = &entry["source_metadata"];
+        let sealed = &metadata["sealed_input"];
+        let evidence = &sealed["evidence"];
+        let revision = digest_text(&evidence["revision"]["fingerprint"])?;
+        let seal = &evidence["seal"];
+        let seal_id = text(&seal["seal_id"])?;
+        if evidence["revision"]["revision_id"] != format!("market-data-revision:{revision}")
+            || seal["revision_id"] != evidence["revision"]["revision_id"]
+            || seal["revision_fingerprint"] != revision
+            || seal_id.is_empty()
+            || !revisions.insert(revision)
+            || !seals.insert(seal_id)
+        {
+            return Err(Error::SourceMismatch);
+        }
+        let instrument = text(&entry["instrument_id"])?;
+        let construction = digest_text(&metadata["bar_construction_fingerprint"])?;
+        let mut binding = vec![
+            json!(instrument),
+            json!(construction),
+            json!(revision),
+            json!(seal_id),
+        ];
+        if entries.len() > 1 {
+            let scope = &sealed["scope"];
+            let ranges = json!([[
+                integer(&scope["start_ns"])?.to_string(),
+                integer(&scope["end_ns"])?.to_string()
+            ]]);
+            if evidence["revision"]["scope"] != *scope
+                || evidence["manifest"]["scope"] != *scope
+                || scope["bar_construction"]["fingerprint"] != construction
+                || entry["resolved_ranges"] != ranges
+                || entry["observed_ranges"] != ranges
+            {
+                return Err(Error::SourceMismatch);
+            }
+            binding.push(json!(fingerprint(scope)?));
+        }
+        bindings.push(Value::Array(binding));
+    }
+    fingerprint(&Value::Array(bindings))
 }
 
 fn snapshot_fingerprint(
@@ -260,16 +355,11 @@ fn snapshot_fingerprint(
 
 /// 从留存的来源和清单重算 Dataset V2 身份，必须与原研究规格的快照相同。
 pub(crate) fn verify_snapshot(manifest: &Value, expected: &Value) -> Result<()> {
-    let source = &manifest["provenance"][0];
-    let metadata = &source["source_metadata"];
-    let evidence = &metadata["sealed_input"]["evidence"];
-    let construction = source_construction(
-        text(&source["instrument_id"])?,
-        digest_text(&metadata["bar_construction_fingerprint"])?,
-        digest_text(&evidence["revision"]["fingerprint"])?,
-        text(&evidence["seal"]["seal_id"])?,
-    )?;
+    let construction = source_construction(&manifest["provenance"])?;
     let rows = usize::try_from(integer(&manifest["row_count"])?).map_err(|_| Error::Corrupt)?;
+    if !(1..=MAX_ROWS).contains(&rows) {
+        return Err(Error::BudgetExceeded);
+    }
     let definition = fingerprint(&manifest["definition"])?;
     let dataset_schema = fingerprint(&manifest["dataset_schema"])?;
     let snapshot = snapshot_fingerprint(
@@ -294,42 +384,65 @@ pub(crate) fn verify_snapshot(manifest: &Value, expected: &Value) -> Result<()> 
 }
 
 impl Candidate {
-    fn from_source(window: DatasetWindow, source: &VerifiedDatasetSource) -> Result<Self> {
-        let scope = source.scope();
-        let revision = source.revision();
-        let seal = source.seal();
-        let seal_id = text(&seal["seal_id"])?;
-        let revision_fingerprint = digest_text(&revision["fingerprint"])?;
-        if revision["revision_id"] != format!("market-data-revision:{revision_fingerprint}")
-            || revision["scope"] != *scope
-            || source.evidence()["revision"] != *revision
-            || source.evidence()["seal"] != *seal
-            || seal_id.is_empty()
-        {
-            return Err(Error::SourceMismatch);
+    fn from_sources(window: DatasetWindow, sources: &[VerifiedDatasetSource]) -> Result<Self> {
+        let mut remaining = MAX_CATALOG_BYTES;
+        for source in sources {
+            charge_source_proof(source, &mut remaining)?;
         }
-        let (grid, construction_model, semantic) = window.source_grid(scope)?;
-        let construction_record = construction_model.to_record();
-        let plan = &construction_record["plan"];
-        let source_start = integer(&scope["start_ns"])?;
-        let source_end = integer(&scope["end_ns"])?;
-        let instrument_id = text(&scope["instrument_id"])?;
+        let scopes = sources
+            .iter()
+            .map(VerifiedDatasetSource::scope)
+            .collect::<Vec<_>>();
+        let (grid, semantic) = window.source_grid(&scopes)?;
+        let instrument_id = text(&scopes[0]["instrument_id"])?;
         let instrument = instrument_id
             .parse::<OnlyInstrumentId>()
             .map_err(|_| Error::SourceMismatch)?;
         if instrument.to_string() != instrument_id {
             return Err(Error::SourceMismatch);
         }
-        let rows = verified_rows(source.bars(), &instrument, &semantic, grid)?;
+        let mut provenance = Vec::with_capacity(sources.len());
+        let mut bindings = Vec::with_capacity(sources.len());
+        let mut constructions = Vec::with_capacity(sources.len());
+        for source in sources {
+            let scope = source.scope();
+            let revision = source.revision();
+            if revision["scope"] != *scope || source.evidence()["manifest"]["scope"] != *scope {
+                return Err(Error::SourceMismatch);
+            }
+            let start = integer(&scope["start_ns"])?;
+            let end = integer(&scope["end_ns"])?;
+            let ranges = json!([[start.to_string(), end.to_string()]]);
+            let construction = &scope["bar_construction"];
+            constructions.push(&construction["fingerprint"]);
+            bindings.push(json!({
+                "source_id": scope["source_id"],
+                "instrument_id": instrument_id,
+                "data_kind": "BAR",
+                "revision_id": revision["revision_id"],
+                "revision_fingerprint": revision["fingerprint"],
+            }));
+            provenance.push(json!({
+                "instrument_id": instrument_id,
+                "source_id": scope["source_id"],
+                "plugin_id": "durable-market-data",
+                "plugin_version": "1",
+                "data_version": scope["data_version"],
+                "cache_content_fingerprint": null,
+                "resolved_ranges": ranges,
+                "observed_ranges": ranges,
+                "source_metadata": {
+                    "bar_construction_fingerprint": construction["fingerprint"],
+                    "construction_recipe": construction["plan"]["resolved_recipe"],
+                    "sealed_input": {"scope": scope, "evidence": source.evidence(), "segments": source.segments()},
+                },
+            }));
+        }
+        let provenance = Value::Array(provenance);
+        let construction = source_construction(&provenance)?;
+        let rows = verified_rows(sources, &instrument, &semantic, grid)?;
         let definition = definition(&instrument, &semantic, grid.start, grid.end)?;
         let content = content_fingerprint(&rows)?;
-        let construction_fingerprint = construction_model.fingerprint();
-        let construction = source_construction(
-            instrument_id,
-            &construction_fingerprint,
-            revision_fingerprint,
-            seal_id,
-        )?;
         let snapshot = snapshot_fingerprint(
             &fingerprint(&definition)?,
             &fingerprint(&schema())?,
@@ -342,38 +455,16 @@ impl Candidate {
         request_definition["instruments"] = json!([without_versions(&instrument.to_record())]);
         let request = fingerprint(&json!({
             "definition": request_definition,
-            "scopes": [without_versions(scope)],
-            "constructions": [construction_fingerprint],
+            "scopes": scopes.iter().map(|scope| without_versions(scope)).collect::<Vec<_>>(),
+            "constructions": constructions,
         }))?;
         let lineage = json!({
             "dataset_snapshot_fingerprint": snapshot,
-            "market_data_revision_bindings": [{
-                "source_id": scope["source_id"],
-                "instrument_id": instrument_id,
-                "data_kind": "BAR",
-                "revision_id": revision["revision_id"],
-                "revision_fingerprint": revision_fingerprint,
-            }],
+            "market_data_revision_bindings": bindings,
             "materializer_id": "onlyalpha.sealed-market-data",
             "materializer_version": "1",
             "request_fingerprint": request,
         });
-        let ranges = json!([[source_start.to_string(), source_end.to_string()]]);
-        let provenance = json!([{
-            "instrument_id": instrument_id,
-            "source_id": scope["source_id"],
-            "plugin_id": "durable-market-data",
-            "plugin_version": "1",
-            "data_version": scope["data_version"],
-            "cache_content_fingerprint": null,
-            "resolved_ranges": ranges,
-            "observed_ranges": ranges,
-            "source_metadata": {
-                "bar_construction_fingerprint": construction_fingerprint,
-                "construction_recipe": plan["resolved_recipe"],
-                "sealed_input": {"scope": scope, "evidence": source.evidence(), "segments": source.segments()},
-            },
-        }]);
         Ok(Self {
             definition,
             content,
@@ -427,33 +518,38 @@ impl Candidate {
 }
 
 fn verified_rows(
-    bars: &[OnlyBar],
+    sources: &[VerifiedDatasetSource],
     instrument: &OnlyInstrumentId,
     semantic: &OnlyBarSemantic,
     grid: Grid,
 ) -> Result<Vec<Value>> {
-    if bars.len() > MAX_ROWS {
-        return Err(Error::BudgetExceeded);
-    }
-    if bars.len() != grid.rows {
-        return Err(Error::SourceMismatch);
-    }
-    let mut ordered = bars.iter().collect::<Vec<_>>();
-    ordered.sort_by_key(|bar| *bar.ts_event());
     let mut close = grid.start;
-    let mut rows = Vec::with_capacity(ordered.len());
-    for bar in ordered {
-        if bar.instrument_id() != instrument
-            || bar.bar_type().semantic() != semantic
-            || !bar.is_closed()
-            || nanos(*bar.ts_event())? != close
-            || nanos(*bar.bar_end())? != close
-            || nanos(*bar.bar_start())?.checked_add(grid.stride) != Some(close)
-        {
+    let mut rows = Vec::with_capacity(grid.rows);
+    let mut facts = BTreeSet::new();
+    for source in sources {
+        let bars = source.bars();
+        if bars.len() > grid.rows - rows.len() || bars.len() != source.fact_ids().len() {
             return Err(Error::SourceMismatch);
         }
-        rows.push(bar_row(bar)?);
-        close = close.checked_add(grid.stride).ok_or(Error::Invalid)?;
+        // 来源已按原事件轴交付。逐段核对边界，不能用邻段多给的行补齐本段缺口。
+        for (bar, fact) in bars.iter().zip(source.fact_ids()) {
+            if fact.is_empty()
+                || !facts.insert(fact)
+                || bar.instrument_id() != instrument
+                || bar.bar_type().semantic() != semantic
+                || !bar.is_closed()
+                || nanos(*bar.ts_event())? != close
+                || nanos(*bar.bar_end())? != close
+                || nanos(*bar.bar_start())?.checked_add(grid.stride) != Some(close)
+            {
+                return Err(Error::SourceMismatch);
+            }
+            rows.push(bar_row(bar)?);
+            close = close.checked_add(grid.stride).ok_or(Error::Invalid)?;
+        }
+        if integer(&source.scope()["end_ns"])?.checked_add(grid.stride) != Some(close) {
+            return Err(Error::SourceMismatch);
+        }
     }
     if close != grid.end {
         return Err(Error::SourceMismatch);

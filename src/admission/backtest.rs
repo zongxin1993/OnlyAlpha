@@ -28,9 +28,11 @@ use crate::storage::{
     OriginalPreparation, admission_receipt, insert_command, insert_receipt, read_preparation_record,
 };
 use crate::worker::spot;
+pub(super) use confirm::report_strategy;
 pub(crate) use confirm::{backtest_receipt, verify_backtest_candidate};
 pub(crate) use manual::verify_manual_decision;
 pub(super) use preparation::Supervisors;
+pub(crate) use preparation::check_selection;
 use tokio_postgres::Transaction;
 const KIND: RunCommandKind = RunCommandKind::Backtest;
 
@@ -166,6 +168,7 @@ impl AdmissionService {
                     return Err(Error::MissingEvidence);
                 }
                 let callback = strategy::verify_strategy_origin(authority, subject, &input["origin"], true).await?;
+                strategy::verify_blend_instrument(authority.sql(),subject,&callback,&input["source"]["instrument_id"]).await?;
                 authorize_backtest_source(authority, subject, &input["source"]).await?;
                 let version = input["schema_version"].as_u64().ok_or(Error::Invalid)?;
                 if version == 4 {

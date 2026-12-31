@@ -306,6 +306,75 @@ impl Record {
     }
 }
 
+fn published_asset(
+    factor: &PublishedFactor,
+    source: &str,
+) -> Result<(FactorAsset, Value), BuildError> {
+    if source != factor.source_text()
+        || source.len() > SOURCE_LIMIT
+        || sha256_hex(source.as_bytes()) != factor.source_sha256()
+    {
+        return Err(BuildError::Corrupt);
+    }
+    let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
+        .map_err(|_| BuildError::Corrupt)?;
+    let declaration =
+        parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
+    Ok((asset, declaration))
+}
+
+pub(crate) struct ParameterPreview {
+    pub(crate) declarations: String,
+    pub(crate) effective: Record,
+    pub(crate) expression: FactorExpr,
+    pub(crate) bound_asset: bool,
+    pub(crate) expression_sha256: String,
+    pub(crate) warmup_rows: u32,
+}
+
+impl ParameterPreview {
+    pub(crate) fn certification_supported(&self) -> bool {
+        CaseSuite::supports(&self.expression)
+    }
+}
+
+/// 预检沿用发布时允许的行情字段。精确参数的认证和 READY 查询由构建入口独立执行。
+pub(crate) fn preview_parameters(
+    factor: &PublishedFactor,
+    overrides: &BTreeMap<String, FactorParameter>,
+) -> Result<ParameterPreview, BuildError> {
+    let (asset, declaration) = published_asset(factor, factor.source_text())?;
+    let (expr, effective) = bind(
+        &asset,
+        &declaration,
+        &crate::factor_confirmation::publication_fields(),
+        overrides,
+    )
+    .map_err(|error| match error {
+        BuildError::UnsupportedCertification => BuildError::Corrupt,
+        other => other,
+    })?;
+    if !expr.supports_single_series_events() || expr.inputs().is_empty() {
+        return Err(BuildError::InvalidParameters);
+    }
+    // FactorAsset 已逐项校验声明，仅允许 type、default、minimum、maximum。
+    // 不向调用方交付原资产、描述、定义或计算表达式。
+    let declarations = declaration
+        .get("parameters")
+        .map(onlyalpha_json::compact_text)
+        .unwrap_or_else(|| "{}".to_owned());
+    let bound_asset = declaration.get("precision").is_some();
+    Ok(ParameterPreview {
+        declarations,
+        effective: Record::new(&effective, PARAMETERS_LIMIT)?,
+        bound_asset,
+        expression_sha256: strategy_digest(&expr, bound_asset),
+        warmup_rows: u32::try_from(expr.minimum_observations().saturating_sub(1))
+            .map_err(|_| BuildError::InvalidParameters)?,
+        expression: expr,
+    })
+}
+
 pub(crate) struct PreparedBuild {
     ready: ReadyFactorBinding,
     pub(crate) requests_default: bool,
@@ -329,16 +398,7 @@ impl PreparedBuild {
         source: &str,
         overrides: &BTreeMap<String, FactorParameter>,
     ) -> Result<Self, BuildError> {
-        if source != factor.source_text()
-            || source.len() > SOURCE_LIMIT
-            || sha256_hex(source.as_bytes()) != factor.source_sha256()
-        {
-            return Err(BuildError::Corrupt);
-        }
-        let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
-            .map_err(|_| BuildError::Corrupt)?;
-        let declaration =
-            parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
+        let (asset, declaration) = published_asset(factor, source)?;
         let allowed = BTreeSet::from(["close".to_owned()]);
         let (default_expr, defaults) = bind(&asset, &declaration, &allowed, &BTreeMap::new())?;
         let (expr, effective) = if overrides.is_empty() {
@@ -569,4 +629,123 @@ fn graph_record(expr: &FactorExpr) -> Value {
         "operators": expr.operator_ids(),
         "minimum_observations": expr.minimum_observations(),
     })
+}
+
+/// 比对原研究发布、证书列与证书正文。对外只交付有效参数，不能从证书带出表达式。
+pub(crate) fn certificate_parameters(
+    factor: &Value,
+    authoring: &Value,
+    [revision, program, source, parameters]: [&str; 4],
+    certificate: &str,
+    original: &str,
+) -> Option<String> {
+    let ready = &authoring["ready"];
+    if factor["certificate"] != sha256_hex(certificate.as_bytes())
+        || factor["revision"] != revision
+        || factor["program"] != program
+        || factor["parameters"] != parameters
+        || authoring["factor"]["source_sha256"] != source
+        || authoring["factor"]["revision_fingerprint"] != revision
+        || ready["program_fingerprint"] != program
+        || ready["parameters_fingerprint"] != parameters
+        || sha256_hex(original.as_bytes()) != parameters
+    {
+        return None;
+    }
+    let proof = onlyalpha_json::parse_compact_record(certificate.as_bytes(), RECORD_LIMIT).ok()?;
+    if proof["contract"] != "FACTOR_PARAMETER_CERTIFICATE_V1"
+        || proof["revision_fingerprint"] != revision
+        || proof["program_fingerprint"] != program
+        || proof["source_sha256"] != source
+        || proof["parameters_fingerprint"] != parameters
+        || proof["numeric_policy"] != NUMERIC_POLICY
+        || proof["proof_fingerprint"] != ready["proof_fingerprint"]
+        || proof["certifier_artifact"] != authoring["execution_binding"]["artifact_sha256"]
+        || proof["bound_program"]["fingerprint"] != factor["expression_fingerprint"]
+        || proof["bound_program"]["canonical"] != factor["expression"]
+    {
+        return None;
+    }
+    let effective =
+        onlyalpha_json::parse_compact_record(original.as_bytes(), PARAMETERS_LIMIT).ok()?;
+    // 参数只有无符号整数和精确十进制文本。拒绝嵌套对象和任意文本。
+    for value in effective.as_object()?.values() {
+        if value.as_u64().is_some() {
+            continue;
+        }
+        let text = value.as_str()?;
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-'))
+            || text
+                .parse::<onlyalpha_operators::algebra::Decimal>()
+                .ok()?
+                .normalized()
+                .to_plain_string()
+                != text
+        {
+            return None;
+        }
+    }
+    Some(original.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn research_parameters_only_return_the_bound_certificate_values() {
+        let source = include_str!("../examples/tb-lib/indicator/sma.json");
+        let published = PublishedFactor::test_publication("sma", source);
+        let plan =
+            PreparedBuild::new(&"a".repeat(64), &published, source, &BTreeMap::new()).unwrap();
+        let ready = plan.binding();
+        let authoring = json!({
+            "factor":crate::runtime_generation::research_factor_record(&published),
+            "ready":{"program_fingerprint":ready.program_fingerprint(),
+                "parameters_fingerprint":ready.parameters_fingerprint(),
+                "proof_fingerprint":ready.proof_fingerprint()},
+            "execution_binding":{"artifact_sha256":ready.builder_artifact()}
+        });
+        let factor = json!({
+            "certificate":ready.certificate_fingerprint(),"revision":ready.revision_fingerprint(),
+            "program":ready.program_fingerprint(),"parameters":ready.parameters_fingerprint(),
+            "expression":plan.expression().canonical(),"expression_fingerprint":plan.expression().fingerprint()
+        });
+        let columns = [
+            ready.revision_fingerprint(),
+            ready.program_fingerprint(),
+            ready.source_sha256(),
+            ready.parameters_fingerprint(),
+        ];
+        let verify = |binding: &Value, row: [&str; 4], proof: &str, parameters: &str| {
+            certificate_parameters(binding, &authoring, row, proof, parameters)
+        };
+        let proof = &plan.certificate.payload;
+        let original = &plan.parameters.payload;
+        // 请求未覆盖参数，仍须返回当时生效的默认周期，不能回传请求本身。
+        assert_eq!(
+            verify(&factor, columns, proof, original).as_deref(),
+            Some(r#"{"period":30}"#)
+        );
+        assert!(verify(&factor, columns, proof, &plan.request.payload).is_none());
+        assert!(verify(&factor, columns, &format!("{proof} "), original).is_none());
+        for i in 0..4 {
+            let mut changed = columns;
+            changed[i] = "other";
+            assert!(verify(&factor, changed, proof, original).is_none());
+        }
+        for key in [
+            "revision",
+            "program",
+            "certificate",
+            "parameters",
+            "expression_fingerprint",
+        ] {
+            let mut other = factor.clone();
+            other[key] = json!("0".repeat(64));
+            assert!(verify(&other, columns, proof, original).is_none());
+        }
+    }
 }

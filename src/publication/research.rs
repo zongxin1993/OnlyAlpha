@@ -38,6 +38,20 @@ pub(super) fn plan(binding: &Value) -> Result<String> {
     ])))
 }
 
+pub(super) fn registered(study: &Value) -> Result<onlyalpha_runtime::research::time_series::Study> {
+    let [dev, oos] = array(&study["samples"])? else {
+        return Err(Error::Integrity);
+    };
+    admission::study_for(&json!({
+        "observations_start_ns":dev["start_ns"],"observations_end_ns":oos["end_ns"],
+        "forecast_bars":study["horizon_bars"],"sampling":{
+            "expected_block_length":study["expected_block_length"],"replicates":study["replicates"],
+            "confidence_bps":study["confidence_bps"],"seed":study["seed"]
+        }
+    }))
+    .map_err(|_| Error::Integrity)
+}
+
 pub(super) fn inspect(
     binding: &Value,
     members: &[Member],
@@ -46,11 +60,7 @@ pub(super) fn inspect(
 ) -> Result<String> {
     let scientific_plan = plan(binding)?;
     let market = &binding["market"];
-    let revision = admission::research_source_revision(&market["manifest"], &market["lineage"])
-        .map_err(|_| Error::Integrity)?;
-    if market["source_revision"] != revision {
-        return Err(Error::Integrity);
-    }
+    admission::verify_research_market(market).map_err(|_| Error::Integrity)?;
     let desc = &binding["result_plan"]["members"];
     let factor = &binding["factor_bindings"][0];
     let target = &binding["target_expressions"][0];
@@ -108,18 +118,7 @@ pub(super) fn inspect(
         previous = Some(end);
     }
     let stats = array(&statistics)?;
-    let [dev, oos] = array(samples)? else {
-        return Err(Error::Integrity);
-    };
-    let registered = admission::study_for(&json!({
-        "observations_start_ns":dev["start_ns"],"observations_end_ns":oos["end_ns"],
-        "forecast_bars":target["horizon_bars"],"sampling":{
-            "expected_block_length":study["expected_block_length"],"replicates":study["replicates"],
-            "confidence_bps":study["confidence_bps"],"seed":study["seed"]
-        }
-    }))
-    .map_err(|_| Error::Integrity)?;
-    registered
+    registered(study)?
         .verify_statistics(proof, rows, stats)
         .map_err(|_| Error::Integrity)?;
     for role in ["feature", "target"] {
@@ -144,8 +143,8 @@ pub(super) fn inspect(
             == json!({"contract":"TIME_SERIES_FACTOR_RESEARCH_REPORT_V1","study":study_hash,
         "calculation":hash(&values),"statistics":hash(&statistics),"scientific_plan":scientific_plan}),
     )?;
-    let projections: Vec<_> = [dev, oos]
-        .into_iter()
+    let projections: Vec<_> = array(samples)?
+        .iter()
         .zip(stats)
         .map(|(sample, s)| json!([sample, s["pearson"], s["spearman"], s["diagnostics"]]))
         .collect();

@@ -1,4 +1,4 @@
-//! Binance USD-M 日归档的离线回测输入。
+//! Binance USD-M 日归档和月归档的离线回测输入。
 
 use crate::{
     official_day::{self, DAY_MS, MAX_BYTES},
@@ -42,22 +42,51 @@ pub struct OfficialUsdmDayPins<'a> {
     pub member_sha256: &'a str,
 }
 
+/// 宿主独立固定的官方月档地址、ZIP、校验文件和完整 CSV 成员摘要。
+#[cfg(not(target_arch = "wasm32"))]
+pub struct OfficialUsdmMonthPins<'a> {
+    pub zip_uri: &'a str,
+    pub archive_sha256: &'a str,
+    pub checksum_sha256: &'a str,
+    pub member_sha256: &'a str,
+}
+
 impl UsdmArchiveKind {
-    fn uri(self, name: &str) -> String {
+    fn uri(self, period: &str, name: &str) -> String {
         let series = match self {
             Self::Contract => "klines",
             Self::Mark => "markPriceKlines",
             Self::Index => "indexPriceKlines",
         };
-        format!("https://data.binance.vision/data/futures/um/daily/{series}/BTCUSDT/1m/{name}.zip")
+        format!(
+            "https://data.binance.vision/data/futures/um/{period}/{series}/BTCUSDT/1m/{name}.zip"
+        )
     }
 
     pub(crate) fn validate_uri(self, start_ms: i64, uri: &str) -> Result<String> {
         let name = official_day::basename(start_ms)?;
-        if uri != self.uri(&name) {
+        if uri != self.uri("daily", &name) {
             return Err(Error::Evidence);
         }
         Ok(name)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl OfficialUsdmMonthPins<'_> {
+    fn scope(&self, start_ms: i64, kind: UsdmArchiveKind) -> Result<(String, i64)> {
+        let date = OnlyTimestamp::from_unix_millis(start_ms.into())
+            .to_datetime_exact()
+            .map_err(|_| Error::Range)?
+            .date();
+        if start_ms < 0 || start_ms % DAY_MS != 0 || date.day() != 1 {
+            return Err(Error::Range);
+        }
+        let name = format!("BTCUSDT-1m-{:04}-{:02}", date.year(), date.month());
+        if self.zip_uri != kind.uri("monthly", &name) {
+            return Err(Error::Evidence);
+        }
+        Ok((name, start_ms + i64::from(date.days_in_month()) * DAY_MS))
     }
 }
 
@@ -147,11 +176,18 @@ impl ContractPages {
     }
 }
 
-/// 已核验的 BTCUSDT USD-M 1m CSV 单日归档。
+enum Grid {
+    Day(i64),
+    // 月档可能缺行。保留原始顺序，按开盘时间定位窗口，不把行号当作分钟序号。
+    #[cfg(not(target_arch = "wasm32"))]
+    Month(Vec<i64>),
+}
+
+/// 已核验的 BTCUSDT USD-M 1m CSV 归档。
 pub struct UsdmMinuteArchive {
     csv: String,
     sha256: String,
-    day_start_ms: i64,
+    grid: Grid,
     kind: UsdmArchiveKind,
 }
 
@@ -169,7 +205,7 @@ impl UsdmMinuteArchive {
         Ok(Self {
             csv: pins.page_text(archive, checksum, day_start_ms, kind)?,
             sha256: pins.member_sha256.to_owned(),
-            day_start_ms,
+            grid: Grid::Day(day_start_ms),
             kind,
         })
     }
@@ -184,6 +220,67 @@ impl UsdmMinuteArchive {
     ) -> Result<Self> {
         let csv = pins.verified_csv(archive, checksum, day_start_ms, kind)?;
         Self::open(csv.as_slice(), pins.member_sha256, day_start_ms, kind)
+    }
+
+    /// 仅供原生离线回放。核验 UTC 月首、价种和完整月档原件，按原序校验每一行。
+    /// 缺失分钟两侧可分别读取，任何包含缺失分钟的窗口都会被拒绝。
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_official_month(
+        archive: &[u8],
+        checksum: &[u8],
+        pins: &OfficialUsdmMonthPins<'_>,
+        month_start_ms: i64,
+        kind: UsdmArchiveKind,
+    ) -> Result<Self> {
+        let (name, end) = pins.scope(month_start_ms, kind)?;
+        let csv = official_day::verified_csv(
+            &name,
+            archive,
+            checksum,
+            pins.archive_sha256,
+            pins.checksum_sha256,
+            true,
+        )?;
+        Self::month_csv(csv, pins.member_sha256, month_start_ms..end, kind)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn month_csv(
+        bytes: Vec<u8>,
+        expected_sha256: &str,
+        month: std::ops::Range<i64>,
+        kind: UsdmArchiveKind,
+    ) -> Result<Self> {
+        let sha256 = original_sha256(&bytes);
+        if sha256 != expected_sha256 {
+            return Err(Error::Evidence);
+        }
+        let csv = String::from_utf8(bytes).map_err(|_| Error::Shape)?;
+        let mut lines = csv.lines();
+        if lines.next() != Some(HEADER) {
+            return Err(Error::Shape);
+        }
+        let mut opens = Vec::new();
+        for raw in lines {
+            let row = Minute::parse(raw)?;
+            if !month.contains(&row.open_ms) || row.open_ms % MINUTE_MS != 0 {
+                return Err(Error::Range);
+            }
+            if opens.last().is_some_and(|prior| *prior >= row.open_ms) {
+                return Err(Error::Order);
+            }
+            row.verify(row.open_ms)?;
+            opens.push(row.open_ms);
+        }
+        if opens.is_empty() {
+            return Err(Error::Range);
+        }
+        Ok(Self {
+            csv,
+            sha256,
+            grid: Grid::Month(opens),
+            kind,
+        })
     }
 
     /// 读取已解压原 CSV。宿主须独立固定价种、UTC 日期与原字节 SHA-256。
@@ -232,7 +329,7 @@ impl UsdmMinuteArchive {
         Ok(Self {
             csv,
             sha256,
-            day_start_ms,
+            grid: Grid::Day(day_start_ms),
             kind,
         })
     }
@@ -418,16 +515,27 @@ impl UsdmMinuteArchive {
         to_ms: i64,
     ) -> Result<impl Iterator<Item = &'a str> + use<'a>> {
         Self::validate_instrument(instrument)?;
-        if from_ms < self.day_start_ms
-            || to_ms > self.day_start_ms + DAY_MS
-            || from_ms >= to_ms
-            || from_ms % MINUTE_MS != 0
-            || to_ms % MINUTE_MS != 0
-        {
+        if from_ms < 0 || from_ms >= to_ms || from_ms % MINUTE_MS != 0 || to_ms % MINUTE_MS != 0 {
             return Err(Error::Range);
         }
-        let first = ((from_ms - self.day_start_ms) / MINUTE_MS) as usize;
-        let count = ((to_ms - from_ms) / MINUTE_MS) as usize;
+        let count = usize::try_from((to_ms - from_ms) / MINUTE_MS).map_err(|_| Error::Range)?;
+        let first = match &self.grid {
+            Grid::Day(start) => {
+                if from_ms < *start || to_ms > *start + DAY_MS {
+                    return Err(Error::Range);
+                }
+                ((from_ms - *start) / MINUTE_MS) as usize
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Grid::Month(opens) => {
+                let first = opens.binary_search(&from_ms).map_err(|_| Error::Range)?;
+                // 首尾分钟和行数同时吻合，结合全档严格递增、整分钟对齐，即可证明中间无缺口。
+                if opens[first..].get(count - 1) != Some(&(to_ms - MINUTE_MS)) {
+                    return Err(Error::Range);
+                }
+                first
+            }
+        };
         Ok(self.csv.lines().skip(1 + first).take(count))
     }
 }

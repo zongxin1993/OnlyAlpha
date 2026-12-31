@@ -75,12 +75,215 @@ pub(crate) async fn read_member(
     Ok((member_response(published, index), reservation))
 }
 
+/// 仅用于核对研究的原发布和生效参数，不携带研究正文或授予回测资格。
+#[derive(Clone)]
+pub(crate) struct ResearchComparison {
+    pub(crate) factor: Value,
+    pub(crate) graph: String,
+    pub(crate) parameters: String,
+}
+
+pub(crate) async fn research_comparison(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<ResearchComparison> {
+    let (published, _, _reservation) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    comparison_identity(&published.binding)
+}
+
+pub(crate) async fn read_signals(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+    compare_parameters: Option<&PostgresSettings>,
+) -> Result<(super::Signals, CommandId, MemoryReservation)> {
+    let (published, _, mut held) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    let mut signals = super::study::describe(
+        &published.binding,
+        &published.members,
+        &published.fingerprint,
+    )?;
+    if let Some(settings) = compare_parameters {
+        signals.effective_parameters =
+            Some(crate::storage::research_parameters(settings, &published.binding).await?);
+    }
+    let attempt = published.attempt;
+    drop((published.members, published.binding));
+    // 释放原文及传输空间，保留一份头部预算覆盖至多 8192 行的定点观测和来源清单。
+    held.resize(MemoryCharge::workspace(HEADER_BYTES))
+        .map_err(|_| Error::BudgetExceeded)?;
+    Ok((signals, attempt, held))
+}
+
+pub(crate) async fn read_study(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+    timestamps: &std::collections::BTreeSet<i64>,
+) -> Result<(super::Study, CommandId)> {
+    let (published, _, _reservation) = pinned(
+        subject,
+        RunCommandKind::Research,
+        run,
+        fingerprint,
+        "calculation_values",
+        manager,
+    )
+    .await?;
+    Ok((
+        super::study::project(&published.binding, &published.members, timestamps)?,
+        published.attempt,
+    ))
+}
+
+pub(crate) fn comparison_identity(binding: &Value) -> Result<ResearchComparison> {
+    let [candidate] = super::array(&binding["factor_bindings"])? else {
+        return Err(Error::Integrity);
+    };
+    let authoring = &binding["authoring_generation"];
+    let factor = &authoring["factor"];
+    // 只保留 research_factor_record 的六项身份，拒绝缺项及夹带正文的记录。
+    if binding["kind"] != "RESEARCH"
+        || !factor.as_object().is_some_and(|fields| fields.len() == 6)
+        || !crate::factor_confirmation::valid_factor_id(super::text(&factor["factor_id"])?)
+        || ![
+            "proposal_fingerprint",
+            "revision_fingerprint",
+            "source_sha256",
+        ]
+        .iter()
+        .all(|&key| factor[key].as_str().is_some_and(pin))
+        || !["confirmation_command_id", "publication_command_id"]
+            .iter()
+            .all(|&key| {
+                factor[key]
+                    .as_str()
+                    .is_some_and(|id| CommandId::parse(id).is_ok())
+            })
+        || factor["confirmation_command_id"] == factor["publication_command_id"]
+        || factor["revision_fingerprint"] != candidate["revision"]
+        || authoring["ready"]["parameters_fingerprint"] != candidate["parameters"]
+    {
+        return Err(Error::Integrity);
+    }
+    let digest = |key: &str| {
+        candidate[key]
+            .as_str()
+            .filter(|s| pin(s))
+            .map(str::to_owned)
+            .ok_or(Error::Integrity)
+    };
+    Ok(ResearchComparison {
+        factor: factor.clone(),
+        graph: digest("expression_fingerprint")?,
+        parameters: digest("parameters")?,
+    })
+}
+
 pub(crate) async fn read_statistics(
     subject: &AuthenticatedSubject,
     run: &CommandId,
     fingerprint: &str,
     manager: &MemoryManager,
 ) -> Result<(Value, MemoryReservation)> {
+    let report = read_backtest(subject, run, fingerprint, manager).await?;
+    Ok((report.statistics, report.reservation))
+}
+
+// 只能由固定发布的完整冷读构造。持有预留直到所需的业务字段已从原件提取完毕。
+pub(crate) struct BacktestRead {
+    pub(crate) statistics: Value,
+    pub(crate) binding: Value,
+    members: Vec<super::Member>,
+    reservation: MemoryReservation,
+}
+
+impl BacktestRead {
+    pub(crate) fn into_headers(self) -> (Value, Value) {
+        (self.binding, self.statistics)
+    }
+    pub(crate) fn positions(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::analysis::positions(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn daily(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::daily::report(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn signals(&self, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
+        super::signals::rows(&self.members, &self.statistics, range)
+    }
+
+    pub(crate) fn analysis(&self, offset: usize, limit: usize) -> Result<Value> {
+        super::analysis::analyze(&self.members, &self.statistics, offset, limit)
+    }
+
+    pub(crate) fn curve_risk(&self, after: usize, limit: usize) -> Result<super::CurveRisk> {
+        super::curve::scan(&self.members, &self.statistics, after, limit)
+    }
+
+    pub(crate) fn rows(&self, trades: bool, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
+        super::pages::rows(&self.members, &self.statistics, trades, range)
+    }
+
+    pub(crate) fn dataset(&self) -> Result<String> {
+        dataset_pin(&self.members, &self.statistics)
+    }
+}
+
+// 只从已完整复核的成员借用片段。分钟 dataset 还绑定市场规则和永续参考行情的全部封印。
+// 整份 input_fingerprint 含 Run 和策略身份，不能作为跨 Run 的行情比较键。
+pub(super) fn dataset_pin(members: &[super::Member], statistics: &Value) -> Result<String> {
+    let evidence = super::fields(super::content(members, "causal_evidence")?, 5)?;
+    let body = super::required(&evidence, "body")?;
+    let digest = if statistics.get("profile").is_some() {
+        let cause = super::fields(body, 3)?;
+        let input = onlyalpha_json::record_fields(super::required(&cause, "input")?, 32)
+            .map_err(|_| Error::Integrity)?;
+        let binding = super::parse(super::required(&input, "binding")?)?;
+        if binding["strategy_revision"] != statistics["strategy_revision_fingerprint"]
+            || binding["release"] != statistics["release_manifest_fingerprint"]
+        {
+            return Err(Error::Integrity);
+        }
+        binding["dataset"].clone()
+    } else {
+        let proof = super::fields(body, 8)?;
+        super::parse(super::required(&proof, "run")?)?["input_pin"].clone()
+    };
+    digest
+        .as_str()
+        .filter(|v| pin(v))
+        .map(str::to_owned)
+        .ok_or(Error::Integrity)
+}
+
+pub(crate) async fn read_backtest(
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+    manager: &MemoryManager,
+) -> Result<BacktestRead> {
     let (published, _, reservation) = pinned(
         subject,
         RunCommandKind::Backtest,
@@ -100,7 +303,12 @@ pub(crate) async fn read_statistics(
         result["funding"] = "NOT_APPLICABLE".into();
         result["margin"] = "NOT_APPLICABLE".into();
     }
-    Ok((result, reservation))
+    Ok(BacktestRead {
+        statistics: result,
+        binding: published.binding,
+        members: published.members,
+        reservation,
+    })
 }
 
 async fn pinned(
@@ -177,6 +385,34 @@ mod tests {
     const RUN: &str = "0458000f-9248-4bfd-8bfb-96e2c7e9dc36";
     const ATTEMPT: &str = "634293c9-1b31-4466-b567-319b4de067b4";
 
+    #[test]
+    fn comparison_uses_the_replayed_dataset_not_the_run_or_definition() {
+        let dataset = "b".repeat(64);
+        let revision = "a".repeat(64);
+        let release = "c".repeat(64);
+        let member = |body: &Value| super::super::Member {
+            key: "causal_evidence".into(),
+            descriptor: String::new(),
+            content: json!({"body":body,"join":{},"binding":{},"members":[],"axis":{}}).to_string(),
+        };
+        let mut stats = json!({"profile":crate::runtime_generation::MINUTE_USDM_PROFILE,
+            "strategy_revision_fingerprint":revision,"release_manifest_fingerprint":release});
+        let original = member(
+            &json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{},
+            "input":{"binding":{"release":release,"strategy_revision":revision,"dataset":dataset}}}),
+        );
+        let members = [original];
+        assert_eq!(dataset_pin(&members, &stats).unwrap(), dataset);
+        stats["strategy_revision_fingerprint"] = json!("d".repeat(64));
+        assert_eq!(dataset_pin(&members, &stats), Err(Error::Integrity));
+        let next = member(
+            &json!({"run":{"input_pin":dataset},"execution_binding":{},"account_checkpoint":{},
+            "protocol":{},"source":{},"baseline":{},"protocol_records":[],"equity_points":[]}),
+        );
+        assert_eq!(dataset_pin(&[next], &json!({})).unwrap(), dataset);
+        assert_eq!(dataset_pin(&[], &stats), Err(Error::MissingEvidence));
+    }
+
     #[tokio::test]
     async fn invalid_member_requests_fail_before_reserving_or_opening_a_session() {
         use RunCommandKind::{Backtest, Research};
@@ -215,6 +451,79 @@ mod tests {
                 .await
                 .err();
             assert_eq!(error, Some(expected), "{kind:?} {key} {fingerprint}");
+        }
+        for (fingerprint, expected) in [
+            ("invalid", Error::Mismatch),
+            (pin.as_str(), Error::BudgetExceeded),
+        ] {
+            let error = research_comparison(&subject, &run, fingerprint, &manager)
+                .await
+                .err();
+            assert_eq!(error, Some(expected));
+        }
+    }
+
+    #[test]
+    fn research_comparison_keeps_the_original_publication_graph_and_effective_parameters() {
+        let published =
+            crate::factor_confirmation::PublishedFactor::test_publication("mean", "private source");
+        let factor = crate::runtime_generation::research_factor_record(&published);
+        let graph = "b".repeat(64);
+        let parameters = "c".repeat(64);
+        let binding = json!({
+            "kind":"RESEARCH",
+            "authoring_generation":{"factor":factor,"ready":{"parameters_fingerprint":parameters}},
+            "factor_bindings":[{"revision":factor["revision_fingerprint"],
+                "expression_fingerprint":graph,"parameters":parameters,"expression":"private expression"}],
+            "market":{"manifest":"private market"}
+        });
+        let actual = comparison_identity(&binding).unwrap();
+        assert_eq!(actual.factor, factor);
+        assert_eq!(actual.graph, graph);
+        assert_eq!(actual.parameters, parameters);
+
+        let rejected = |changed: Value| {
+            assert!(matches!(
+                comparison_identity(&changed),
+                Err(Error::Integrity)
+            ));
+        };
+        for (key, value) in [
+            ("kind", json!("BACKTEST")),
+            ("factor_bindings", json!([])),
+            (
+                "factor_bindings",
+                json!([binding["factor_bindings"][0], binding["factor_bindings"][0]]),
+            ),
+        ] {
+            let mut changed = binding.clone();
+            changed[key] = value;
+            rejected(changed);
+        }
+        for (key, value) in [
+            ("factor_id", Value::Null),
+            ("factor_id", json!("private.factor.!!")),
+            ("factor_id", json!("private.factor.Bad")),
+            ("source_sha256", json!("invalid")),
+            (
+                "publication_command_id",
+                factor["confirmation_command_id"].clone(),
+            ),
+            ("confirmation_command_id", json!("invalid")),
+            ("source_text", json!("private source")),
+        ] {
+            let mut changed = binding.clone();
+            changed["authoring_generation"]["factor"][key] = value;
+            rejected(changed);
+        }
+        for (key, value) in [
+            ("revision", json!("f".repeat(64))),
+            ("parameters", json!("e".repeat(64))),
+            ("expression_fingerprint", json!("invalid")),
+        ] {
+            let mut changed = binding.clone();
+            changed["factor_bindings"][0][key] = value;
+            rejected(changed);
         }
     }
 

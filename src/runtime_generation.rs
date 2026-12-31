@@ -43,7 +43,7 @@ pub use native::{backtest_execution_advertised, describe_native_runtime, executi
 pub use operator::{GenerationOperatorCommand, run_generation_operator};
 mod deployment;
 pub(crate) use deployment::{require_business_view, require_issued};
-pub(crate) use release::BACKTEST_PROFILE;
+pub(crate) use release::{BACKTEST_PROFILE, discover};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 const NAMESPACE_RECORD: &str = ".semantic-store.json";

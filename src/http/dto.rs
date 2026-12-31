@@ -22,9 +22,401 @@ pub(super) enum Market {
 }
 
 record!(Failure { code: String });
+// 人工授权与提案服务分别认证。公开正文不接受调用者身份或明文凭据。
+record!(FactorGrantRequest {
+    command_id: String,
+    grant_id: String,
+    service_subject: String,
+    credential_sha256: String,
+    #[schema(minimum = 1, maximum = 100)]
+    proposal_limit: u32,
+    expires_at_unix_ms: String,
+});
+record!(FactorRevocation {
+    command_id: String,
+    grant_id: String
+});
+record!(FactorCommand { command_id: String });
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum GrantAction {
+    Grant,
+    Revoke,
+}
+record!(FactorGrantLookup {
+    command_id: String,
+    action: GrantAction
+});
+record!(FactorGrantReceipt {
+    command_id: String,
+    grant_id: String,
+    grant_fingerprint: String
+});
+record!(FactorRevocationReceipt {
+    command_id: String,
+    grant_id: String
+});
+record!(FactorGrantState {
+    command_id: String,
+    grant_id: String,
+    grant_fingerprint: String,
+    revoked: bool
+});
+record!(EditSession { session_id: String });
+record!(FactorEditBases {
+    factor_id:String, expected_proposal_fingerprint:Option<String>,
+    expected_revision_fingerprint:Option<String>,expected_draft_fingerprint:Option<String>,
+    expected_display_fingerprint:Option<String>,
+});
+record!(ProposalOrigin {
+    session_id: String,
+    event_fingerprint: String,
+    result_fingerprint: String,
+    workflow_fingerprint: String,
+    model_revision: String,
+});
+record!(FactorCandidate {
+    asset_name: String,
+    source_text: String,
+    name: String,
+    purpose: String,
+    hypothesis: String,
+});
+record!(StageProposal {
+    command_id:String,origin:ProposalOrigin,candidate:FactorCandidate,
+    expected_proposal_fingerprint:Option<String>,expected_revision_fingerprint:Option<String>,
+    expected_draft_fingerprint:Option<String>,expected_display_fingerprint:Option<String>,
+});
+record!(ProposalReceipt {
+    command_id: String,
+    proposal_fingerprint: String
+});
+record!(FactorProposalReview {
+    command_id:String, proposal_fingerprint:String, service_subject:String,
+    factor_id:String, origin:ProposalOrigin,candidate:FactorCandidate,source_sha256:String,
+    canonical_expression:String,expression_fingerprint:String,allowed_inputs:Vec<String>,
+    draft_fingerprint:String,bases:FactorEditBases,current_bases:FactorEditBases,
+});
+record!(ConfirmProposal {
+    command_id: String,
+    proposal_fingerprint: String
+});
+record!(FactorConfirmation {
+    command_id: String,
+    factor_id: String,
+    proposal_fingerprint: String,
+    draft_fingerprint: String,
+    display_fingerprint: String
+});
+record!(PublishFactor {
+    command_id: String,
+    confirmation_command_id: String,
+    factor_id: String,
+    proposal_fingerprint: String,
+    draft_fingerprint: String,
+    display_fingerprint: String,
+});
+record!(FactorPublicationLookup {
+    command_id: String,
+    confirmation_command_id: String
+});
+record!(FactorPublication {
+    command_id:String,confirmation_command_id:String,factor_id:String,proposal_fingerprint:String,
+    revision_fingerprint:String,parent_revision_fingerprint:Option<String>,source_sha256:String,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "purpose",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub(super) enum RuntimeQuery {
+    Research {},
+    Backtest { market: Market, profile: String },
+}
+record!(RuntimeIdentity {runtime_generation_fingerprint:String,release_manifest_fingerprint:Option<String>});
+
+impl Input for RuntimeQuery {
+    fn record(self) -> Result<Value, Fault> {
+        if let Self::Backtest { market, profile } = &self {
+            market.select(Some(profile))?;
+        }
+        Ok(json!(self))
+    }
+}
+impl Input for EditSession {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.session_id)?;
+        Ok(json!(self))
+    }
+}
+impl Input for StageProposal {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.origin.session_id)?;
+        for field in [
+            &self.origin.event_fingerprint,
+            &self.origin.result_fingerprint,
+            &self.origin.workflow_fingerprint,
+            &self.origin.model_revision,
+        ] {
+            validate_pin(field)?;
+        }
+        for field in [
+            &self.expected_proposal_fingerprint,
+            &self.expected_revision_fingerprint,
+            &self.expected_draft_fingerprint,
+            &self.expected_display_fingerprint,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_pin(field)?;
+        }
+        Ok(json!(self))
+    }
+}
+
+macro_rules! author_input {
+    ($name:ident, [$($id:ident),*], [$($pin:ident),*]) => {
+        impl Input for $name {
+            fn record(self) -> Result<Value,Fault> {
+                validate_id(&self.command_id)?;
+                $(validate_id(&self.$id)?;)*
+                $(validate_pin(&self.$pin)?;)*
+                Ok(json!(self))
+            }
+        }
+    }
+}
+author_input!(FactorCommand, [], []);
+impl Input for FactorGrantRequest {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.grant_id)?;
+        validate_pin(&self.credential_sha256)?;
+        if !(1..=100).contains(&self.proposal_limit) {
+            return Err(Fault::INVALID);
+        }
+        Ok(json!(self))
+    }
+}
+author_input!(FactorGrantLookup, [], []);
+author_input!(FactorRevocation, [grant_id], []);
+author_input!(ConfirmProposal, [], [proposal_fingerprint]);
+author_input!(
+    PublishFactor,
+    [confirmation_command_id],
+    [proposal_fingerprint, draft_fingerprint, display_fingerprint]
+);
+author_input!(FactorPublicationLookup, [confirmation_command_id], []);
+
+record!(DirectoryQuery {
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null。后续原样传回同一目录、主体和页大小的 next_cursor。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum MarketPurpose {
+    Research,
+    Backtest,
+}
+record!(MarketBarsQuery {
+    purpose: MarketPurpose,
+    /// 研究取 source_revision_fingerprint，回测取 source.market_data_revision_fingerprint。
+    revision_fingerprint:String,
+    #[schema(minimum=1,maximum=128)]
+    limit:u32,
+    /// 首次显式传 null，后续原样使用上一页返回的游标。
+    #[schema(pattern="^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor:Option<String>,
+});
+impl Input for MarketBarsQuery {
+    fn record(self) -> Result<Value, Fault> {
+        validate_pin(&self.revision_fingerprint)?;
+        let body = json!(self);
+        crate::admission::offset_page_arguments(&body).map_err(|_| Fault::INVALID)?;
+        Ok(body)
+    }
+}
+record!(MarketBar {
+    fact_id: String,
+    open_ns: String,
+    close_ns: String,
+    open: String,
+    high: String,
+    low: String,
+    close: String,
+    volume: String,
+});
+record!(MarketBarsPage {
+    purpose:MarketPurpose,revision_fingerprint:String,instrument_id:String,
+    offset:String,total:String,next_cursor:Option<String>,items:Vec<MarketBar>,
+});
+
+record!(MarketDirectoryQuery {
+    purpose: MarketPurpose,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 游标同时固定行情用途。变更用途需从 null 开始。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(
+    tag = "purpose",
+    rename_all = "SCREAMING_SNAKE_CASE",
+    deny_unknown_fields
+)]
+pub(super) enum MarketDirectoryItem {
+    Research {
+        source_revision_fingerprint: String,
+        source_scope: SourceScope,
+    },
+    Backtest {
+        market: Market,
+        source: RecordedSource,
+    },
+}
+record!(MarketDirectory {
+    items: Vec<MarketDirectoryItem>,
+    next_cursor: Option<String>,
+});
+record!(FactorDirectoryItem {
+    factor_id: String,
+    asset_name: String,
+    factor_revision_fingerprint: String,
+    factor_confirmation_command_id: String,
+    factor_publication_command_id: String,
+    source_sha256: String,
+});
+record!(FactorDirectory {
+    items: Vec<FactorDirectoryItem>,
+    next_cursor: Option<String>,
+});
+record!(StrategyFactor {
+    alias: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+});
+record!(StrategyDirectoryItem {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    entry_point: String,
+    factor_revisions: Vec<StrategyFactor>,
+});
+record!(StrategyDirectory {
+    items: Vec<StrategyDirectoryItem>,
+    next_cursor: Option<String>,
+});
+record!(InspectStrategy {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+});
+record!(StrategyFactorBinding {
+    alias: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    /// 策略发布时绑定的有效参数，保留精确数值的 JSON 文本。
+    effective_parameters_json: String,
+    parameters_fingerprint: String,
+    graph_fingerprint: String,
+    expression_sha256: String,
+    warmup_rows: u32,
+});
+record!(StrategyBlendBinding {
+    blend_id:String,
+    blend_revision_fingerprint:String,
+    configuration_fingerprint:String,
+    weights:BTreeMap<String,String>,
+});
+record!(StrategyInspection {
+    /// 仅组合策略返回冻结的配置修订和按别名排列的精确权重。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    blend:Option<StrategyBlendBinding>,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    parent_revision_fingerprint: Option<String>,
+    entry_point: String,
+    definition_fingerprint: String,
+    factors: Vec<StrategyFactorBinding>,
+});
+record!(ResearchPublication {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(CompareStrategyResearch {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    /// 每个绑定别名恰好提供一次，顺序不限。
+    #[schema(min_items = 1, max_items = 8)]
+    research: Vec<ResearchPublication>,
+});
+record!(StrategyFactorComparison {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    same_factor: bool,
+    same_parameters: bool,
+    same_graph: bool,
+});
+record!(StrategyResearchComparison {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    all_matched: bool,
+    comparisons: Vec<StrategyFactorComparison>,
+});
+record!(CompareStrategyBlend {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    /// research_blend 返回的原配置指纹。
+    #[schema(pattern = "^[0-9a-f]{64}$")]
+    configuration_fingerprint: String,
+    /// 使用原组合的别名、固定发布和权重。
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(BlendHandoff {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    research: Vec<ResearchPublication>,
+});
+record!(StrategyBlendComparison {
+    configuration_fingerprint: String,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    entry_point: String,
+    all_matched: bool,
+    differences: Vec<String>,
+    comparisons: Vec<StrategyFactorComparison>,
+    /// 仅匹配时返回。回测仍需独立准备与准入。
+    handoff: Option<BlendHandoff>,
+});
 record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
+});
+record!(InspectFactor {
+    factor_id:String, factor_revision_fingerprint:String, parameters:BTreeMap<String,Parameter>,
+});
+record!(FactorInspection {
+    factor:FactorDirectoryItem,
+    parent_revision_fingerprint:Option<String>,
+    /// 声明中的参数类型、默认值及范围，保留精确数值的 JSON 文本。
+    parameter_declarations_json:String,
+    /// 按原声明应用本次覆盖后的有效参数，不代表 READY 认证。
+    effective_parameters_json:String,
+    parameters_fingerprint:String, graph_fingerprint:String, warmup_rows:u32,
+    /// 当前构建规则能否为此参数绑定选择数值认证用例。仍须单独验证 READY。
+    certification_supported:bool,
 });
 #[derive(Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
@@ -65,10 +457,17 @@ record!(SourceScope {
     /// 冻结的原始构造身份，取自该行情修订的规范 JSON 文本。
     bar_construction_json: String,
 });
+record!(ResearchSource {
+    source_revision_fingerprint: String,
+    source_scope: SourceScope,
+});
 record!(Research {
     command_id:String,preparation_command_id:String,
     factor_confirmation_command_id:String,factor_publication_command_id:String,
-    parameters:BTreeMap<String,Parameter>,source_revision_fingerprint:String,source_scope:SourceScope,
+    parameters:BTreeMap<String,Parameter>,
+    /// 按 UTC 顺序提供相邻的原修订。单段也要传数组。
+    #[schema(min_items = 1)]
+    sources:Vec<ResearchSource>,
     /// 观察窗 UTC 纳秒，包含起点。
     observations_start_ns:String,
     /// 观察窗 UTC 纳秒，不含终点。
@@ -83,6 +482,274 @@ record!(ResearchPreparation {
     preparation_command_id:String,command_id:String,state:String,phase:String,
     revision:String,accepted_at:String,accepted_fingerprint:String,
     dataset_snapshot_fingerprint:Option<String>,
+});
+record!(StudyPublication {
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(StudyInfo {
+    run_id: String,
+    publication_fingerprint: String,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    parameters_fingerprint: String,
+    graph_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    warmup_rows: String,
+    horizon_bars: String,
+});
+record!(PointView {
+    status: String,
+    /// 样本不足或方差为零时保留状态，数值为 null。
+    decimal_value: Option<String>,
+});
+record!(SignalBucket {
+    level: String,
+    signal_count: String,
+    complete_pairs: String,
+    mean_return: Option<String>,
+});
+// 两类报告共用分层与稳定性字段，均保持扁平对象并拒绝未声明的字段。
+macro_rules! signal_sample {
+    ($name:ident { $($extra:tt)* }) => {
+        record!($name {
+            role: String,
+            start_ns: String,
+            end_ns: String,
+            signal_count: String,
+            missing_signals: String,
+            boundary_exclusions: String,
+            missing_targets: String,
+            adjacent_pairs: String,
+            transitions: String,
+            autocorrelation: PointView,
+            transition_rate: Option<String>,
+            /// 最高档平均远期收益减最低档平均远期收益。
+            spread: Option<String>,
+            #[schema(min_items = 5, max_items = 5)]
+            buckets: Vec<SignalBucket>,
+            $($extra)*
+        });
+    };
+}
+signal_sample!(SignalSample {});
+signal_sample!(BlendSample {
+    complete_pairs: String,
+    mean_return: Option<String>,
+    pearson: PointView,
+    spearman: PointView,
+});
+record!(ResearchAnalysis {
+    method: String,
+    publication: StudyInfo,
+    /// 仅用开发样本确定四个边界，允许重复。开发段没有有效信号时返回空数组。
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<SignalSample>,
+});
+record!(BlendComponent {
+    #[schema(pattern = "^[a-zA-Z_][a-zA-Z0-9_]{0,31}$")]
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    /// 非零十进制文本，最多 18 位小数，无加号或末尾零。
+    #[schema(pattern = "^-?0[.][0-9]{0,17}[1-9]$")]
+    weight: String,
+});
+record!(ResearchBlendQuery {
+    /// 别名和 Run 各自唯一，权重绝对值之和必须为 1。
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(SaveResearchBlend {
+    command_id:String,
+    blend_id:String,
+    /// 首次保存传 null，后续指定当前头版指纹。
+    expected_revision_fingerprint:Option<String>,
+    configuration_fingerprint:String,
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponent>,
+});
+record!(ObserveResearchBlend { command_id: String });
+record!(InspectResearchBlend {
+    blend_id: String,
+    revision_fingerprint: String
+});
+record!(ResearchBlendHistoryQuery {
+    blend_id:String,
+    #[schema(minimum = 1, maximum = 32)]
+    limit:u32,
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor:Option<String>,
+});
+record!(SavedBlendComponent {
+    alias: String,
+    weight: String,
+    publication: StudyInfo
+});
+record!(ResearchBlendRevision {
+    command_id:String,
+    blend_id:String,
+    revision_fingerprint:String,
+    parent_revision_fingerprint:Option<String>,
+    configuration_fingerprint:String,
+    market:String,
+    instrument_id:String,
+    #[schema(min_items = 2, max_items = 8)]
+    components:Vec<SavedBlendComponent>,
+});
+record!(ResearchBlendHistory {items:Vec<ResearchBlendRevision>, next_cursor:Option<String>});
+record!(BlendSeries {
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<BlendSample>,
+});
+record!(BlendComponentAnalysis {
+    alias: String,
+    weight: String,
+    publication: StudyInfo,
+    analysis: BlendSeries,
+});
+record!(ResearchBlend {
+    method: String,
+    configuration_fingerprint: String,
+    combination: BlendSeries,
+    #[schema(min_items = 2, max_items = 8)]
+    components: Vec<BlendComponentAnalysis>,
+});
+macro_rules! study_group_query {
+    ($name:ident) => {
+        record!($name {
+            /// 每个 Run 只出现一次，按原发布核对有效信号。
+            #[schema(min_items = 2, max_items = 8)]
+            runs: Vec<StudyPublication>,
+        });
+    };
+}
+study_group_query!(ResearchCorrelationsQuery);
+study_group_query!(ResearchDecayQuery);
+record!(StudyCorrelationSample {
+    role: String,
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    common_rows: String,
+    complete_pairs: String,
+    pearson: PointView,
+    spearman: PointView,
+});
+record!(StudyCorrelationPair {
+    left_run_id: String,
+    right_run_id: String,
+    input_differences: Vec<String>,
+    /// 标的、窗口或行情修订不同，保留差异原因，样本列表为空。
+    samples: Vec<StudyCorrelationSample>,
+});
+record!(ResearchCorrelations {
+    method: String,
+    #[schema(min_items = 2, max_items = 8)]
+    publications: Vec<StudyInfo>,
+    #[schema(min_items = 1, max_items = 28)]
+    pairs: Vec<StudyCorrelationPair>,
+});
+record!(StudyInterval {
+    /// 原发布的置信区间状态。未给出区间时保留具体原因。
+    status: String,
+    lower: Option<String>,
+    upper: Option<String>,
+    undefined_replicates: Option<String>,
+});
+record!(StudyEstimate {
+    point: PointView,
+    interval: StudyInterval,
+});
+record!(OutcomeChange {
+    pearson: Option<String>,
+    spearman: Option<String>,
+    mean_return: Option<String>,
+    spread: Option<String>,
+});
+record!(OutcomeSample {
+    role: String,
+    start_ns: String,
+    end_ns: String,
+    complete_pairs: String,
+    boundary_exclusions: String,
+    mean_return: Option<String>,
+    spread: Option<String>,
+    #[schema(min_items = 5, max_items = 5)]
+    buckets: Vec<SignalBucket>,
+    pearson: StudyEstimate,
+    spearman: StudyEstimate,
+    /// 同一分段相对基准的变化。基准自身和不可比的结果为 null。
+    change: Option<OutcomeChange>,
+});
+record!(StudyOutcome {
+    publication: StudyInfo,
+    confidence_bps: String,
+    expected_block_length: String,
+    replicates: String,
+    #[schema(max_items = 4)]
+    boundaries: Vec<String>,
+    #[schema(min_items = 2, max_items = 2)]
+    samples: Vec<OutcomeSample>,
+});
+record!(ResearchDecay {
+    method: String,
+    /// 最短预测周期对应的 Run。
+    baseline_run_id: String,
+    /// 按预测周期升序排列。每个区间仅适用于原研究的预注册比较族。
+    #[schema(min_items = 2, max_items = 8)]
+    horizons: Vec<StudyOutcome>,
+});
+record!(CompareResearch {
+    left: StudyPublication,
+    right: StudyPublication,
+});
+record!(ResearchComparison {
+    method: String,
+    left: StudyOutcome,
+    right: StudyOutcome,
+    left_effective_parameters_json: String,
+    right_effective_parameters_json: String,
+    changed_parameters: Vec<String>,
+    definition_differences: Vec<String>,
+    input_differences: Vec<String>,
+    comparable: bool,
+});
+record!(ResearchHistoryQuery {
+    factor_id: Option<String>,
+    factor_revision_fingerprint: Option<String>,
+    instrument_id: Option<String>,
+    #[schema(pattern = "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$")]
+    state: Option<String>,
+    /// 按去除预热后的观察段与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null，后续沿用原过滤条件及页长。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(ResearchHistoryItem {
+    run: Run,
+    factor_id: String,
+    factor_revision_fingerprint: String,
+    parameters_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    horizon_bars: String,
+    /// UTC 入队时间，采用 RFC 3339 格式。
+    queued_at: String,
+});
+record!(ResearchHistory {
+    items: Vec<ResearchHistoryItem>,
+    next_cursor: Option<String>,
 });
 record!(Novelty {
     decision_group_fingerprint: String,
@@ -212,8 +879,300 @@ record!(Statistics {
     #[schema(nullable = false)]
     benchmark:Option<BTreeMap<String,String>>,
 });
+record!(BacktestPublication {
+    run_id: String,
+    publication_fingerprint: String,
+});
+record!(BacktestDetails {
+    statistics: Statistics,
+    profile: String,
+    runtime_generation_fingerprint: String,
+    strategy: StrategyInspection,
+    strategy_parameters: BTreeMap<String, Parameter>,
+});
+record!(BacktestTrade {
+    sequence: String,
+    transaction: String,
+    trade_id: String,
+    order_id: String,
+    side: String,
+    quantity: String,
+    price: String,
+    liquidity_side: String,
+    event_ns: String,
+    applied_ns: String,
+    fees: BTreeMap<String, String>,
+});
+record!(BacktestCurvePoint {
+    timestamp_ns: String,
+    account_sequence: String,
+    execution_prefix: String,
+    nav: String,
+    high_water_mark: String,
+    drawdown: Option<String>,
+});
+macro_rules! report_page_query {
+    ($query:ident) => {
+        record!($query {
+            run_id: String,
+            publication_fingerprint: String,
+            #[schema(minimum = 1, maximum = 128)]
+            limit: u32,
+            /// 首次显式传 null。后续原样传回该发布、查询和页长对应的 next_cursor。
+            #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+            cursor: Option<String>,
+        });
+    };
+}
+macro_rules! report_page {
+    ($query:ident, $page:ident, $row:ident) => {
+        report_page_query!($query);
+        record!($page {
+            run_id: String,
+            publication_fingerprint: String,
+            attempt_id: String,
+            market: Market,
+            instrument_id: String,
+            currency: String,
+            total: String,
+            offset: String,
+            next_cursor: Option<String>,
+            items: Vec<$row>,
+        });
+    };
+}
+report_page!(BacktestTradesQuery, BacktestTrades, BacktestTrade);
+report_page!(BacktestCurveQuery, BacktestCurve, BacktestCurvePoint);
+record!(CompareBacktests {
+    left: BacktestPublication,
+    right: BacktestPublication,
+});
+record!(BacktestDifferences {
+    final_equity: String,
+    net_pnl: String,
+    maximum_drawdown: String,
+    trade_count: String,
+    fees: BTreeMap<String, String>,
+    funding: Option<String>,
+});
+record!(BacktestComparison {
+    left: BacktestDetails,
+    right: BacktestDetails,
+    same_inputs: bool,
+    input_differences: Vec<String>,
+    same_strategy_revision: bool,
+    changed_strategy_parameters: Vec<String>,
+    changed_factor_bindings: Vec<String>,
+    /// 仅同输入时提供，按右侧减左侧计算。
+    differences: Option<BacktestDifferences>,
+});
+record!(BacktestHistoryQuery {
+    strategy_id: Option<String>,
+    strategy_revision_fingerprint: Option<String>,
+    market: Option<Market>,
+    #[schema(pattern = "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$")]
+    state: Option<String>,
+    /// 按回测样本与查询窗口相交筛选。起点包含，终点不包含，单位为 UTC 纳秒。
+    start_ns: Option<String>,
+    end_ns: Option<String>,
+    #[schema(minimum = 1, maximum = 32)]
+    limit: u32,
+    /// 首次传 null，后续沿用原过滤条件及页长。
+    #[schema(pattern = "^[0-9a-f]{64}[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestHistoryItem {
+    run: Run,
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    market: Market,
+    profile: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    /// UTC 入队时间，采用 RFC 3339 格式。
+    queued_at: String,
+});
+record!(BacktestHistory {
+    items: Vec<BacktestHistoryItem>,
+    next_cursor: Option<String>,
+});
+report_page_query!(BacktestAnalysisQuery);
+record!(BacktestOpenPosition {
+    opened_ns: String,
+    quantity: String,
+    fees: String,
+});
+record!(BacktestCycle {
+    cycle: String,
+    opened_ns: String,
+    closed_ns: String,
+    holding_ns: String,
+    quantity: String,
+    gross_pnl: String,
+    fees: String,
+    net_pnl: String,
+    fill_count: String,
+});
+record!(BacktestAnalysis {
+    statistics: Statistics,
+    offset: String,
+    next_cursor: Option<String>,
+    closed_count: String,
+    winning: String,
+    losing: String,
+    break_even: String,
+    win_rate: Option<String>,
+    profit_factor: Option<String>,
+    payoff_ratio: Option<String>,
+    expectancy: Option<String>,
+    gross_pnl: String,
+    net_pnl: String,
+    fees: String,
+    open_position: Option<BacktestOpenPosition>,
+    items: Vec<BacktestCycle>,
+});
+record!(BacktestComparisonQuery {
+    /// 每个 Run 只出现一次。第一项作为输入差异的对照基准。
+    #[schema(min_items = 2, max_items = 8)]
+    runs: Vec<BacktestPublication>,
+    #[schema(minimum = 1, maximum = 128)]
+    limit: u32,
+    /// 首次传 null。续页须保留发布引用、顺序及页长。
+    #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestSeries {
+    details: BacktestDetails,
+    input_differences: Vec<String>,
+    total_return: Option<String>,
+    lowest_close_nav: String,
+    worst_close_drawdown: Option<String>,
+    underwater_closes: String,
+    longest_underwater_closes: String,
+});
+record!(BacktestComparisonRow {
+    timestamp_ns: String,
+    /// 按请求顺序排列。该 Run 未覆盖本时刻时保留 null。
+    #[schema(min_items = 2, max_items = 8)]
+    points: Vec<Option<BacktestCurvePoint>>,
+});
+record!(BacktestComparisonPage {
+    same_inputs: bool,
+    /// 按请求顺序返回各 Run 全窗口的详情和收盘风险指标。
+    #[schema(min_items = 2, max_items = 8)]
+    series: Vec<BacktestSeries>,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestComparisonRow>,
+});
+report_page_query!(BacktestPositionsQuery);
+record!(BacktestPositionChange {
+    trade: BacktestTrade,
+    before_quantity: String,
+    after_quantity: String,
+    change: String,
+    cycle: String,
+});
+record!(BacktestPositions {
+    statistics: Statistics,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestPositionChange>,
+});
+report_page_query!(BacktestDailyQuery);
+record!(BacktestPeriod {
+    start_ns: String,
+    end_ns: String,
+    bar_count: String,
+    partial_day: bool,
+    initial_equity: String,
+    final_equity: String,
+    net_pnl: String,
+    return_rate: Option<String>,
+    benchmark_initial_equity: Option<String>,
+    benchmark_final_equity: Option<String>,
+    benchmark_return: Option<String>,
+    excess_return: Option<String>,
+});
+record!(BacktestDaily {
+    statistics: Statistics,
+    benchmark_kind: String,
+    /// 固定发布的完整样本，翻页不改变汇总。
+    summary: BacktestPeriod,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestPeriod>,
+});
+record!(BacktestResearchQuery {
+    run_id: String,
+    publication_fingerprint: String,
+    /// 每个策略因子别名恰好对应一个固定研究发布。
+    #[schema(min_items = 1, max_items = 8)]
+    research: Vec<ResearchPublication>,
+    #[schema(minimum = 1, maximum = 128)]
+    limit: u32,
+    /// 首次显式传 null，续页沿用同一组回测与研究发布及页长。
+    #[schema(pattern = "^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor: Option<String>,
+});
+record!(BacktestResearchSample {
+    role: String,
+    start_ns: String,
+    end_ns: String,
+    complete_pairs: String,
+    pearson_status: String,
+    pearson: Option<String>,
+    spearman_status: String,
+    spearman: Option<String>,
+});
+record!(BacktestResearchComparison {
+    alias: String,
+    run_id: String,
+    publication_fingerprint: String,
+    instrument_id: String,
+    start_ns: String,
+    end_ns: String,
+    warmup_rows: String,
+    horizon_bars: String,
+    same_factor: bool,
+    same_parameters: bool,
+    same_graph: bool,
+    same_instrument: bool,
+    same_window: bool,
+    same_sources: bool,
+    samples: Vec<BacktestResearchSample>,
+});
+record!(BacktestFactorPoint {
+    alias: String,
+    backtest_value: Option<String>,
+    research_value: Option<String>,
+    same_value: Option<bool>,
+});
+record!(BacktestSignal {
+    timestamp_ns: String,
+    reason: String,
+    target_quantity: Option<String>,
+    action: Option<String>,
+    order_id: Option<String>,
+    order_status: Option<String>,
+    trades: Vec<BacktestTrade>,
+    factors: Vec<BacktestFactorPoint>,
+});
+record!(BacktestResearch {
+    details: BacktestDetails,
+    all_matched: bool,
+    comparisons: Vec<BacktestResearchComparison>,
+    offset: String,
+    total: String,
+    next_cursor: Option<String>,
+    items: Vec<BacktestSignal>,
+});
 
-fn ns(raw: &str) -> Result<i64, Fault> {
+pub(super) fn canonical_i64(raw: &str) -> Result<i64, Fault> {
     raw.parse::<i64>()
         .ok()
         .filter(|n| n.to_string() == raw)
@@ -239,6 +1198,85 @@ fn parameters(p: BTreeMap<String, Parameter>) -> Result<Value, Fault> {
 pub(super) trait Input: serde::de::DeserializeOwned + Serialize {
     fn record(self) -> Result<Value, Fault>;
 }
+macro_rules! report_input {
+    ($query:ident, $op:literal) => {
+        report_input!($query, $op, validate_report_query);
+    };
+    ($query:ident, $op:literal, $validate:ident) => {
+        impl Input for $query {
+            fn record(self) -> Result<Value, Fault> {
+                let body = json!(self);
+                crate::admission::$validate($op, &body).map_err(|_| Fault::INVALID)?;
+                Ok(body)
+            }
+        }
+    };
+}
+report_input!(StudyPublication, "research_analysis");
+report_input!(ResearchCorrelationsQuery, "research_correlations");
+report_input!(ResearchDecayQuery, "research_decay");
+report_input!(ResearchBlendQuery, "research_blend");
+report_input!(
+    SaveResearchBlend,
+    "save_research_blend",
+    validate_blend_query
+);
+report_input!(
+    ObserveResearchBlend,
+    "observe_research_blend",
+    validate_blend_query
+);
+report_input!(
+    InspectResearchBlend,
+    "inspect_research_blend",
+    validate_blend_query
+);
+report_input!(
+    ResearchBlendHistoryQuery,
+    "research_blend_history",
+    validate_blend_query
+);
+report_input!(CompareStrategyBlend, "compare_strategy_blend");
+report_input!(CompareResearch, "compare_research");
+report_input!(ResearchHistoryQuery, "research_history");
+report_input!(BacktestPublication, "backtest_details");
+report_input!(BacktestTradesQuery, "backtest_trades");
+report_input!(BacktestCurveQuery, "backtest_curve");
+report_input!(CompareBacktests, "compare_backtests");
+report_input!(BacktestHistoryQuery, "backtest_history");
+report_input!(BacktestAnalysisQuery, "backtest_analysis");
+report_input!(BacktestComparisonQuery, "backtest_comparison");
+report_input!(BacktestPositionsQuery, "backtest_positions");
+report_input!(BacktestDailyQuery, "backtest_daily");
+report_input!(BacktestResearchQuery, "backtest_research");
+impl Input for DirectoryQuery {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
+            .map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
+impl Input for MarketDirectoryQuery {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
+            .map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
+fn strategy_query(body: Value, compare: bool) -> Result<Value, Fault> {
+    crate::admission::validate_strategy_query(&body, compare).map_err(|_| Fault::INVALID)?;
+    Ok(body)
+}
+impl Input for InspectStrategy {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_query(json!(self), false)
+    }
+}
+impl Input for CompareStrategyResearch {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_query(json!(self), true)
+    }
+}
 impl Input for Factor {
     fn record(self) -> Result<Value, Fault> {
         validate_id(&self.factor_confirmation_command_id)?;
@@ -250,25 +1288,53 @@ impl Input for Factor {
         )
     }
 }
-impl Input for Research {
+impl Input for InspectFactor {
     fn record(self) -> Result<Value, Fault> {
-        validate_id(&self.command_id)?;
-        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.factor_revision_fingerprint)?;
+        if self.factor_id.is_empty() || self.factor_id.trim() != self.factor_id {
+            return Err(Fault::INVALID);
+        }
+        Ok(
+            json!({"factor_id":self.factor_id, "factor_revision_fingerprint":self.factor_revision_fingerprint,
+            "parameters":parameters(self.parameters)?}),
+        )
+    }
+}
+impl Input for ResearchSource {
+    fn record(self) -> Result<Value, Fault> {
         validate_pin(&self.source_revision_fingerprint)?;
-        validate_pin(&self.runtime_generation_fingerprint)?;
         let scope = &self.source_scope;
         let raw = scope.bar_construction_json.as_bytes();
         let construction = parse_record(raw, MAX_INPUT).map_err(|_| Fault::INVALID)?;
         if !construction.is_object() || !onlyalpha_json::compact_matches(&construction, raw) {
             return Err(Fault::INVALID);
         }
-        let mut body = json!(self);
-        body["observations_start_ns"] = ns(&self.observations_start_ns)?.into();
-        body["observations_end_ns"] = ns(&self.observations_end_ns)?.into();
-        body["source_scope"] = json!({"source_id":scope.source_id,"market":scope.market,
+        Ok(
+            json!({"source_revision_fingerprint":self.source_revision_fingerprint,
+            "source_scope":{"source_id":scope.source_id,"market":scope.market,
             "instrument_id":scope.instrument_id,"data_version":scope.data_version,"data_kind":"BAR",
-            "start_ns":ns(&scope.start_ns)?,"end_ns":ns(&scope.end_ns)?,"first_sequence":null,
-            "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction});
+            "start_ns":canonical_i64(&scope.start_ns)?,"end_ns":canonical_i64(&scope.end_ns)?,"first_sequence":null,
+            "last_sequence":null,"bar_type":scope.bar_type,"bar_construction":construction}}),
+        )
+    }
+}
+impl Input for Research {
+    fn record(self) -> Result<Value, Fault> {
+        validate_id(&self.command_id)?;
+        validate_id(&self.preparation_command_id)?;
+        validate_pin(&self.runtime_generation_fingerprint)?;
+        if self.sources.is_empty() {
+            return Err(Fault::INVALID);
+        }
+        let mut body = json!(self);
+        body["observations_start_ns"] = canonical_i64(&self.observations_start_ns)?.into();
+        body["observations_end_ns"] = canonical_i64(&self.observations_end_ns)?.into();
+        body["sources"] = Value::Array(
+            self.sources
+                .into_iter()
+                .map(Input::record)
+                .collect::<Result<_, _>>()?,
+        );
         body["parameters"] = parameters(self.parameters)?;
         Ok(body)
     }
@@ -314,8 +1380,8 @@ impl Input for Manual {
         if let Some(parts) = self.source.parts {
             source["kind"] = json!("RECORDED_RANGE");
             for (i, part) in parts.iter().enumerate() {
-                source["parts"][i]["start_ns"] = json!(ns(&part.start_ns)?);
-                source["parts"][i]["end_ns"] = json!(ns(&part.end_ns)?);
+                source["parts"][i]["start_ns"] = json!(canonical_i64(&part.start_ns)?);
+                source["parts"][i]["end_ns"] = json!(canonical_i64(&part.end_ns)?);
             }
         } else {
             source["kind"] = "RECORDED_REVISION".into();
@@ -323,8 +1389,8 @@ impl Input for Manual {
         source["bar_semantic"] = OnlyBarSemantic::fixed_duration(1.into(), None)
             .map_err(|_| Fault::INTEGRITY)?
             .to_record();
-        source["start_ns"] = ns(&self.source.start_ns)?.into();
-        source["end_ns"] = ns(&self.source.end_ns)?.into();
+        source["start_ns"] = canonical_i64(&self.source.start_ns)?.into();
+        source["end_ns"] = canonical_i64(&self.source.end_ns)?.into();
         crate::market_source::recorded_parts(&source).map_err(|_| Fault::INVALID)?;
         let mut body = json!({"preparation_command_id":self.preparation_command_id,
             "input":{"schema_version":3,"profile":profile,
@@ -375,6 +1441,41 @@ impl Input for Cancel {
 mod tests {
     use super::*;
     #[test]
+    fn authorized_directory_rejects_hidden_fields_and_preserves_market_pins() {
+        use crate::http::decode;
+        let pin = "a".repeat(64);
+        let id = "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68";
+        let research = json!({"purpose":"RESEARCH","source_revision_fingerprint":pin,
+            "source_scope":{"instrument_id":"BTCUSDT.BINANCE","source_id":"example","market":"SPOT",
+            "data_version":"simulated","bar_type":"fixed","start_ns":"1796083200000000000",
+            "end_ns":"1796169600000000000","bar_construction_json":"{}"}});
+        let recorded = json!({"purpose":"BACKTEST","market":"BINANCE_USDM","source":{
+            "integration_id":id,"integration_revision_fingerprint":pin,"market_data_revision_fingerprint":pin,
+            "expected_type_id":crate::integration::USDM_CONTRACT_TYPE,"source_id":crate::integration::USDM_CONTRACT_TYPE,
+            "environment":"GLOBAL","instrument_id":"BTCUSDT-PERP.BINANCE","start_ns":"1796083200000000000",
+            "end_ns":"1796169600000000000"}});
+        for (item, field) in [(research, "source_scope"), (recorded, "source")] {
+            let mut page = json!({"items":[item],"next_cursor":null});
+            assert!(decode::<MarketDirectory>(&page).is_ok());
+            page["items"][0][field]["installation"] = json!({});
+            assert!(decode::<MarketDirectory>(&page).is_err());
+        }
+        let mut factors = json!({"items":[{"factor_id":"private.factor.mean","asset_name":"mean",
+            "factor_confirmation_command_id":id,"factor_publication_command_id":id,
+            "factor_revision_fingerprint":pin,"source_sha256":pin}],"next_cursor":null});
+        assert!(decode::<FactorDirectory>(&factors).is_ok());
+        factors["items"][0]["source_text"] = json!("private");
+        assert!(decode::<FactorDirectory>(&factors).is_err());
+        let mut strategies = json!({"items":[{"strategy_id":"private.strategy.average",
+            "strategy_revision_fingerprint":pin,"entry_point":"moving_average_strategy",
+            "factor_revisions":[{"alias":"fast","factor_id":"private.factor.mean",
+            "factor_revision_fingerprint":pin}]}],"next_cursor":null});
+        assert!(decode::<StrategyDirectory>(&strategies).is_ok());
+        strategies["items"][0]["factor_revisions"][0]["parameters"] = json!({});
+        assert!(decode::<StrategyDirectory>(&strategies).is_err());
+    }
+
+    #[test]
     fn manual_history_request_keeps_exact_cuts_and_rejects_mixed_pins() {
         let id = "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68";
         let part = |revision: &str, start: &str, end: &str| {
@@ -402,6 +1503,31 @@ mod tests {
         assert_eq!(
             record["input"]["origin"]["strategy_revision_fingerprint"],
             body["strategy_revision_fingerprint"]
+        );
+        // 模拟同源的两个短修订。最短三根的限制仅在组装后生效。
+        let mut brief = body.clone();
+        brief["source"]["end_ns"] = json!("180000000000");
+        brief["source"]["parts"] = json!([
+            part("e", "0", "60000000000"),
+            part("f", "60000000000", "180000000000")
+        ]);
+        assert!(
+            crate::admission::validate_backtest_input(&convert(&brief).unwrap()["input"], &prep)
+                .is_ok()
+        );
+        let mut single = brief["source"]["parts"][0].clone();
+        for field in [
+            "instrument_id",
+            "source_id",
+            "environment",
+            "expected_type_id",
+        ] {
+            single[field] = brief["source"][field].clone();
+        }
+        brief["source"] = single;
+        assert!(
+            crate::admission::validate_backtest_input(&convert(&brief).unwrap()["input"], &prep)
+                .is_err()
         );
         let mut replaced = body.clone();
         replaced["parameters"] = json!({"period":9});

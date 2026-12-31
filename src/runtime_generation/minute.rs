@@ -23,10 +23,13 @@ pub(super) const CONTRACT: &str = "ONLYALPHA_LOCAL_BACKTEST_RELEASE_V4";
 pub(super) const SPOT_CONTRACT: &str = "onlyalpha.backtest.minute-spot-execution/1";
 pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/1";
 fn entries(profile: &str) -> &'static [&'static str] {
-    use crate::admission::{MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
+    use crate::admission::{
+        MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY,
+        USDM_MINUTE_ENTRY,
+    };
     match profile {
-        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY],
-        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY],
+        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY],
+        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY, USDM_BLEND_ENTRY],
         _ => &[],
     }
 }
@@ -458,7 +461,7 @@ impl RuntimeGenerations {
     pub(crate) fn restore_minute_market(
         release: &Value,
         objects: [Vec<u8>; 4],
-        replay: &onlyalpha_runtime::trading::backtest::SingleInstrumentReplay,
+        replay: &dyn onlyalpha_runtime::trading::backtest::MinuteReplay,
         validation: &Value,
         simulation: &Value,
     ) -> Result<Value> {
@@ -513,6 +516,8 @@ impl RuntimeGenerations {
             market,
         };
         rules.verify_probe(&release["probe"])?;
+        let flat = replay.flat().ok();
+        let mut rows = replay.cursor();
         if release["purpose"] != "BACKTEST_PREPARATION"
             || release["model"] != rules.model
             || release["model_sha256"] != digest(&rules.model)?
@@ -529,12 +534,17 @@ impl RuntimeGenerations {
                     start_ns: validation["start_ns"].as_i64().ok_or(Error::Invalid)?,
                     end_ns: validation["end_ns"].as_i64().ok_or(Error::Invalid)?,
                 },
-                replay.inputs().records().len(),
-                replay
-                    .inputs()
-                    .records()
-                    .iter()
-                    .map(|record| Ok(record.bar())),
+                replay.len(),
+                (0..replay.len()).map(|index| {
+                    use std::borrow::Cow;
+                    if let Some(flat) = flat {
+                        Ok(Cow::Borrowed(flat.inputs().records()[index].bar()))
+                    } else {
+                        Ok(Cow::Owned(
+                            rows.get(index).map_err(|_| Error::Corrupt)?.bar().clone(),
+                        ))
+                    }
+                }),
                 simulation,
             )? != *validation
         {

@@ -16,6 +16,7 @@ std::thread_local! {
     pub(crate) static PROJECTION_RESTORES: std::cell::Cell<[u64;6]> = const { std::cell::Cell::new([0;6]) };
     pub(crate) static METADATA_CHECKPOINT_DECODERS: std::cell::Cell<[u64; 3]> = const { std::cell::Cell::new([0; 3]) };
     pub(crate) static SETTLEMENT_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(crate) static MARGIN_RESTORES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 /// Unpublished whole-fill owners. Their complete records are materialized at
 /// observation and reconciliation, never restored from a previous event's JSON.
@@ -192,7 +193,7 @@ impl CompletionRecords {
 /// Technical component composition. Queries fail while a committed projection prefix is incomplete.
 pub struct Components {
     pub(crate) projection_data: bool,
-    pub(crate) config: Value,
+    pub(crate) config: Arc<Value>,
     pub(crate) precision: u8,
     pub(crate) perpetual_market: Option<Arc<crate::perpetual::PerpetualMarket>>,
     pub(crate) order: Arc<onlyalpha_order::Manager>,
@@ -203,6 +204,9 @@ pub struct Components {
     pub(crate) meta: Arc<Value>,
     // Only a finite cash session keeps the last owner and its exact record.
     pub(crate) working_settlement: Option<(Value, onlyalpha_settlement::Authority)>,
+    // 仅当前投影及其分钟候选可复用匹配原件的独立副本。普通分叉和恢复从原件开始。
+    pub(crate) working_margin: Option<(Value, onlyalpha_margin::Manager)>,
+    pub(crate) minute_marks: Option<Arc<crate::perpetual::MinuteMarks>>,
     pub(crate) cash_owners: Option<CashOwners>,
     // Supplied only after checking the original Run, venue, inputs and policy.
     pub(crate) next_open_model: Option<Arc<Value>>,
@@ -213,16 +217,22 @@ pub struct Components {
         Arc<std::sync::Mutex<Option<Arc<crate::reconciliation::ReconciliationData>>>>,
     payload_cache: std::sync::OnceLock<(std::sync::Arc<Vec<Value>>, Vec<String>)>,
     // Configuration-derived data only; never Store/source or Ready authority.
-    genesis_cache: std::sync::Arc<std::sync::OnceLock<(Value, Vec<String>)>>,
+    genesis_cache: Arc<std::sync::OnceLock<(Arc<Value>, Vec<String>)>>,
 }
 impl Components {
-    pub fn new(config: Value) -> Result<Self, Error> {
-        Self::build(config, None)
+    /// 接受独占或共享的配置原文。每次装配仍独立校验配置并建立组件状态。
+    pub fn new(config: impl Into<Arc<Value>>) -> Result<Self, Error> {
+        Self::build(config.into(), None)
     }
     /// Same immutable, previously verified composition with no event history.
     /// Only used to reconstruct the opening ledger in a completed transcript.
     pub(crate) fn transcript_genesis(&self) -> Result<Self, Error> {
-        Self::build(self.config.clone(), self.next_open_model.clone())
+        // 仅从当前已验组件取同一份不可变配置及索引。经济状态从初值独立重建。
+        Self::build_frozen(
+            Arc::clone(&self.config),
+            self.next_open_model.clone(),
+            Some(self),
+        )
     }
     pub(super) fn for_next_open(
         config: Value,
@@ -279,9 +289,16 @@ impl Components {
         {
             return Err(err("EXECUTION_NEXT_OPEN_BINDING"));
         }
-        Self::build(config, Some(Arc::new(model)))
+        Self::build(Arc::new(config), Some(Arc::new(model)))
     }
-    fn build(config: Value, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
+    fn build(config: Arc<Value>, next_open_model: Option<Arc<Value>>) -> Result<Self, Error> {
+        Self::build_frozen(config, next_open_model, None)
+    }
+    fn build_frozen(
+        config: Arc<Value>,
+        next_open_model: Option<Arc<Value>>,
+        same_run: Option<&Self>,
+    ) -> Result<Self, Error> {
         let fields = [
             "engine",
             "runtime",
@@ -309,7 +326,7 @@ impl Components {
         }
         let account_version = match config["schema_version"].as_u64() {
             Some(5) if next_open_model.is_some() => {
-                let mut shape = config.clone();
+                let mut shape = config.as_ref().clone();
                 shape["schema_version"] = json!(1);
                 let fields = fields
                     .into_iter()
@@ -331,7 +348,7 @@ impl Components {
                 4
             }
             Some(4) => {
-                let mut shape = config.clone();
+                let mut shape = config.as_ref().clone();
                 if minute {
                     shape
                         .as_object_mut()
@@ -454,9 +471,14 @@ impl Components {
             }
         }
         let perpetual = config["schema_version"] == 3;
-        let perpetual_market = perpetual
-            .then(|| crate::perpetual::validate_config(&config).map(Arc::new))
-            .transpose()?;
+        let perpetual_market =
+            if let Some(verified) = same_run.filter(|owner| Arc::ptr_eq(&owner.config, &config)) {
+                verified.perpetual_market.clone()
+            } else {
+                perpetual
+                    .then(|| crate::perpetual::validate_config(&config).map(Arc::new))
+                    .transpose()?
+            };
         let base = json!({"schema_version":1,"engine":config["engine"],"runtime":config["runtime"],"account":config["account"],"generation":config["generation"]});
         let mut pc = base.clone();
         pc["gateway"] = config["gateway"].clone();
@@ -545,6 +567,10 @@ impl Components {
             })?),
             account: Arc::new(boundary(match account_version {
                 6 => onlyalpha_account::Manager::new_checkpoint6(ac),
+                5 if paged_margin(&config) => onlyalpha_account::Manager::new_minute_perpetual(
+                    ac,
+                    &config["minute_input_pin"],
+                ),
                 5 if minute => onlyalpha_account::Manager::new_minute_replay(ac),
                 5 => onlyalpha_account::Manager::new_checkpoint5(ac),
                 _ => onlyalpha_account::Manager::new(ac),
@@ -562,9 +588,11 @@ impl Components {
                 onlyalpha_risk::Manager::new(rc)
             })?),
             next_open_model,
-            config: config.clone(),
+            config,
             meta: Arc::new(meta),
             working_settlement: None,
+            working_margin: None,
+            minute_marks: None,
             cash_owners: None,
             sequence: 0,
             pending: None,
@@ -576,6 +604,59 @@ impl Components {
     /// Borrowed canonical configuration only; this supplies no source or Ready proof.
     pub fn configuration(&self) -> &Value {
         &self.config
+    }
+    /// 冻结分钟参考行情的分页只改变内存布局。配置身份仍按原数组的完整有序字节计算。
+    pub fn configuration_fingerprint(&self) -> Result<String, Error> {
+        use onlyalpha_domain::execution_history::{economic_page_rows, record_digest};
+        use onlyalpha_json::compact_bytes;
+        use sha2::{Digest, Sha256};
+        let config = self.configuration();
+        if config["schema_version"] != 3 || config.get("minute_input_pin").is_none() {
+            return Ok(record_digest(config));
+        }
+        fn object(
+            hash: &mut Sha256,
+            value: &Value,
+            field: &str,
+            mut emit: impl FnMut(&mut Sha256, &Value) -> Result<(), Error>,
+        ) -> Result<(), Error> {
+            let entries = value.as_object().ok_or_else(|| err("EXECUTION_RECORD"))?;
+            hash.update(b"{");
+            for (index, (key, item)) in entries.iter().enumerate() {
+                if index != 0 {
+                    hash.update(b",");
+                }
+                hash.update(compact_bytes(&json!(key)));
+                hash.update(b":");
+                if key == field {
+                    emit(hash, item)?;
+                } else {
+                    hash.update(compact_bytes(item));
+                }
+            }
+            hash.update(b"}");
+            Ok(())
+        }
+        let mut hash = Sha256::new();
+        object(&mut hash, config, "perpetual", |hash, terms| {
+            object(hash, terms, "source_rows", |hash, pages| {
+                let count = boundary(usize::try_from(uint(&pages["count"])?))?;
+                hash.update(b"[");
+                let invalid = |_| err("EXECUTION_SOURCE_CUT");
+                for (i, row) in economic_page_rows(pages, count)
+                    .map_err(invalid)?
+                    .enumerate()
+                {
+                    if i != 0 {
+                        hash.update(b",");
+                    }
+                    hash.update(compact_bytes(&row.map_err(invalid)?));
+                }
+                hash.update(b"]");
+                Ok(())
+            })
+        })?;
+        Ok(digest_hex(&hash.finalize()))
     }
     pub(crate) fn require_store_profile(config: &Value) -> Result<(), Error> {
         if config["schema_version"] == 5 {
@@ -603,6 +684,8 @@ impl Components {
             meta: self.meta.clone(),
             next_open_model: self.next_open_model.clone(),
             working_settlement: None,
+            working_margin: None,
+            minute_marks: self.minute_marks.clone(),
             cash_owners: self.cash_owners.clone(),
             sequence: self.sequence,
             pending: self.pending.clone(),
@@ -1163,7 +1246,7 @@ impl Components {
         }
     }
     pub fn checkpoint(&self) -> Result<Value, Error> {
-        let mut checkpoint = json!({"schema_version":1,"config":self.config,"sequence":self.sequence,"pending":self.pending.as_ref().map(|(id,i)|json!([id,i]))});
+        let mut checkpoint = json!({"schema_version":1,"config":self.configuration(),"sequence":self.sequence,"pending":self.pending.as_ref().map(|(id,i)|json!([id,i]))});
         checkpoint
             .as_object_mut()
             .expect("checkpoint object")
@@ -1179,14 +1262,14 @@ impl Components {
             return Err(err("EXECUTION_CHECKPOINT_DIGEST"));
         }
         row(v, &["config", "sequence", "pending", "components"])?;
-        if v["config"] != self.config {
+        if v["config"] != *self.config {
             return Err(err("EXECUTION_CHECKPOINT_CONTEXT"));
         }
         let ps = v["components"]
             .as_array()
             .filter(|a| a.len() == 6)
             .ok_or_else(|| err("EXECUTION_CHECKPOINT_COMPONENTS"))?;
-        let mut fresh = Self::new(self.config.clone())?;
+        let mut fresh = Self::build(Arc::clone(&self.config), None)?;
         for (i, p) in ps.iter().enumerate() {
             fresh.install_payload(i, p)?;
         }
@@ -1535,9 +1618,18 @@ impl Components {
     }
 }
 
+pub(crate) fn paged_margin(config: &Value) -> bool {
+    config["schema_version"] == 3
+        && config.get("minute_input_pin").is_some()
+        && config.get("margin_observation_capacity").is_none()
+}
+
 pub(crate) fn margin_config(config: &Value) -> Value {
     let mut v = settlement_config(config);
     if config["schema_version"] == 3 {
+        if paged_margin(config) {
+            v["minute_input_pin"] = config["minute_input_pin"].clone();
+        }
         v["entry_profile"] = json!("LINEAR_NETTING_CROSS");
         v["model_notional_limit"] = config["perpetual"]["margin_segments"]
             .as_array()

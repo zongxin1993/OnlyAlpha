@@ -1,37 +1,77 @@
 //! Rust application boundary for binding and observing original finite-job commands.
 
 pub(crate) mod application;
+mod blend;
+pub(crate) use blend::validate as validate_blend_query;
+mod catalog;
+pub(crate) mod directory;
 mod release;
+mod report;
+#[cfg(test)]
+pub(crate) use report::check_strategy_comparison;
+pub(crate) use report::{page_arguments as offset_page_arguments, validate_report_query};
 mod research;
 pub use operator::AdmissionOperator;
 pub use operator::OperatorRequest;
-pub(crate) use operator::exact_fields;
 pub(crate) use operator::{admission_error, cancellation_command};
+pub(crate) use operator::{authoring, exact_fields};
 mod operator;
 
-#[cfg(test)]
-pub(crate) use research::frozen_binding;
 pub(crate) use research::{
-    Execution, ResearchRequest, novelty_subject_for_run_spec, research_source_revision,
-    semantic_root, study_for,
+    Execution, ResearchRequest, frozen_binding, novelty_subject_for_run_spec, semantic_root,
+    study_for, verify_research_market,
 };
 mod backtest;
 pub use backtest::BacktestPreparationObservation;
+pub(crate) use backtest::check_selection as check_backtest_selection;
 pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
+pub(crate) use strategy::strategy_id;
+mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
 pub(crate) use strategy::{
-    MOVING_AVERAGE_ENTRY, SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY, minute_callback, minute_factors,
-    registry_for_executable,
+    MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY, USDM_MINUTE_ENTRY,
+    blend_value, blend_weights, minute_callback, minute_factors, registry_for_executable,
 };
+pub(crate) use strategy_view::validate_strategy_query;
 
 use crate::storage::{
     AuthoritySession, ControlWriter, PostgresSettings, PreflightError, StorageError,
     observe_original_command, uuid4,
 };
+
+// 研究与策略都从原声明绑定参数。只保留展开后的算式会丢失资产图身份。
+fn frozen_asset(
+    published: &crate::factor_confirmation::PublishedFactor,
+    parameters: &Value,
+) -> Value {
+    onlyalpha_json::json!({"name":published.asset_name(),"source":published.source_text(),
+        "parameters":parameters})
+}
+
+pub(crate) fn bind_frozen_asset(
+    asset: &Value,
+) -> Result<onlyalpha_calculation::factor_expr::BoundFactorAsset, AdmissionError> {
+    exact_fields(asset, &["name", "source", "parameters"])?;
+    let raw = asset["source"]
+        .as_str()
+        .filter(|raw| raw.len() <= crate::factor_build::SOURCE_LIMIT)
+        .ok_or(AdmissionError::Invalid)?;
+    let declared = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
+        &format!("{}.json", backtest::text(&asset["name"])?),
+        raw,
+    )
+    .map_err(|_| AdmissionError::Invalid)?;
+    crate::factor_build::bind_parameterized(
+        &declared,
+        &std::collections::BTreeSet::from(["close".to_owned()]),
+        &operator::parse_parameters(&asset["parameters"])?,
+    )
+    .map_err(|_| AdmissionError::Invalid)
+}
 
 /// 发布端和读取端均按冻结时的角色、轴、行数和数值约定核对描述符。
 pub(crate) fn member_schema(role: &str) -> Result<String, AdmissionError> {
@@ -76,8 +116,32 @@ impl AuthenticatedSubject {
             .is_none_or(|set| revision.is_some_and(|pin| set.contains(pin)))
     }
 
+    // 准备、受理、回执、结果及取消都按原清单逐段核对，不把组合摘要当成授权。
+    pub(crate) fn allows_research_sources(&self, sources: &Value) -> bool {
+        sources.as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|row| {
+                    row["source_revision_fingerprint"]
+                        .as_str()
+                        .is_some_and(|pin| {
+                            onlyalpha_wasm_host::is_valid_sha256_hex(pin)
+                                && self.allows_research(Some(pin))
+                        })
+                })
+        })
+    }
+
+    pub(crate) fn allows_stored_research_sources(&self, raw: Option<&str>) -> bool {
+        raw.and_then(|text| onlyalpha_json::parse_record(text.as_bytes(), 8 << 20).ok())
+            .is_some_and(|sources| self.allows_research_sources(&sources))
+    }
+
     pub(crate) fn requires_source_check(&self) -> bool {
         self.1.is_some()
+    }
+
+    pub(crate) fn research_sources(&self) -> Option<&std::collections::BTreeSet<String>> {
+        self.1.as_deref()
     }
 
     pub(crate) fn id(&self) -> &str {

@@ -76,7 +76,7 @@ pub(super) async fn check(
     day.assert_dataset(&input["minute"]["dataset"]);
     assert_eq!(
         day.scope()["source_id"],
-        study.record["source_scope"]["source_id"]
+        crate::research_novelty::single_source(&study.record)["source_scope"]["source_id"]
     );
     check_factor(&study.record, &fixture.ready, build, input, &proof["body"]);
     check_axis(
@@ -141,11 +141,12 @@ fn check_factor(request: &Value, ready: &Value, build: &Value, input: &Value, pr
 
 fn check_axis(request: &Value, axis: &Value, values: &Value, body: &Value) {
     let input = &body["input"];
-    let scope = &request["source_scope"];
+    let selected = crate::research_novelty::single_source(request);
+    let scope = &selected["source_scope"];
     let source = &input["minute"]["dataset"]["selection"];
     assert_eq!(
         source["market_data_revision_fingerprint"],
-        request["source_revision_fingerprint"]
+        selected["source_revision_fingerprint"]
     );
     assert_eq!(input["minute"]["data_version"], scope["data_version"]);
     assert_eq!(source["instrument_id"], scope["instrument_id"]);
@@ -180,7 +181,7 @@ fn check_axis(request: &Value, axis: &Value, values: &Value, body: &Value) {
         );
         let event = &events[i];
         let identity = json!({"schema_version":1,"source":source_id,"sequence":i+1,
-            "data_version":request["source_revision_fingerprint"],"bar":raw});
+            "data_version":selected["source_revision_fingerprint"],"bar":raw});
         assert_eq!(
             event["input_identity"],
             sha256(&compact_bytes(&identity)),

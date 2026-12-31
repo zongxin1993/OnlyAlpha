@@ -27,7 +27,35 @@ pub(crate) fn compute(input: &Value) -> Result<Completion, Error> {
     )
     .map_err(|_| Error::Invalid)?;
     let study = crate::admission::study_for(input).map_err(|_| Error::Invalid)?;
-    panel::compute(input, &study)
+    let expression = &input["expression"];
+    if expression.is_string() {
+        return panel::compute(input, &study);
+    }
+    crate::admission::exact_fields(
+        expression,
+        &[
+            "asset",
+            "canonical",
+            "source_sha256",
+            "parameters_fingerprint",
+        ],
+    )
+    .map_err(|_| Error::Invalid)?;
+    let asset = &expression["asset"];
+    let raw = asset["source"].as_str().ok_or(Error::Invalid)?;
+    if expression["source_sha256"] != sha256_hex(raw.as_bytes()) {
+        return Err(Error::Invalid);
+    }
+    let bound = crate::admission::bind_frozen_asset(asset).map_err(|_| Error::Invalid)?;
+    if expression["canonical"] != bound.expr().canonical()
+        || expression["parameters_fingerprint"]
+            != crate::storage::canonical(&bound.record()["parameters"])
+                .map_err(|_| Error::Invalid)?
+                .1
+    {
+        return Err(Error::Invalid);
+    }
+    panel::compute_factor(input, &study, bound.expr())
 }
 
 const LIMIT: usize = 256 * 1024;

@@ -9,7 +9,10 @@ use super::{
     canonical_line, checked_digest, digest, exact_fields, market_rules::RuleOriginals, parse_line,
     require_digest, signed, text, verify_installed, verify_retained_native,
 };
-use crate::admission::RunCommandKind;
+use crate::{
+    admission::{RunCommandKind, semantic_root},
+    storage::{AuthoritySession, PostgresSettings},
+};
 
 pub(crate) const BACKTEST_PROFILE: &str = "BTC_SPOT_NEXT_OPEN_BACKTEST_V1";
 const FINGERPRINT: &str = "release_manifest_fingerprint";
@@ -121,6 +124,67 @@ fn read_release(journal: &Journal, fingerprint: &str) -> Result<Value> {
         return Err(Error::Corrupt);
     }
     Ok(release)
+}
+
+fn active_generation<'a>(active: Option<&str>, manifest: &'a Value) -> Result<&'a str> {
+    let active = active.ok_or(Error::NotReady)?;
+    let generation = text(manifest, "runtime_generation_fingerprint")?;
+    if generation != active {
+        return Err(Error::WrongImage);
+    }
+    Ok(generation)
+}
+
+fn active_image(journal: &Journal) -> Result<LoadedRuntime> {
+    let loaded = LoadedRuntime::capture()?;
+    active_generation(journal.history().active(), &loaded.manifest)?;
+    verify_installed(journal, &loaded)?;
+    Ok(loaded)
+}
+
+fn discovery_result(generation: &str, release: Option<&Value>) -> Result<Value> {
+    let pin = if let Some(release) = release {
+        if release["runtime_generation_fingerprint"] != generation {
+            return Err(Error::WrongImage);
+        }
+        Some(checked_digest(release, FINGERPRINT)?)
+    } else {
+        None
+    };
+    Ok(json!({"runtime_generation_fingerprint":generation, "release_manifest_fingerprint":pin}))
+}
+
+/// 仅发现可用于新请求的身份。既不预留工作，也不替代提交时的再次核对。
+pub(crate) async fn discover(settings: &PostgresSettings, profile: Option<&str>) -> Result<Value> {
+    if let Some(profile) = profile.filter(|p| *p != BACKTEST_PROFILE) {
+        Profile::parse(profile)?;
+    }
+    super::require_business_view()?;
+    super::diagnostic::primary()?;
+    let root = semantic_root().map_err(|_| Error::Missing)?;
+    let owner = RuntimeGenerations::open(&root, settings.semantic_store())?;
+    let mut session = AuthoritySession::connect(settings).await?;
+    // 激活与签发均须取得排它锁。先持有共享锁，再在同一只读快照定位清单并复核签发。
+    let journal = owner.journal(false)?;
+    let loaded = active_image(&journal)?;
+    let generation = text(&loaded.manifest, "runtime_generation_fingerprint")?;
+    let hold = session
+        .control_snapshot(async |tx| {
+            let Some(profile) = profile else {
+                loaded.require_execution(RunCommandKind::Research)?;
+                journal.verify()?;
+                return Ok::<_, Error>(None);
+            };
+            let pin = super::deployment::issued_candidate(tx, generation, profile).await?;
+            let hold = owner.hold_verified_release(journal, &loaded, &pin, profile)?;
+            super::require_issued(tx, hold.manifest()).await?;
+            Ok(Some(hold))
+        })
+        .await?;
+    if let Some(hold) = &hold {
+        hold.verify()?;
+    }
+    discovery_result(generation, hold.as_ref().map(BacktestReleaseHold::manifest))
 }
 
 impl RuntimeGenerations {
@@ -406,11 +470,17 @@ impl RuntimeGenerations {
         if journal.history().active() != Some(expected) {
             return Err(Error::ActivationConflict);
         }
-        let loaded = LoadedRuntime::capture()?;
-        if loaded.manifest["runtime_generation_fingerprint"] != expected {
-            return Err(Error::WrongImage);
-        }
-        verify_installed(&journal, &loaded)?;
+        let loaded = active_image(&journal)?;
+        self.hold_verified_release(journal, &loaded, fingerprint, profile)
+    }
+
+    fn hold_verified_release(
+        &self,
+        journal: Journal,
+        loaded: &LoadedRuntime,
+        fingerprint: &str,
+        profile: &str,
+    ) -> Result<BacktestReleaseHold> {
         let release = read_release(&journal, fingerprint)?;
         if release_profile(&release)? != profile {
             return Err(Error::CommandConflict);
@@ -479,4 +549,57 @@ impl BacktestReleaseHold {
             .confirm_record(&name, &canonical_line(&self.release)?)?;
         self.journal.verify()
     }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_rejects_inactive_or_draining_images() {
+    let current = "a".repeat(64);
+    let previous = "b".repeat(64);
+    let manifest = json!({"runtime_generation_fingerprint":current});
+    assert_eq!(active_generation(None, &manifest), Err(Error::NotReady));
+    assert_eq!(
+        active_generation(Some(&previous), &manifest),
+        Err(Error::WrongImage)
+    );
+    assert_eq!(
+        active_generation(Some(&current), &json!({})),
+        Err(Error::Corrupt)
+    );
+    assert_eq!(
+        active_generation(Some(&current), &manifest),
+        Ok(current.as_str())
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_reports_only_pins_from_the_matching_release() {
+    let generation = "a".repeat(64);
+    let mut release = signed(
+        json!({
+            "runtime_generation_fingerprint":generation,
+            "semantic_store_id":"private",
+            "simulation":{"initial_cash":"1000"}
+        }),
+        FINGERPRINT,
+    )
+    .unwrap();
+    assert_eq!(
+        discovery_result(&generation, None).unwrap(),
+        json!({"runtime_generation_fingerprint":generation,"release_manifest_fingerprint":null})
+    );
+    assert_eq!(
+        discovery_result(&generation, Some(&release)).unwrap(),
+        json!({"runtime_generation_fingerprint":generation,"release_manifest_fingerprint":release[FINGERPRINT]})
+    );
+    assert_eq!(
+        discovery_result(&"b".repeat(64), Some(&release)),
+        Err(Error::WrongImage)
+    );
+    release["simulation"]["initial_cash"] = json!("2000");
+    assert_eq!(
+        discovery_result(&generation, Some(&release)),
+        Err(Error::Corrupt)
+    );
 }

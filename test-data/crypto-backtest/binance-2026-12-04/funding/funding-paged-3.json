@@ -1,0 +1,9 @@
+{
+  "url": "https://www.binance.com/fapi/v1/fundingRate?symbol=BTCUSDT&startTime=1796400000003&endTime=1796428860000&limit=2",
+  "method": "GET",
+  "curl_exit": 0,
+  "status": "200 127",
+  "ssl_verify_result": 0,
+  "body_sha256": "03805e6f44bbbb716e6b4affaeb52a8527a4ea088e3ed32003fd0249a60f9c61",
+  "headers_sha256": "765fa6eae7da430654dfcc5fa434563360eb1b984f100e8ae0786e7351ea8bc4"
+}

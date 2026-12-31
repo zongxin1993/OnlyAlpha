@@ -1,7 +1,7 @@
 use crate::{Components, Store, model::*};
 use onlyalpha_domain::{base::OnlyDomainModel, time::OnlyTimestamp};
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, sync::Arc};
 
 /// Immutable finalization of an explicitly declared Execution transcript.
 /// This is not market-driver exhaustion, Runtime admission or an Evidence publication.
@@ -149,6 +149,34 @@ impl TranscriptHeader {
 }
 
 impl Components {
+    // 从已验证的配置直接生成目录。完整配置仍是指纹、交易及独立复演的唯一输入。
+    pub(crate) fn transcript_scope(&self) -> Result<Cow<'_, Value>, Error> {
+        let config = self.configuration();
+        if config["schema_version"] != 3 || config.get("minute_input_pin").is_none() {
+            return Ok(Cow::Borrowed(config));
+        }
+        fn replace(record: &Value, key: &str, replacement: Value) -> Result<Value, Error> {
+            let fields = record
+                .as_object()
+                .ok_or_else(|| err("RESULT_FINITE_SCOPE"))?;
+            let mut result = fields
+                .iter()
+                .filter(|(name, _)| name.as_str() != key)
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<serde_json::Map<_, _>>();
+            result.insert(key.into(), replacement);
+            Ok(Value::Object(result))
+        }
+        let terms = &config["perpetual"];
+        let directory = onlyalpha_domain::execution_history::verified_page_reference(
+            "configuration.perpetual.source_rows",
+            &terms["source_rows"],
+        )
+        .map_err(|_| err("RESULT_FINITE_SCOPE"))?;
+        let projected = replace(terms, "source_rows", directory)?;
+        Ok(Cow::Owned(replace(config, "perpetual", projected)?))
+    }
+
     /// Caller declares the immutable input pin, exact artifact, config and complete ordered
     /// transaction-input hashes. Only the admitted Runtime driver can bind these to a Dataset
     /// and prove its market/Broker/Event drain; this library grants no such authority.
@@ -191,7 +219,7 @@ impl Components {
         )?;
         row(outcome, &["status", "reason"])?;
         if self.config["runtime_kind"] != "BACKTEST"
-            || manifest["configuration"] != hash(&self.config)
+            || manifest["configuration"] != self.configuration_fingerprint()?
         {
             return Err(err("RESULT_CONFIGURATION"));
         }
@@ -373,9 +401,10 @@ impl Components {
             } else {
                 requested
             };
-        let mut value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","scope":self.config,"manifest":manifest,
+        let mut value = json!({"schema_version":1,"semantic_version":"BACKTEST_RESULT@1","completion_scope":"EXECUTION_TRANSCRIPT","manifest":manifest,
             "run":{"status":status,"requested_outcome":outcome,"initial_time":manifest["initial_time"],"final_time":manifest["final_time"]},
             "execution":{"order_count":orders.rows().as_array().ok_or_else(||err("RESULT_ORDER_STATE"))?.len()}});
+        value["scope"] = self.transcript_scope()?.into_owned();
         value["final_account"] = account;
         value["final_positions"] = position["accounts"].clone();
         value["final_allocations"] = position["allocations"].clone();

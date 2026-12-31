@@ -721,6 +721,7 @@ fn cash_spot_replay_rejects_an_owner_without_original_valuation() {
 fn backtest_refuses_different_initial_capital_with_identical_scope() {
     let runtime = OnlyAlphaRuntime::new().unwrap();
     let cfg = config("BACKTEST");
+    assert!(std::ptr::eq(cfg.record(), cfg.clone().record()));
     let mut changed = cfg.record().clone();
     changed["initial_cash"] = json!("2000.00");
     changed["capitals"]["cluster"] = json!("2000.00");

@@ -16,11 +16,15 @@
 
 ## 公开接口
 
-[`EconomicPages`](src/execution_history/pages.rs) 按输入顺序封装 128 行一页的规范记录。`economic_page_rows` 要求调用方给出预期总行数并消费到末行，逐页核对起点、行数、编码和原文摘要。`page_reference` 从已验证的行重建引用。[`decode_page_body`](src/execution_history/codec.rs) 按调用方给定的单页上限解码，长度不符、流不完整或附带尾随数据均报错。
+[`EconomicPages`](src/execution_history/pages.rs) 按输入顺序封装 128 行一页的规范记录。`sealed_pages` 供写入方借用已封的完整页做增量计量，`finish_with_reference` 同时移交原件和按给定来源构造的目录。`economic_page_rows` 要求调用方给出预期总行数并消费到末行，逐页核对起点、行数、编码和原文摘要。`page_reference` 从已验证的行重建引用。[`decode_page_body`](src/execution_history/codec.rs) 按调用方给定的单页上限解码，长度不符、流不完整或附带尾随数据均报错。
+
+[`economic_page_range`](src/execution_history/pages.rs) 按全局半开区间解码覆盖页，校验整页后只返回区间内的行。越界或反向区间报错，空区间不读页。区间外的页仍需独立核对。生成期间 `EconomicPages::get` 按从零开始的全局行号取回已封页或待封页中的独立原件，未写入的行报错。`verified_page_reference` 核验全部页面并按给定来源生成目录，全量来源身份由调用方另行验证。
 
 [交易日历](src/calendar.rs)用市场的 [IANA 时区](src/resources/tzdata/README.md)、交易时段锚点、交易日偏移和有效日历确定交易日。跨午夜时段的交易日不能直接取 UTC 日期或本地自然日。日线按所属市场的交易时段划分，不默认在 UTC 零点切分。
 
 [`ReceiptIndex::page_views`](src/execution_history.rs) 按键序返回每页的只读成员和派生值 `C`。未变化的页可共享派生值，写入和拆页会重新初始化变动页。`CommandJournal::checkpoint_fingerprint` 借用全部原始命令，按组件指定的版本、配置和状态计算完整四字段检查点的 SHA-256，不授予恢复权限。
+
+[`execution_history::stream_digest`](src/execution_history.rs) 向调用方提供按顺序写入的字节流，成功后返回完整原文的 SHA-256 小写十六进制摘要。调用方负责字段顺序、分隔符与原件校验，写入回调返回错误时不交付摘要。
 
 `execution_history::CommandJournal` 让组件按外部已核实的配置选择连续记录或分段历史。两种存储均按局部顺序遍历，写入失败时原记录保持可读。
 
@@ -28,13 +32,15 @@
 
 [`TradeRelationMatch::verify`](src/execution_history.rs) 核对两份字符串键和完整 JSON 成交关系。只在两边仍为上次逐项匹配的同一对不可变页时复用比较结果。页边界不一致时按键序完整比较，缺项、多项或值不同均返回 `false`。此对象只随候选保留，不能作为恢复凭据。
 
-[`execution_history::ExecutionHistory`](src/execution_history.rs) 保存有限执行中单个组件经核验的有序记录。`new` 绑定所属组件及含作用域的原配置，`try_push` 先检查序号、版本、编码和累计字节。`get` 与 `iter` 查回原件，`segments` 导出按原顺序连接的段供所有者重放核对。第 1 版在 64 条或 1 MiB 原件处切段，超出段目标的合法单件独占一段。`record_digest` 按原紧凑编码增量计算摘要，`digest_hex` 将已有摘要的每个字节展开成两位小写十六进制并保留前导零，`checkpoint_limits` 只接收实际已持有的原件长度。封存段只读共享，切段不释放业务责任。`HistoryError` 区分顺序或计量溢出、记录错误和分配失败。组件仍负责核对单件、外部因果、最终封套及恢复时的累计解码预算。
+[`execution_history::ExecutionHistory`](src/execution_history.rs) 保存有限执行中单个组件经核验的有序记录。`new` 绑定所属组件及含作用域的原配置，`try_push` 先检查序号、版本、编码和累计字节。`get` 与 `iter` 查回原件，`segments` 导出按原顺序连接的段供所有者重放核对。第 1 版在 64 条或 1 MiB 原件处切段，超出段目标的合法单件独占一段。`record_digest` 按原紧凑编码增量计算摘要，`record_object_digest` 按有序字段借用原值计算对象摘要，`stream_digest` 对写入的有序字节求摘要并原样传回写入错误，`digest_hex` 将已有摘要的每个字节展开成两位小写十六进制并保留前导零，`checkpoint_limits` 只接收实际已持有的原件长度。封存段只读共享，切段不释放业务责任。`HistoryError` 区分顺序或计量溢出、记录错误和分配失败。组件仍负责核对单件、外部因果、最终封套及恢复时的累计解码预算。
 
 `OnlyStaticLimitRules::read_compiled_policy` 从同一市场编译正文提取限价规则、经济参数、编译时点和 UTC 日历属性。正文采用紧凑 UTF-8、包含整数 `compiled_policy_version: 2`，并通过原字节 SHA-256 校验。共用入口限制正文为 1 MiB，规则编译者可复用 `market_rules` 的版本和编解码预算常量。`normalize_economics` 对实际配置的同一投影做规范化比较。投影覆盖标的、产品身份、合约类型、账户模式、结算币、乘数、完整保证金曲线和 Funding schedule，保留原 schedule 语义版本。
 
 [`market_rules::OnlyStaticLimitRules`](src/market_rules.rs) 从市场编译生产者的原正文及原策略指纹推导完整静态约束，保留公共与账户覆盖交集、编译时点和完整内容身份，针对实际价格、数量与经济时点验证。[`market_source::OnlyMarketSourceCut`](src/market_source.rs) 读取运行配置绑定摘要的冻结原始切片，校验有界原文、规范事实和唯一身份。`read_record` 由已经持有记录的调用方使用，仍须提供实际来源绑定的摘要。`contains_same_row` 核对两条不同事实的完整内容及其在冻结切片中的原行归属。编译规则的 `read_compiled_policy` 从同一份原始正文提取限价规则、经济条款和日历属性。
 
 [`OnlyMarketSourceCut::read_replay_record`](src/market_source.rs) 接收已解码的回测来源数组和独立固定的全量摘要。每 1,440 行检查 32 MiB 字节预算，按整份规范编码核对原始摘要，跨页核对事实身份和资金费配对。原始字节和单件读者继续使用 `read` 与 `read_record`。
+
+[`OnlyMarketSourceCut::read_minute_pages`](src/market_source.rs) 用于已冻结的分钟模型。输入为 `EconomicPages`、展开后的全量摘要、资金费报告窗口及调用方的逐行作用域检查。按 MARK、INDEX、资金费原始配对顺序核对身份、时间、原文及跨页唯一性。单行检查不能证明全窗有效。普通参考价只留身份与正文摘要，`minute_reference_count` 返回已核实的两路普通行总数。读取时从原页按序取回正文并用 `contains` 核对。分钟切片的 `fact` 只返回常驻的资金费及同源结算 MARK，普通行不适用全量 `reference_observations`。其他切片沿用原有完整查询。
 
 [`funding::FundingTiming`](src/funding.rs) 表达受控回放的名义结算槽、精确毫秒、仓位截点、原始纳秒观察时刻和规则版本。切片核对同一原行中的 MARK、费率及向未来投影的微秒时刻。`nominal_funding_slot` 核对冻结日程及版本，`FundingCutoff` 用完整原成交摘要判定截点同毫秒的先后。正式历史使用仍需要相应的交易所证据。
 
@@ -44,7 +50,7 @@
 
 numeric / value / base 提供精确数值和金融值；identifiers / enums / errors 定义身份与错误；time / ranges / calendar 处理时间和区间；instrument / catalog / venue / market 表达标的及行情；account / trading / market_rules / fee / execution 提供对应领域记录。公开路径见下方导出清单。
 
-[`OnlyDecimal::to_bounded_plain_string`](src/numeric.rs) 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
+[`OnlyDecimal::as_big_decimal`](src/numeric.rs) 为计算借用保留原系数和小数位的数值。该数值无法区分正负零，原件身份和交换文本仍使用 `OnlyDecimal`。`OnlyDecimal::to_bounded_plain_string` 按调用方给出的精度和小数位上限生成规范十进制文本，去掉无意义的小数尾零，将负零表示为 `0`。超界时返回 `None`。
 
 [`only_sqrt`](src/numeric.rs) 对非负十进制数开平方，按 28 位有效数字和半偶规则舍入。正负零返回规范零，负数返回领域错误。[`only_divide_rounded`](src/numeric.rs) 为需要固定工作精度的计算限制除法结果为最多 28 位有效数字，包括有限小数商。`only_divide` 仍精确保留有限小数商。两种除法都拒绝零除数。
 

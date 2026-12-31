@@ -247,10 +247,9 @@ fn execution(
     trace.finalize().into()
 }
 
-fn funding(inputs: &[Value], references: &Value, flows: &Value, benchmark: &Value) {
+fn funding(inputs: &[Value], slots: &[Value], flows: &Value, benchmark: &Value) {
     let holding = benchmark["funding"]["slots"].as_array().unwrap();
     assert_eq!(holding.len(), 3);
-    let slots = references["FUNDING"].as_array().unwrap();
     assert_eq!(slots.len(), 3);
     assert_eq!(flows.as_object().unwrap().len(), 3);
     let mut posted = inputs.iter().filter(|e| e["op"] == "FUNDING");
@@ -314,7 +313,8 @@ fn funding(inputs: &[Value], references: &Value, flows: &Value, benchmark: &Valu
     assert!(posted.next().is_none());
 }
 
-fn reference_prices(inputs: &[Value], kind: &str, csv: &str, checksum: &str) {
+fn reference_prices(inputs: &[Value], references: &[Value], kind: &str, csv: &str, checksum: &str) {
+    assert_eq!(references.len(), 1440);
     assert_eq!(sha256(csv.as_bytes()), checksum);
     let mut originals = csv.lines().skip(1);
     let mut observed = inputs.iter().filter(|e| e["op"] == kind);
@@ -325,6 +325,7 @@ fn reference_prices(inputs: &[Value], kind: &str, csv: &str, checksum: &str) {
             at(minute - 1)
         );
         let event = observed.next().unwrap();
+        assert_eq!(event["payload"]["fact"], references[minute - 1]["facts"][0]);
         assert_eq!(event["time"], at(minute));
         assert_eq!(
             number(string(&event["payload"]["fact"]["value"]["value"])),
@@ -468,6 +469,21 @@ fn accounts(
     trace.finalize().into()
 }
 
+fn check_directory(directory: &Value, source: &str, rows: &[&Value]) {
+    assert_eq!(directory.as_object().unwrap().len(), 4);
+    assert_eq!(directory["schema_version"], 2);
+    assert_eq!(directory["source"], source);
+    assert_eq!(directory["count"], rows.len());
+    let pages = directory["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), rows.len().div_ceil(128));
+    for (i, (page, items)) in pages.iter().zip(rows.chunks(128)).enumerate() {
+        assert_eq!(
+            page,
+            &json!({"first":i*128,"count":items.len(),"sha256":sha256(&compact_array(items))})
+        );
+    }
+}
+
 pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> Economics {
     let perpetual = stats["market"] == "BINANCE_USDM";
     let input = &record["body"]["input"];
@@ -515,7 +531,20 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
     let result = record_fields(publication.member("economic_result").unwrap(), 32).unwrap();
     let mut events = parse(facts["inputs"]);
     let mut timeline = parse(result["account_equity_timeline"]);
-    if !perpetual {
+    if perpetual {
+        let economic = parse(result["facts"]);
+        let count = usize::try_from(events["count"].as_u64().unwrap()).unwrap();
+        let rows = unpack(&economic["pages"], count)
+            .iter_mut()
+            .map(|f| f["input"].take())
+            .collect::<Vec<_>>();
+        check_directory(
+            &events,
+            "economic_result.facts.input",
+            &rows.iter().collect::<Vec<_>>(),
+        );
+        events = Value::Array(rows);
+    } else {
         let execution = parse(result["execution"]);
         let expected = execution["transaction_count"].as_u64().unwrap() as usize;
         for (record, count) in [(&mut events, expected), (&mut timeline, 1441)] {
@@ -527,24 +556,61 @@ pub(super) fn check(publication: &Published, record: &Value, stats: &Value) -> E
     let inputs = events.as_array().unwrap();
     let flows = parse(facts["funding"]);
     let curve = publication.member("close_curve").unwrap();
-    let parsed_curve = parse(curve);
+    let mut parsed_curve = parse(curve);
     if perpetual {
+        // 按实库整日的独立长度和页原文还原三组值，继续逐笔对照账户与官方 MARK。
+        for (path, count) in [
+            ("/rows", 1440),
+            ("/equity_points", timeline.as_array().unwrap().len()),
+            ("/benchmark/margin/maintenance", 1440),
+        ] {
+            let record = parsed_curve.pointer_mut(path).unwrap();
+            assert_eq!(record.as_object().unwrap().len(), 3);
+            assert_eq!(record["schema_version"], 2);
+            assert_eq!(record["count"], count);
+            assert_eq!(
+                record["pages"].as_array().unwrap().len(),
+                count.div_ceil(128)
+            );
+            *record = Value::Array(unpack(&record["pages"], count));
+        }
         assert_eq!(proof["configuration"]["perpetual"]["margin_mode"], "CROSS");
+        // 单日固定 1440 个 MARK、1440 个 INDEX 和 3 个结算槽，跨角色不重置页号。
+        let reference = &input["minute"]["references"];
+        assert_eq!(reference.as_object().unwrap().len(), 3);
+        assert_eq!(reference["schema_version"], 2);
+        assert_eq!(reference["count"], 2883);
+        assert_eq!(reference["pages"].as_array().unwrap().len(), 23);
+        let originals = unpack(&reference["pages"], 2883);
+        let source_rows = originals.iter().collect::<Vec<_>>();
+        check_directory(
+            &proof["configuration"]["perpetual"]["source_rows"],
+            "input.minute.references.MARK+INDEX+FUNDING",
+            &source_rows,
+        );
+        let scope = parse(result["scope"]);
+        check_directory(
+            &scope["perpetual"]["source_rows"],
+            "configuration.perpetual.source_rows",
+            &source_rows,
+        );
         reference_prices(
             inputs,
+            &originals[..1440],
             "MARK",
             MARK,
             "eff6e9110d36016800c32375181ad6f31582d6e66eeff32aa72b39a28dc827c2",
         );
         reference_prices(
             inputs,
+            &originals[1440..2880],
             "INDEX",
             INDEX,
             "bd4060926dfed98c7d947dee4839371b81f566752b7cdea047c7f4f14f976d86",
         );
         funding(
             inputs,
-            &input["minute"]["references"],
+            &originals[2880..],
             &flows,
             &parsed_curve["benchmark"],
         );

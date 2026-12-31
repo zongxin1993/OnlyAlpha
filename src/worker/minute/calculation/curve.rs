@@ -4,25 +4,136 @@ use super::{
 };
 use bigdecimal::{BigDecimal as Decimal, RoundingMode};
 use onlyalpha_domain::{
-    base::OnlyDomainModel, funding::FundingTiming, market::OnlyReferencePriceFact,
-    time::OnlyTimestamp, trading::OnlyReferencePriceKind,
+    base::OnlyDomainModel,
+    execution_history::{EconomicPages, economic_page_rows},
+    funding::FundingTiming,
+    market::OnlyReferencePriceFact,
+    time::OnlyTimestamp,
+    trading::OnlyReferencePriceKind,
 };
 use onlyalpha_json::{Value, json};
+use std::borrow::Cow;
 
 const INTERVAL: i64 = 480 * MINUTE;
 
+fn check_price(row: &Value, kind: OnlyReferencePriceKind, at: i64, version: &str) -> Result<()> {
+    let [record] = array(row, "facts")? else {
+        return Err("MINUTE_REFERENCE".into());
+    };
+    let fact = checked(OnlyReferencePriceFact::from_record(record))?;
+    require(
+        *fact.kind() == kind
+            && fact.ts_event() == fact.ts_init()
+            && record["data_version"] == version
+            && record["source"] == SOURCE
+            && record["revision"] == 0
+            && row.get("funding_timing").is_none()
+            && OnlyTimestamp::from_datetime(*fact.ts_event()) == timestamp(at),
+        "MINUTE_REFERENCE_SCOPE",
+    )?;
+    Ok(())
+}
+
+fn check_slot(row: &Value, expected: i64, end: i64, version: &str) -> Result<()> {
+    let [mark, rate] = array(row, "facts")? else {
+        return Err("MINUTE_FUNDING_PAIR".into());
+    };
+    let timing = checked(FundingTiming::from_record(&row["funding_timing"]))?;
+    require(
+        expected<end && timing.slot_ns()==expected as u64 && timing.rule_version()==TIMING
+            && timing.exact_ns()==timing.observed_ns() && row["funding_timing"]["cutoff_ns"]==timing.exact_ns()
+            // 同一页中的行身份还绑定整页摘要和行号。原始行字节由 OnlyMarketSourceCut 单独核对。
+            && mark["ts_event"]==rate["funding_time"] && text(mark,"source_record_hash")?==text(rate,"source_record_hash")?
+            && [mark,rate].iter().all(|r|r["data_version"]==version && r["source"]==SOURCE),
+        "MINUTE_FUNDING_SCOPE",
+    )?;
+    Ok(())
+}
+
+// 按配置中原有的全局行序核验。端口交付的三路输入在这里封为同一套执行页。
 pub(super) fn reference_rows(
+    mut references: Value,
+    start: i64,
+    end: i64,
+) -> Result<(Value, String, String)> {
+    use onlyalpha_domain::execution_history::digest_hex;
+    use sha2::{Digest, Sha256};
+    let count = checked(usize::try_from((end - start) / MINUTE))?;
+    require(count > 0, "MINUTE_REFERENCE_COUNT")?;
+    let mut expected = start + (INTERVAL - start % INTERVAL) % INTERVAL;
+    let slots = if expected < end {
+        checked(usize::try_from(1 + (end - expected - 1) / INTERVAL))?
+    } else {
+        0
+    };
+    let total = count
+        .checked_mul(2)
+        .and_then(|n| n.checked_add(slots))
+        .ok_or("MINUTE_REFERENCE_COUNT")?;
+    let pages = if references.get("MARK").is_some() {
+        require(
+            references.as_object().is_some_and(|r| r.len() == 3),
+            "MINUTE_ROLES",
+        )?;
+        let mut builder = EconomicPages::default();
+        for (key, n) in [("MARK", count), ("INDEX", count), ("FUNDING", slots)] {
+            let Value::Array(rows) = references[key].take() else {
+                return Err("MINUTE_ROLES".into());
+            };
+            require(rows.len() == n, "MINUTE_REFERENCE_COUNT")?;
+            for row in rows {
+                builder.push(row);
+            }
+        }
+        builder.finish()
+    } else {
+        references
+    };
+    let mut digest = Sha256::new();
+    let mut version = String::new();
+    digest.update(b"[");
+    for (i, row) in checked(economic_page_rows(&pages, total))?.enumerate() {
+        let row = checked(row)?;
+        if i == 0 {
+            version = text(&row["facts"][0], "data_version")?.to_owned();
+        } else {
+            digest.update(b",");
+        }
+        if i < 2 * count {
+            let kind = if i < count {
+                OnlyReferencePriceKind::Mark
+            } else {
+                OnlyReferencePriceKind::Index
+            };
+            check_price(
+                &row,
+                kind,
+                start + ((i % count) as i64 + 1) * MINUTE,
+                &version,
+            )?;
+        } else {
+            check_slot(&row, expected, end, &version)?;
+            expected += INTERVAL;
+        }
+        digest.update(onlyalpha_json::compact_bytes(&row));
+    }
+    require(expected >= end, "MINUTE_FUNDING_INCOMPLETE")?;
+    digest.update(b"]");
+    Ok((pages, version, digest_hex(&digest.finalize())))
+}
+
+#[cfg(test)]
+pub(super) fn check_references(
     references: &Value,
     start: i64,
     end: i64,
     version: &str,
-) -> Result<Value> {
+) -> Result<()> {
     require(
         references.as_object().is_some_and(|r| r.len() == 3),
         "MINUTE_ROLES",
     )?;
     let count = checked(usize::try_from((end - start) / MINUTE))?;
-    let mut rows = Vec::with_capacity(count * 2 + 3);
     for (role, kind) in [
         ("MARK", OnlyReferencePriceKind::Mark),
         ("INDEX", OnlyReferencePriceKind::Index),
@@ -30,44 +141,16 @@ pub(super) fn reference_rows(
         let prices = array(references, role)?;
         require(prices.len() == count, "MINUTE_REFERENCE_COUNT")?;
         for (i, row) in prices.iter().enumerate() {
-            let [record] = array(row, "facts")? else {
-                return Err("MINUTE_REFERENCE".into());
-            };
-            let fact = checked(OnlyReferencePriceFact::from_record(record))?;
-            require(
-                *fact.kind() == kind
-                    && fact.ts_event() == fact.ts_init()
-                    && record["data_version"] == version
-                    && record["source"] == SOURCE
-                    && record["revision"] == 0
-                    && row.get("funding_timing").is_none()
-                    && OnlyTimestamp::from_datetime(*fact.ts_event())
-                        == timestamp(start + (i as i64 + 1) * MINUTE),
-                "MINUTE_REFERENCE_SCOPE",
-            )?;
-            rows.push(row.clone());
+            check_price(row, kind, start + (i as i64 + 1) * MINUTE, version)?;
         }
     }
     let slots = array(references, "FUNDING")?;
     let mut expected = start + (INTERVAL - start % INTERVAL) % INTERVAL;
     for row in slots {
-        let [mark, rate] = array(row, "facts")? else {
-            return Err("MINUTE_FUNDING_PAIR".into());
-        };
-        let timing = checked(FundingTiming::from_record(&row["funding_timing"]))?;
-        require(
-            expected<end && timing.slot_ns()==expected as u64 && timing.rule_version()==TIMING
-            && timing.exact_ns()==timing.observed_ns() && row["funding_timing"]["cutoff_ns"]==timing.exact_ns()
-            // 同一页中的行身份还绑定整页摘要和行号。原始行字节由 OnlyMarketSourceCut 单独核对。
-            && mark["ts_event"]==rate["funding_time"] && text(mark,"source_record_hash")?==text(rate,"source_record_hash")?
-            && [mark,rate].iter().all(|r|r["data_version"]==version && r["source"]==SOURCE),
-            "MINUTE_FUNDING_SCOPE",
-        )?;
-        rows.push(row.clone());
+        check_slot(row, expected, end, version)?;
         expected += INTERVAL;
     }
-    require(expected >= end, "MINUTE_FUNDING_INCOMPLETE")?;
-    Ok(Value::Array(rows))
+    require(expected >= end, "MINUTE_FUNDING_INCOMPLETE")
 }
 
 fn decimal(record: &Value, field: &str) -> Result<Decimal> {
@@ -82,18 +165,87 @@ fn decimal(record: &Value, field: &str) -> Result<Decimal> {
     checked(raw.parse())
 }
 
+// 资金费领域原件在调整指数小于 -6 时使用科学计数法，例如 0.00000060 为 6.0E-7。
+// 只对费率读取该规范表示，沿用 Execution 的精度边界，禁止无界指数参与金额计算。
+fn funding_rate(record: &Value) -> Result<Decimal> {
+    let raw = text(record, "rate")?;
+    require(raw.len() <= 96, "MINUTE_DECIMAL")?;
+    let domain = checked(raw.parse::<super::OnlyDecimal>())?;
+    require(domain.to_string() == raw, "MINUTE_DECIMAL")?;
+    let value = checked(raw.parse::<Decimal>())?;
+    let (_, scale) = value.as_bigint_and_exponent();
+    require((-64..=18).contains(&scale), "MINUTE_DECIMAL")?;
+    Ok(value)
+}
+
+#[test]
+fn canonical_small_funding_rates_keep_sign_scale_and_half_even_rounding() {
+    for (raw, canonical, cash) in [
+        ("0.00000060", "6.0E-7", "-0.00007659"),
+        ("-0.00000060", "-6.0E-7", "0.00007659"),
+        ("0.00000000", "0E-8", "0.00000000"),
+        ("0.00000100", "0.00000100", "-0.00012765"),
+    ] {
+        let encoded = raw.parse::<super::OnlyDecimal>().unwrap().to_string();
+        assert_eq!(encoded, canonical);
+        let rate = funding_rate(&json!({"rate":encoded})).unwrap();
+        assert_eq!(rate, raw.parse::<Decimal>().unwrap());
+        let units = "-0.002".parse::<Decimal>().unwrap();
+        let mark = "63823.90000000".parse::<Decimal>().unwrap();
+        assert_eq!(amount(units * mark * rate), cash);
+    }
+    for invalid in [
+        "1E-19",
+        "1E+65",
+        "6.0e-7",
+        "6.0E-07",
+        "0.00000060",
+        "NaN",
+        "6E-",
+    ] {
+        assert!(funding_rate(&json!({"rate":invalid})).is_err(), "{invalid}");
+    }
+    assert!(decimal(&json!({"value":"6.0E-7"}), "value").is_err());
+}
+
 fn quantize(v: Decimal) -> Decimal {
     v.with_scale_round(8, RoundingMode::HalfEven)
 }
 
+// 已按 MARK、INDEX、FUNDING 顺序核定数量与时轴，只从本次会话绑定的同一份原件取值。
+fn prices<'a>(run: &'a Run<'_>, funding: bool) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
+    let n = run.replay.len();
+    let pages = &run.configuration.record()["perpetual"]["source_rows"];
+    let count = checked(usize::try_from(number(pages, "count")?))?;
+    let range = if funding {
+        n.checked_mul(2).ok_or("MINUTE_GRID")?..count
+    } else {
+        0..n
+    };
+    Ok(
+        checked(onlyalpha_domain::execution_history::economic_page_range(
+            pages, count, range,
+        ))?
+        .map(checked),
+    )
+}
+
 // 原成交时间决定截点仓位。分钟模型禁止用同毫秒的未排序成交猜测先后。
-pub(super) fn check_funding(run: &Run<'_>, facts: &Value, result: &Value) -> Result<()> {
-    let slots = array(&run.input["references"], "FUNDING")?;
+pub(super) fn check_funding(
+    run: &Run<'_>,
+    facts: &Value,
+    result: &Value,
+    inputs: &[&Value],
+) -> Result<()> {
+    let slots = prices(run, true)?;
     let funding = facts["funding"]
         .as_object()
         .ok_or("MINUTE_FUNDING_EVIDENCE")?;
-    require(funding.len() == slots.len(), "MINUTE_FUNDING_COUNT")?;
-    let inputs = array(facts, "inputs")?;
+    let mut seen = 0;
+    let orders = inputs
+        .iter()
+        .filter(|e| e.get("op").is_some_and(|op| op == "ADMIT"))
+        .collect::<Vec<_>>();
     let config = run.configuration.record();
     let terms = &config["perpetual"];
     // 资金费金额独立核算，流水身份取自已复核的账户原命令，按入账顺序逐笔对齐。
@@ -101,6 +253,8 @@ pub(super) fn check_funding(run: &Run<'_>, facts: &Value, result: &Value) -> Res
         .iter()
         .filter(|c| c["op"] == "ECONOMIC" && c["payload"]["kind"] == "FUNDING");
     for row in slots {
+        let row = row?;
+        seen += 1;
         let mark = &row["facts"][0];
         let rate = &row["facts"][1];
         let at = number(&row["funding_timing"], "cutoff_ns")?;
@@ -111,9 +265,9 @@ pub(super) fn check_funding(run: &Run<'_>, facts: &Value, result: &Value) -> Res
             let ms = number(&fill["ts_event"], "unix_nanos")? / 1_000_000;
             require(ms != at / 1_000_000, "MINUTE_AMBIGUOUS_CUTOFF")?;
             if ms < at / 1_000_000 {
-                let order = inputs
+                let order = orders
                     .iter()
-                    .find(|e| e["op"] == "ADMIT" && e["payload"]["order"] == payload["order"])
+                    .find(|e| e["payload"]["order"] == payload["order"])
                     .ok_or("MINUTE_TRADE_ORDER")?;
                 let quantity = decimal(&fill["quantity"], "value")?;
                 position += match text(&order["payload"]["request"], "side")? {
@@ -127,7 +281,7 @@ pub(super) fn check_funding(run: &Run<'_>, facts: &Value, result: &Value) -> Res
             -position
                 * decimal(&run.model["policy"], "contract_multiplier")?
                 * decimal(&mark["value"], "value")?
-                * decimal(rate, "rate")?,
+                * funding_rate(rate)?,
         );
         let entry = funding
             .get(text(rate, "fact_id")?)
@@ -152,6 +306,7 @@ pub(super) fn check_funding(run: &Run<'_>, facts: &Value, result: &Value) -> Res
             "MINUTE_FUNDING_POSTING",
         )?;
     }
+    require(funding.len() == seen, "MINUTE_FUNDING_COUNT")?;
     require(commands.next().is_none(), "MINUTE_FUNDING_COMMAND")
 }
 fn amount(v: Decimal) -> String {
@@ -176,150 +331,151 @@ fn margin(policy: &Value, notional: &Decimal, initial: bool) -> Result<String> {
     ))
 }
 
-fn benchmark(run: &Run<'_>, facts: &Value) -> Result<Value> {
-    let m = run.model;
-    let policy = &m["policy"];
-    let reference = &run.input["references"];
-    let bars = run.replay.inputs().records();
-    let open = bars.first().ok_or("MINUTE_GRID")?.bar().open().to_record();
-    let first = decimal(&open, "value")?;
-    let qty = decimal(m, "quantity")?;
-    let units = &qty * decimal(policy, "contract_multiplier")?;
-    let principal = &first * &units;
-    let fee = quantize(&principal * decimal(m, "fee_rate")?);
-    let cash = decimal(m, "initial_cash")? - &fee;
-    let start = number(run.input, "start_ns")?;
-    let mut result = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":m["quantity"],"entry_price":open["value"],
-        "entry_ns":start,"opening_fee":amount(fee),"initial_cash":m["initial_cash"],"currency":"USDT"});
-    if run.policy.is_some() {
-        let close = &bars[bars.len() - 1].bar().close().to_record();
-        let cash = cash - principal;
-        result["final_cash"] = json!(amount(cash.clone()));
-        result["final_equity"] = json!(amount(cash + decimal(close, "value")? * &units));
-        result["valuation_price"] = close["value"].clone();
-        result["valuation_kind"] = json!("CLOSE");
-        result["funding"] = json!("NOT_APPLICABLE");
-        result["margin"] = json!("NOT_APPLICABLE");
-        return Ok(result);
-    }
-    let mut collateral = Vec::with_capacity(bars.len());
-    let mut last = None;
-    for (i, row) in array(reference, "MARK")?.iter().enumerate() {
-        let mark = &row["facts"][0]["value"];
-        let price = decimal(mark, "value")?;
-        let maintenance = margin(policy, &(&price * &units), false)?;
-        collateral.push(
-            json!({"timestamp_ns":start+(i as i64+1)*MINUTE,"maintenance_required":maintenance}),
-        );
-        last = Some((price, mark["value"].clone()));
-    }
-    let (price, last_mark) = last.ok_or("MINUTE_NO_MARK")?;
-    result["margin"] =
-        json!({"occupied_margin":margin(policy,&principal,true)?,"maintenance":collateral});
-    let mut funding = Decimal::from(0);
-    let mut events = Vec::new();
-    let mut postings = array(facts, "inputs")?
-        .iter()
-        .filter(|e| e["op"] == "FUNDING");
-    for row in array(reference, "FUNDING")? {
-        let timing = &row["funding_timing"];
-        let mark = &row["facts"][0];
-        let rate = &row["facts"][1];
-        let posting = postings.next().ok_or("MINUTE_NO_POSTING")?;
-        let application = number(posting, "time")?;
-        require(
-            posting["payload"]["fact"] == *rate
-                && posting["payload"]["mark_fact"] == *mark
-                && application == number(timing, "slot_ns")? + MINUTE,
-            "MINUTE_POSTING",
-        )?;
-        let position = if number(timing, "slot_ns")? == start {
-            Decimal::from(0)
-        } else {
-            qty.clone()
-        };
-        let flow = quantize(
-            -&position
-                * decimal(policy, "contract_multiplier")?
-                * decimal(&mark["value"], "value")?
-                * decimal(rate, "rate")?,
-        );
-        funding += &flow;
-        events.push(json!({"slot_ns":timing["slot_ns"],"exact_ns":timing["exact_ns"],"cutoff_ns":timing["cutoff_ns"],
-            "observed_ns":timing["observed_ns"],"application_ns":application,"quantity":position.normalized().to_plain_string(),
-            "source_fact":rate["fact_id"],"mark":mark["value"]["value"],"rate":rate["rate"],"amount":amount(flow)}));
-    }
-    require(postings.next().is_none(), "MINUTE_EXTRA_POSTING")?;
-    let cash = cash + &funding;
-    let unrealized = quantize((price - first) * units);
-    result["valuation_kind"] = json!("MARK");
-    result["valuation_price"] = last_mark;
-    result["funding"] = json!({"slots":events,"net":amount(funding)});
-    result["unrealized"] = json!(amount(unrealized.clone()));
-    result["final_cash"] = json!(amount(cash.clone()));
-    result["final_equity"] = json!(amount(cash + unrealized));
-    Ok(result)
+pub(super) mod benchmark;
+
+const CURVE_ERROR: &str = "MINUTE_RETAINED_CURVE";
+
+fn paged(run: &Run<'_>) -> bool {
+    run.policy.is_none() && !run.probe
 }
 
-pub(super) fn close_curve(run: &Run<'_>, facts: &Value, points: Vec<Value>) -> Result<Value> {
-    let mut rows = Vec::with_capacity(run.replay.inputs().records().len());
-    let inputs = array(facts, "inputs")?.iter().collect::<Vec<_>>();
-    visit_curve(run, &inputs, &points, |_, row| {
+enum CurveRows {
+    Paged(EconomicPages),
+    Flat(Vec<Value>),
+}
+
+impl CurveRows {
+    fn new(run: &Run<'_>) -> Self {
+        if paged(run) {
+            Self::Paged(EconomicPages::default())
+        } else {
+            Self::Flat(Vec::new())
+        }
+    }
+
+    fn push(&mut self, row: Value) {
+        match self {
+            Self::Paged(pages) => pages.push(row),
+            Self::Flat(rows) => rows.push(row),
+        }
+    }
+
+    fn finish(self) -> Value {
+        match self {
+            Self::Paged(pages) => pages.finish(),
+            Self::Flat(rows) => Value::Array(rows),
+        }
+    }
+}
+
+// 读取格式由已复核的执行边界决定，不能以原件自报的形状选择解码器。
+type Rows<'a> = Box<dyn Iterator<Item = Result<Cow<'a, Value>>> + 'a>;
+
+fn read_rows(record: &Value, paged: bool, count: usize) -> Result<Rows<'_>> {
+    if paged {
+        let rows = checked(economic_page_rows(record, count))?;
+        Ok(Box::new(rows.map(|row| checked(row).map(Cow::Owned))))
+    } else {
+        let rows = record.as_array().ok_or(CURVE_ERROR)?;
+        require(rows.len() == count, CURVE_ERROR)?;
+        Ok(Box::new(rows.iter().map(|row| Ok(Cow::Borrowed(row)))))
+    }
+}
+
+fn check_row(rows: &mut Rows<'_>, expected: &Value) -> Result<()> {
+    require(
+        rows.next().transpose()?.as_deref() == Some(expected),
+        CURVE_ERROR,
+    )
+}
+
+#[test]
+fn curve_checks_shape_and_contents_through_the_last_partial_page() {
+    let flat = (0..129).map(Value::from).collect::<Vec<_>>();
+    let mut pages = EconomicPages::encode(flat.clone());
+    assert!(read_rows(&Value::Array(flat.clone()), true, 129).is_err());
+    assert!(read_rows(&pages, false, 129).is_err());
+    assert!(read_rows(&pages, true, 128).is_err());
+    let verify = |record: &Value| -> Result<()> {
+        let mut rows = read_rows(record, true, flat.len())?;
+        for point in &flat {
+            check_row(&mut rows, point)?;
+        }
+        require(rows.next().is_none(), CURVE_ERROR)
+    };
+    verify(&pages).unwrap();
+    // 同样的页数和长度，末行改值后重算的有效页也不能替代经济原件。
+    let altered = EconomicPages::encode((0..128).chain([127]).map(Value::from));
+    assert!(verify(&altered).is_err());
+    pages["pages"][1]["first"] = json!(127);
+    assert!(verify(&pages).is_err());
+}
+
+pub(super) fn close_curve(run: &Run<'_>, inputs: &[&Value], points: Vec<Value>) -> Result<Value> {
+    let mut rows = CurveRows::new(run);
+    visit_curve(run, inputs, &points, |row| {
         rows.push(row);
         Ok(())
     })?;
     let mut curve = json!({});
-    curve["benchmark"] = benchmark(run, facts)?;
-    curve["equity_points"] = Value::Array(points);
-    curve["rows"] = Value::Array(rows);
+    curve["rows"] = rows.finish();
+    curve["equity_points"] = if paged(run) {
+        EconomicPages::encode(points)
+    } else {
+        Value::Array(points)
+    };
+    curve["benchmark"] = benchmark::generate(run, inputs)?;
     Ok(curve)
 }
 
 pub(super) fn check_curve(
     run: &Run<'_>,
-    facts: &Value,
     points: &[Value],
     curve: &Value,
     inputs: &[&Value],
 ) -> Result<()> {
-    let rows = array(curve, "rows")?;
-    require(
-        curve.as_object().map(|o| o.len()) == Some(3)
-            && rows.len() == run.replay.inputs().records().len()
-            && array(curve, "equity_points")? == points
-            && curve["benchmark"] == benchmark(run, facts)?,
-        "MINUTE_RETAINED_CURVE",
-    )?;
-    visit_curve(run, inputs, points, |i, row| {
-        require(rows[i] == row, "MINUTE_RETAINED_CURVE")
-    })
+    require(curve.as_object().map(|o| o.len()) == Some(3), CURVE_ERROR)?;
+    let mut equity = read_rows(&curve["equity_points"], paged(run), points.len())?;
+    for point in points {
+        check_row(&mut equity, point)?;
+    }
+    require(equity.next().is_none(), CURVE_ERROR)?;
+    benchmark::check(run, inputs, &curve["benchmark"])?;
+    let mut rows = read_rows(&curve["rows"], paged(run), run.replay.len())?;
+    visit_curve(run, inputs, points, |row| check_row(&mut rows, &row))?;
+    require(rows.next().is_none(), CURVE_ERROR)
 }
 
 fn visit_curve(
     run: &Run<'_>,
     inputs: &[&Value],
     points: &[Value],
-    mut visit: impl FnMut(usize, Value) -> Result<()>,
+    mut visit: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let start = number(run.input, "start_ns")?;
+    // 普通 MARK 和 INDEX 已按原件核对，计算权益的执行前缀只保留其时刻。
+    let event_time = |input: &Value| {
+        if paged(run) && input.is_number() {
+            input.as_i64().ok_or_else(|| "MINUTE_ORDER".to_owned())
+        } else {
+            number(input, "time")
+        }
+    };
     let mut last = start;
     for input in inputs {
-        let at = number(input, "time")?;
+        let at = event_time(input)?;
         require(at >= last && at <= run.terminal_at, "MINUTE_ORDER")?;
         last = at;
     }
     let mut cursor = 0;
-    for i in 1..=run.replay.inputs().records().len() {
+    for i in 1..=run.replay.len() {
         let at = start + i as i64 * MINUTE;
         while let Some(next) = points.get(cursor + 1) {
             let prefix = checked(usize::try_from(number(next, "execution_prefix")?))?;
             let time = if prefix == 0 {
                 start
             } else {
-                number(
-                    inputs.get(prefix - 1).ok_or("MINUTE_EQUITY_PREFIX")?,
-                    "time",
-                )?
+                event_time(inputs.get(prefix - 1).ok_or("MINUTE_EQUITY_PREFIX")?)?
             };
             if time > at {
                 break;
@@ -328,7 +484,7 @@ fn visit_curve(
         }
         let mut row = points.get(cursor).ok_or("MINUTE_EQUITY")?.clone();
         row["timestamp_ns"] = json!(at);
-        visit(i - 1, row)?;
+        visit(row)?;
     }
     Ok(())
 }

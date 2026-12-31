@@ -2,7 +2,7 @@
 //! permission, or caller-provided completeness token enters this boundary.
 use crate::{VirtualBroker, plan::err};
 use onlyalpha_broker::source::{
-    SourceHistory, SourceStep, SourceTimeline, source_fact_link, source_step_digest,
+    SourceBar, SourceHistory, SourceStep, SourceTimeline, source_fact_link, source_step_digest,
 };
 use onlyalpha_broker::source_recovery::FiniteApplicationOrder;
 use onlyalpha_broker::*;
@@ -19,13 +19,22 @@ pub(super) fn charged_source_bytes(
     record: &Value,
     next_open: bool,
 ) -> Result<usize, Error> {
+    charge(used, onlyalpha_json::compact_len(record), next_open)
+}
+
+fn charge(used: usize, size: usize, next_open: bool) -> Result<usize, Error> {
     let next = used
-        .checked_add(onlyalpha_json::compact_len(record))
+        .checked_add(size)
         .ok_or_else(|| err("VIRTUAL_SOURCE_OVERFLOW"))?;
     if !next_open && next > 128 << 20 {
         return Err(err("VIRTUAL_MEMORY_BUDGET"));
     }
     Ok(next)
+}
+
+enum SourceInput<'a> {
+    Record(&'a Value),
+    Bar(&'a SourceBar<'a>),
 }
 
 struct Source {
@@ -114,13 +123,12 @@ impl SourceTrace {
 }
 impl Source {
     fn step(&mut self, input: Value, witness: Option<String>) -> Result<(), Error> {
-        self.apply(input, None, None, |_| witness)
+        self.apply(SourceInput::Record(&input), None, |_| witness)
     }
     fn apply(
         &mut self,
-        input: Value,
+        source: SourceInput<'_>,
         dispatch: Option<Value>,
-        bar: Option<(&OnlyBar, &str)>,
         witness: impl FnOnce(&VirtualBroker) -> Option<String>,
     ) -> Result<(), Error> {
         if !self.healthy {
@@ -135,7 +143,16 @@ impl Source {
         } else {
             self.bytes
         };
-        let bytes = charged_source_bytes(used, &input, next_open)?;
+        let (input, bar, bytes) = match source {
+            SourceInput::Record(input) => {
+                (input, None, charged_source_bytes(used, input, next_open)?)
+            }
+            SourceInput::Bar(bar) => (
+                bar.input(),
+                Some(bar),
+                charge(used, bar.encoded_len(), next_open)?,
+            ),
+        };
         self.trace
             .try_reserve(1)
             .map_err(|_| err("VIRTUAL_SOURCE_ALLOCATION"))?;
@@ -146,15 +163,15 @@ impl Source {
             .checked_add(1)
             .ok_or_else(|| err("VIRTUAL_SOURCE_SEQUENCE"))?;
         let start = self.venue.state.facts.len();
-        if let Some((typed, _)) = bar {
+        if let Some(typed) = bar {
             let sequence = input[1]
                 .as_u64()
                 .ok_or_else(|| err("VIRTUAL_BAR_SEQUENCE"))?;
             self.venue
                 .state
-                .bar_record(&self.venue.config, sequence, typed, &input[2])?;
+                .bar_record(&self.venue.config, sequence, typed.bar(), &input[2])?;
         } else {
-            self.venue.apply_bound_input(&input)?;
+            self.venue.apply_bound_input(input)?;
         }
         let witness = witness(&self.venue);
         let born = self.venue.state.facts[start..]
@@ -162,23 +179,31 @@ impl Source {
             .cloned()
             .zip(self.venue.state.stream_at[start..].iter().map(|n| json!(n)))
             .collect::<Vec<_>>();
-        let mut outputs = String::new();
-        for (fact, at) in &born {
-            outputs = source_fact_link(&outputs, fact, at);
-        }
-        let hash = source_step_digest(
-            &previous,
-            sequence,
-            &input,
-            born.len() as u64,
-            &outputs,
-            witness.as_deref(),
-        );
+        let local = bar.map(|bar| bar.step(&previous, sequence, &born));
+        let hash = if let Some(step) = &local {
+            if witness.is_some() {
+                return Err(err("VIRTUAL_SOURCE_INPUT"));
+            }
+            step.fingerprint().to_owned()
+        } else {
+            let mut outputs = String::new();
+            for (fact, at) in &born {
+                outputs = source_fact_link(&outputs, fact, at);
+            }
+            source_step_digest(
+                &previous,
+                sequence,
+                input,
+                born.len() as u64,
+                &outputs,
+                witness.as_deref(),
+            )
+        };
         let action = match input[0].as_str() {
             Some("CLOCK") => SourceAction::Clock(input[1].clone()),
             Some("DRAIN") => SourceAction::Drain(input[1].clone()),
             Some("OPEN") => {
-                let (sequence, at, instrument, price) = crate::decode_open(&input)?;
+                let (sequence, at, instrument, price) = crate::decode_open(input)?;
                 SourceAction::Open {
                     sequence,
                     at,
@@ -190,10 +215,8 @@ impl Source {
                 sequence: input[1]
                     .as_u64()
                     .ok_or_else(|| err("VIRTUAL_SOURCE_SEQUENCE"))?,
-                fingerprint: bar.map_or_else(
-                    || digest(&input[2]),
-                    |(_, fingerprint)| fingerprint.to_owned(),
-                ),
+                fingerprint: bar
+                    .map_or_else(|| digest(&input[2]), |bar| bar.fingerprint().to_owned()),
             },
             Some("COMMAND" | "NOT_READY") => SourceAction::Dispatch {
                 ready: input[0] == "COMMAND",
@@ -232,17 +255,21 @@ impl Source {
             }),
         };
         let bytes = charged_source_bytes(bytes, &trace.record(), next_open)?;
-        self.timeline.accept_step(
-            SourceStep {
-                sequence,
-                previous: &previous,
-                input: &input,
-                fact_count: born.len() as u64,
-                hash: &hash,
-                protocol_hash: witness.as_deref(),
-            },
-            &born,
-        )?;
+        if let Some(step) = local {
+            self.timeline.accept_bar(step)?;
+        } else {
+            self.timeline.accept_step(
+                SourceStep {
+                    sequence,
+                    previous: &previous,
+                    input,
+                    fact_count: born.len() as u64,
+                    hash: &hash,
+                    protocol_hash: witness.as_deref(),
+                },
+                &born,
+            )?;
+        }
         self.trace.push(trace);
         self.bytes = bytes;
         self.healthy = true;
@@ -295,9 +322,8 @@ impl TradingPort for Source {
         let witness = digest(&json!([record["hash"], admission]));
         let input = json!([kind, command.record()]);
         self.apply(
-            input,
+            SourceInput::Record(&input),
             Some(json!({"record":record,"admitted_at":admission})),
-            None,
             |venue| {
                 let outcome = if venue.state.rejected.contains(command.id()) {
                     "REJECTED"
@@ -494,19 +520,19 @@ impl MemoryVirtualActor {
         if !self.source.healthy {
             return Err(err("VIRTUAL_MEMORY_FAILED"));
         }
-        let record = bar.to_record();
-        let fingerprint = digest(&record);
+        let input = SourceBar::new(sequence, bar);
         if let Some(original) = self.source.bars.get(&sequence) {
-            if original == &fingerprint {
+            if original == input.fingerprint() {
                 return Ok(());
             }
             self.source.healthy = false;
             return Err(err("VIRTUAL_BAR_CONFLICT"));
         }
-        let input = Value::Array(vec![json!("BAR"), json!(sequence), record]);
         self.source
-            .apply(input, None, Some((bar, &fingerprint)), |_| None)?;
-        self.source.bars.insert(sequence, fingerprint);
+            .apply(SourceInput::Bar(&input), None, |_| None)?;
+        self.source
+            .bars
+            .insert(sequence, input.fingerprint().to_owned());
         Ok(())
     }
     pub fn dispatch(

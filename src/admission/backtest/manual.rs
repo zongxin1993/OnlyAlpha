@@ -143,6 +143,50 @@ async fn reopen_material(
     expand_material(stored, source, ids, seals)
 }
 
+// 从冻结回调而非执行结果确定各别名的预热长度和共同首个完整时点。
+fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Value) -> Result<u64> {
+    let entry = text(&build["native"]["entry_point"])?;
+    let code = match (entry, market.as_str()) {
+        (strategy::SPOT_BLEND_ENTRY, Some("BINANCE_SPOT")) => "SPOT",
+        (strategy::USDM_BLEND_ENTRY, Some("BINANCE_USDM")) => "USDM",
+        _ => return Err(Error::Corrupt),
+    };
+    let blend = &build["blend"];
+    exact_fields(
+        blend,
+        &[
+            "blend_id",
+            "blend_revision_fingerprint",
+            "configuration_fingerprint",
+            "market",
+            "instrument_id",
+        ],
+    )?;
+    ensure(blend["market"] == code && blend["instrument_id"] == *instrument)?;
+    text(&blend["blend_id"])?;
+    pin(&blend["blend_revision_fingerprint"])?;
+    pin(&blend["configuration_fingerprint"])?;
+    let factors = &build["factors"];
+    let aliases = strategy::bound_aliases(entry, factors).map_err(|_| Error::Corrupt)?;
+    let values = minima.as_array().ok_or(Error::Corrupt)?;
+    ensure(aliases.len() == values.len())?;
+    let mut longest = 0;
+    for (alias, value) in aliases.into_iter().zip(values) {
+        let proof = &factors[alias];
+        let nodes = proof["nodes"].as_array().ok_or(Error::Corrupt)?;
+        let minimum = match nodes.as_slice() {
+            [close] if close["field"] == "close" => 1,
+            [close, mean] | [close, mean, _] if close["field"] == "close" => {
+                mean["window"].as_u64().ok_or(Error::Corrupt)?
+            }
+            _ => return Err(Error::Corrupt),
+        };
+        ensure(minimum > 0 && proof["minimum_observations"] == minimum && *value == minimum)?;
+        longest = longest.max(minimum);
+    }
+    Ok(longest)
+}
+
 fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Result<Value> {
     preparation::verify_scope(row)?;
     let a = &row.accepted;
@@ -185,7 +229,19 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let fast = minima[0].as_u64().ok_or(Error::Corrupt)?;
     let minute = input["schema_version"] == 4;
     let mean = material["strategy"]["native"]["entry_point"] == strategy::MOVING_AVERAGE_ENTRY;
-    let slow = minima[usize::from(mean)].as_u64().ok_or(Error::Corrupt)?;
+    let weighted = strategy::is_blend(text(&material["strategy"]["native"]["entry_point"])?);
+    let slow = if weighted {
+        ensure(minute)?;
+        blend_minimum(
+            &material["strategy"],
+            &input["market"],
+            &o["source"]["instrument_id"],
+            minima,
+        )?
+    } else {
+        ensure(material["strategy"].get("blend").is_none())?;
+        minima[usize::from(mean)].as_u64().ok_or(Error::Corrupt)?
+    };
     let dataset = &material["dataset"];
     let source = &o["source"];
     let build = &material["strategy"];
@@ -266,21 +322,22 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
             } else {
                 result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
             })
-            && (if mean {
-                (!minute || input["market"] == "BINANCE_SPOT")
-                    && minima == &json!([fast, slow])
-                    && fast >= 2
-                    && fast < slow
-                    && (minute || slow <= 4)
-                    && build["factors"].as_object().is_some_and(|v| v.len() == 2)
-                    && build["factors"]["fast"]["nodes"][1]["window"] == fast
-                    && build["factors"]["slow"]["nodes"][1]["window"] == slow
-            } else {
-                minute
-                    && minima == &json!([1])
-                    && build["factors"]["close"].is_object()
-                    && build["factors"].as_object().is_some_and(|m| m.len() == 1)
-            })
+            && (weighted
+                || if mean {
+                    (!minute || input["market"] == "BINANCE_SPOT")
+                        && minima == &json!([fast, slow])
+                        && fast >= 2
+                        && fast < slow
+                        && (minute || slow <= 4)
+                        && build["factors"].as_object().is_some_and(|v| v.len() == 2)
+                        && build["factors"]["fast"]["nodes"][1]["window"] == fast
+                        && build["factors"]["slow"]["nodes"][1]["window"] == slow
+                } else {
+                    minute
+                        && minima == &json!([1])
+                        && build["factors"]["close"].is_object()
+                        && build["factors"].as_object().is_some_and(|m| m.len() == 1)
+                })
             && n >= slow
             && (minute || n <= 1440)
             && result["complete_rows"] == n + 1 - slow
@@ -873,6 +930,31 @@ pub(crate) async fn verify_manual_decision(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn blend_windows_bind_market_alias_order_and_longest_warmup() {
+        let build = json!({"native":{"entry_point":strategy::SPOT_BLEND_ENTRY},
+        "blend":{"blend_id":"private.blend.test","blend_revision_fingerprint":"d".repeat(64),
+            "configuration_fingerprint":"e".repeat(64),"market":"SPOT","instrument_id":"BTCUSDT.BINANCE"},
+        "factors":{"price":{"nodes":[{"field":"close"}],"minimum_observations":1},
+            "average":{"nodes":[{"field":"close"},{"window":20}],"minimum_observations":20}}});
+        let check = |b: &Value, m: Value| {
+            blend_minimum(b, &json!("BINANCE_SPOT"), &json!("BTCUSDT.BINANCE"), &m)
+        };
+        assert_eq!(check(&build, json!([20, 1])).unwrap(), 20);
+        for m in [json!([1, 20]), json!([20]), json!([20, 1, 1])] {
+            assert!(check(&build, m).is_err());
+        }
+        let mut wrong = build.clone();
+        wrong["native"]["entry_point"] = json!(strategy::USDM_BLEND_ENTRY);
+        assert!(check(&wrong, json!([20, 1])).is_err());
+        let mut wrong = build.clone();
+        wrong["factors"]["average"]["nodes"][1]["window"] = json!(10);
+        assert!(check(&wrong, json!([20, 1])).is_err());
+        let mut wrong = build;
+        wrong["blend"]["instrument_id"] = json!("ETHUSDT.BINANCE");
+        assert!(check(&wrong, json!([20, 1])).is_err());
+    }
+
     #[test]
     fn range_validation_uses_exact_frozen_originals_beyond_256_kib() {
         let mut parts = Vec::new();

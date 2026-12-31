@@ -17,6 +17,8 @@ use super::{
     BacktestPreparationObservation, CommandId, ResearchRequest, RunCommandKind,
 };
 
+pub(crate) mod authoring;
+
 pub struct OperatorRequest {
     pub id: String,
     pub op: String,
@@ -112,6 +114,44 @@ impl AdmissionOperator {
         self.service.close().await
     }
 
+    pub(super) async fn blend_revision(
+        &self,
+        op: &str,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        if op == "save_research_blend" {
+            self.write_ready.map_err(admission_error)?;
+            diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                .map_err(|error| admission_error(error.into()))?;
+        }
+        Box::pin(super::blend::execute(
+            &self.service,
+            &self.subject,
+            op,
+            body,
+            manager,
+        ))
+        .await
+    }
+
+    pub(super) async fn published_report(
+        &self,
+        op: &str,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        super::report::read(&self.settings, &self.subject, op, body, manager).await
+    }
+
+    pub(super) async fn compare_strategy_research(
+        &self,
+        body: &Value,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        super::strategy_view::compare(&self.settings, &self.subject, body, manager).await
+    }
+
     pub async fn dispatch(&self, operation: &str, body: &Value) -> Result<Value, Value> {
         // 分支包含采集、受理和回测验证。把最大的分支状态留在一次分配中，
         // 避免每层调用方的 Future 都内嵌整份状态，轮询和取消仍在原任务中。
@@ -151,6 +191,41 @@ impl AdmissionOperator {
                 .map_err(|error| admission_error(error.into()))?;
         }
         match operation {
+            "read_market_bars" => {
+                crate::market_source::bars::read(&self.settings, &self.subject, body)
+                    .await
+                    .map_err(admission_error)
+            }
+            "discover_runtime" => {
+                if !self.subject.requires_source_check() {
+                    return Err(admission_error(AdmissionError::Denied));
+                }
+                diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                    .map_err(|error| admission_error(error.into()))?;
+                let profile = match body["purpose"].as_str() {
+                    Some("RESEARCH") => None,
+                    Some("BACKTEST") => {
+                        Some(super::backtest::text(&body["profile"]).map_err(admission_error)?)
+                    }
+                    _ => return Err(admission_error(AdmissionError::Invalid)),
+                };
+                crate::runtime_generation::discover(&self.settings, profile)
+                    .await
+                    .map_err(|error| admission_error(error.into()))
+            }
+            "list_market_data" | "list_factors" | "list_strategies" => {
+                super::directory::list(&self.settings, &self.subject, operation, body)
+                    .await
+                    .map_err(admission_error)
+            }
+            "inspect_factor" => super::catalog::inspect_factor(&self.settings, &self.subject, body)
+                .await
+                .map_err(admission_error),
+            "inspect_strategy" => {
+                super::strategy_view::inspect(&self.settings, &self.subject, body)
+                    .await
+                    .map_err(admission_error)
+            }
             "register_data_source" | "publish_data_source" | "disable_data_source" => {
                 let kind = match operation {
                     "register_data_source" => "CREATE_INTEGRATION",
@@ -301,17 +376,10 @@ impl AdmissionOperator {
             }
             "observe_run" => self.observe_run(body).await.map_err(admission_error),
             "describe_private_strategy_callback" => {
-                if body.get("entry_point").is_some() {
-                    exact_fields(body, &["entry_point"]).map_err(admission_error)?;
-                    let entry =
-                        super::backtest::text(&body["entry_point"]).map_err(admission_error)?;
-                    super::strategy::describe_entry(entry).map_err(admission_error)
-                } else {
-                    exact_fields(body, &[]).map_err(admission_error)?;
-                    super::strategy::describe_callback().map_err(admission_error)
-                }
+                super::strategy::describe_for_operator(body).map_err(admission_error)
             }
-            "save_private_strategy_draft"
+            "observe_private_strategy_draft"
+            | "save_private_strategy_draft"
             | "publish_private_strategy_revision"
             | "observe_private_strategy_revision" => self
                 .service

@@ -119,6 +119,7 @@ async fn query(
     kind: &str,
     op: &'static str,
 ) -> Reply {
+    grant.check(op)?;
     let _permit = transport.read_slot()?;
     raw(req, 0).await?;
     drop(_permit);
@@ -231,6 +232,153 @@ macro_rules! get {
 }
 
 post!(
+    grant_factor_proposals,
+    "/v1/factors/grants",
+    FactorGrantRequest,
+    FactorGrantReceipt,
+    "grant_factor_proposals"
+);
+post!(
+    revoke_factor_grant,
+    "/v1/factors/grants/revoke",
+    FactorRevocation,
+    FactorRevocationReceipt,
+    "revoke_factor_grant"
+);
+post!(
+    observe_factor_grant,
+    "/v1/factors/grants/lookup",
+    FactorGrantLookup,
+    FactorGrantState,
+    "observe_factor_grant"
+);
+post!(
+    stage_factor_proposal,
+    "/v1/factors/proposals",
+    StageProposal,
+    ProposalReceipt,
+    "stage_factor_proposal"
+);
+post!(
+    observe_factor_proposal,
+    "/v1/factors/proposals/lookup",
+    FactorCommand,
+    ProposalReceipt,
+    "observe_factor_proposal"
+);
+post!(
+    read_factor_bases,
+    "/v1/factors/proposals/bases",
+    EditSession,
+    FactorEditBases,
+    "read_factor_bases"
+);
+post!(
+    review_factor_proposal,
+    "/v1/factors/proposals/review",
+    FactorCommand,
+    FactorProposalReview,
+    "review_factor_proposal"
+);
+post!(
+    confirm_factor_proposal,
+    "/v1/factors/confirmations",
+    ConfirmProposal,
+    FactorConfirmation,
+    "confirm_factor_proposal"
+);
+post!(
+    observe_factor_confirmation,
+    "/v1/factors/confirmations/lookup",
+    FactorCommand,
+    FactorConfirmation,
+    "observe_factor_confirmation"
+);
+post!(
+    publish_factor,
+    "/v1/factors/publications",
+    PublishFactor,
+    FactorPublication,
+    "publish_factor"
+);
+post!(
+    observe_factor_publication,
+    "/v1/factors/publications/lookup",
+    FactorPublicationLookup,
+    FactorPublication,
+    "observe_factor_publication"
+);
+post!(
+    discover_runtime,
+    "/v1/catalog/runtime",
+    RuntimeQuery,
+    RuntimeIdentity,
+    "discover_runtime"
+);
+post!(
+    list_research_blends,
+    "/v1/catalog/blends",
+    DirectoryQuery,
+    ResearchBlendHistory,
+    "list_research_blends"
+);
+post!(
+    read_market_bars,
+    "/v1/market-data/bars",
+    MarketBarsQuery,
+    MarketBarsPage,
+    "read_market_bars"
+);
+post!(
+    list_market_data,
+    "/v1/catalog/market-data",
+    MarketDirectoryQuery,
+    MarketDirectory,
+    "list_market_data"
+);
+post!(
+    list_factors,
+    "/v1/catalog/factors",
+    DirectoryQuery,
+    FactorDirectory,
+    "list_factors"
+);
+post!(
+    list_strategies,
+    "/v1/catalog/strategies",
+    DirectoryQuery,
+    StrategyDirectory,
+    "list_strategies"
+);
+post!(
+    inspect_strategy,
+    "/v1/strategies/inspect",
+    InspectStrategy,
+    StrategyInspection,
+    "inspect_strategy"
+);
+post!(
+    compare_strategy_research,
+    "/v1/strategies/compare-research",
+    CompareStrategyResearch,
+    StrategyResearchComparison,
+    "compare_strategy_research"
+);
+post!(
+    compare_strategy_blend,
+    "/v1/strategies/compare-blend",
+    CompareStrategyBlend,
+    StrategyBlendComparison,
+    "compare_strategy_blend"
+);
+post!(
+    inspect_factor,
+    "/v1/factors/inspect",
+    InspectFactor,
+    FactorInspection,
+    "inspect_factor"
+);
+post!(
     validate_factor,
     "/v1/factors/validate",
     Factor,
@@ -307,6 +455,76 @@ get!(
     "key"
 );
 post!(
+    research_analysis,
+    "/v1/research/analysis",
+    StudyPublication,
+    ResearchAnalysis,
+    "research_analysis"
+);
+post!(
+    research_correlations,
+    "/v1/research/correlations",
+    ResearchCorrelationsQuery,
+    ResearchCorrelations,
+    "research_correlations"
+);
+post!(
+    research_decay,
+    "/v1/research/decay",
+    ResearchDecayQuery,
+    ResearchDecay,
+    "research_decay"
+);
+post!(
+    research_blend,
+    "/v1/research/blend",
+    ResearchBlendQuery,
+    ResearchBlend,
+    "research_blend"
+);
+post!(
+    save_research_blend,
+    "/v1/research/blends/save",
+    SaveResearchBlend,
+    ResearchBlendRevision,
+    "save_research_blend"
+);
+post!(
+    observe_research_blend,
+    "/v1/research/blends/observe",
+    ObserveResearchBlend,
+    ResearchBlendRevision,
+    "observe_research_blend"
+);
+post!(
+    inspect_research_blend,
+    "/v1/research/blends/inspect",
+    InspectResearchBlend,
+    ResearchBlendRevision,
+    "inspect_research_blend"
+);
+post!(
+    research_blend_history,
+    "/v1/research/blends/history",
+    ResearchBlendHistoryQuery,
+    ResearchBlendHistory,
+    "research_blend_history"
+);
+post!(
+    compare_research,
+    "/v1/research/compare",
+    CompareResearch,
+    ResearchComparison,
+    "compare_research"
+);
+post!(
+    research_history,
+    "/v1/research/history",
+    ResearchHistoryQuery,
+    ResearchHistory,
+    "research_history"
+);
+post!(
     prepare_backtest,
     "/v1/backtests/preparations",
     Manual,
@@ -373,9 +591,100 @@ get!(
     "run_id",
     "fingerprint"
 );
+post!(
+    backtest_details,
+    "/v1/backtests/details",
+    BacktestPublication,
+    BacktestDetails,
+    "backtest_details"
+);
+post!(
+    backtest_trades,
+    "/v1/backtests/trades",
+    BacktestTradesQuery,
+    BacktestTrades,
+    "backtest_trades"
+);
+post!(
+    backtest_curve,
+    "/v1/backtests/curve",
+    BacktestCurveQuery,
+    BacktestCurve,
+    "backtest_curve"
+);
+post!(
+    compare_backtests,
+    "/v1/backtests/compare",
+    CompareBacktests,
+    BacktestComparison,
+    "compare_backtests"
+);
+post!(
+    backtest_history,
+    "/v1/backtests/history",
+    BacktestHistoryQuery,
+    BacktestHistory,
+    "backtest_history"
+);
+post!(
+    backtest_analysis,
+    "/v1/backtests/analysis",
+    BacktestAnalysisQuery,
+    BacktestAnalysis,
+    "backtest_analysis"
+);
+post!(
+    backtest_comparison,
+    "/v1/backtests/comparison",
+    BacktestComparisonQuery,
+    BacktestComparisonPage,
+    "backtest_comparison"
+);
+post!(
+    backtest_positions,
+    "/v1/backtests/positions",
+    BacktestPositionsQuery,
+    BacktestPositions,
+    "backtest_positions"
+);
+post!(
+    backtest_daily,
+    "/v1/backtests/daily",
+    BacktestDailyQuery,
+    BacktestDaily,
+    "backtest_daily"
+);
+post!(
+    backtest_research,
+    "/v1/backtests/research",
+    BacktestResearchQuery,
+    BacktestResearch,
+    "backtest_research"
+);
 
 pub(super) fn router() -> (Router<Transport>, OpenApi) {
     let (router, mut spec) = OpenApiRouter::new()
+        .routes(routes!(grant_factor_proposals))
+        .routes(routes!(revoke_factor_grant))
+        .routes(routes!(observe_factor_grant))
+        .routes(routes!(stage_factor_proposal))
+        .routes(routes!(observe_factor_proposal))
+        .routes(routes!(read_factor_bases))
+        .routes(routes!(review_factor_proposal))
+        .routes(routes!(confirm_factor_proposal))
+        .routes(routes!(observe_factor_confirmation))
+        .routes(routes!(publish_factor))
+        .routes(routes!(observe_factor_publication))
+        .routes(routes!(discover_runtime))
+        .routes(routes!(list_research_blends))
+        .routes(routes!(list_market_data))
+        .routes(routes!(read_market_bars))
+        .routes(routes!(inspect_factor))
+        .routes(routes!(list_factors))
+        .routes(routes!(list_strategies))
+        .routes(routes!(inspect_strategy))
+        .routes(routes!(compare_strategy_research))
+        .routes(routes!(compare_strategy_blend))
         .routes(routes!(validate_factor))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))
@@ -386,6 +695,16 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(research_receipt))
         .routes(routes!(research_run))
         .routes(routes!(research_member))
+        .routes(routes!(research_analysis))
+        .routes(routes!(research_correlations))
+        .routes(routes!(research_decay))
+        .routes(routes!(research_blend))
+        .routes(routes!(save_research_blend))
+        .routes(routes!(observe_research_blend))
+        .routes(routes!(inspect_research_blend))
+        .routes(routes!(research_blend_history))
+        .routes(routes!(compare_research))
+        .routes(routes!(research_history))
         .routes(routes!(prepare_backtest))
         .routes(routes!(advance_backtest))
         .routes(routes!(read_preparation))
@@ -395,6 +714,16 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(backtest_receipt))
         .routes(routes!(backtest_run))
         .routes(routes!(statistics))
+        .routes(routes!(backtest_details))
+        .routes(routes!(backtest_trades))
+        .routes(routes!(backtest_curve))
+        .routes(routes!(compare_backtests))
+        .routes(routes!(backtest_history))
+        .routes(routes!(backtest_analysis))
+        .routes(routes!(backtest_comparison))
+        .routes(routes!(backtest_positions))
+        .routes(routes!(backtest_daily))
+        .routes(routes!(backtest_research))
         .split_for_parts();
     // IntoResponses 引用错误体，显式注册共享 DTO 使每个引用均能在文档内解析。
     spec.components
@@ -434,6 +763,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
             }
             T(Schema::Object(object)) if !object.properties.is_empty() => {
                 let optional: &[&str] = match name.as_str() {
+                    "StrategyInspection" => &["blend"],
                     "Manual" => &["profile", "initial_cash"],
                     "Confirmation" => &["profile"],
                     "Statistics" => &[

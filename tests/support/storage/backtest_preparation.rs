@@ -153,6 +153,20 @@ async fn private_strategy_with_quantity(binary: &Path, actor: &str, quantity: &s
         .call("save_private_strategy_draft", &save)
         .await
         .unwrap();
+    let query = json!({"strategy_id":id,"command_id":save["command_id"]});
+    let mut saved = operator
+        .call("observe_private_strategy_draft", &query)
+        .await
+        .unwrap();
+    assert_eq!(saved["draft_fingerprint"], draft["draft_fingerprint"]);
+    assert_eq!(saved["draft"]["callback"], save["callback"]);
+    assert_eq!(saved["current_revision_fingerprint"], Value::Null);
+    assert_eq!(
+        saved["current_draft_fingerprint"],
+        draft["draft_fingerprint"]
+    );
+    assert_eq!(saved["is_current_draft"], true);
+    assert_eq!(saved["is_unpublished_current_draft"], true);
     assert_eq!(
         operator
             .call("save_private_strategy_draft", &save)
@@ -220,6 +234,15 @@ async fn private_strategy_with_quantity(binary: &Path, actor: &str, quantity: &s
     assert_eq!(revision["revision"]["save_command_id"], save["command_id"]);
     operator.close().await;
     let mut reader = Operator::open(binary, actor);
+    saved["current_revision_fingerprint"] = revision["revision_fingerprint"].clone();
+    saved["is_unpublished_current_draft"] = json!(false);
+    assert_eq!(
+        reader
+            .call("observe_private_strategy_draft", &query)
+            .await
+            .unwrap(),
+        saved
+    );
     assert_eq!(
         reader
             .call("observe_private_strategy_revision", &publish)
@@ -229,6 +252,13 @@ async fn private_strategy_with_quantity(binary: &Path, actor: &str, quantity: &s
     );
     reader.close().await;
     let mut foreign = Operator::open(binary, "another-strategy-owner");
+    assert_eq!(
+        foreign
+            .call("observe_private_strategy_draft", &query)
+            .await
+            .unwrap_err()["code"],
+        "DENIED"
+    );
     assert_eq!(
         foreign
             .call("observe_private_strategy_revision", &publish)
@@ -318,8 +348,8 @@ async fn assert_research_reservation_is_read_only(
 ) {
     let mut request = research.request();
     request["preparation_command_id"] = backtest["input"]["backtest_command_id"].clone();
-    request["source_revision_fingerprint"] = collision_source["revision_fingerprint"].clone();
-    request["source_scope"] = collision_source["scope"].clone();
+    request["sources"] = json!([{"source_revision_fingerprint":collision_source["revision_fingerprint"],
+        "source_scope":collision_source["scope"]}]);
     assert_eq!(
         operator
             .call("prepare_research", &request)

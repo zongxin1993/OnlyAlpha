@@ -16,6 +16,10 @@
 
 ## 公开接口
 
+带 `minute_input_pin` 的冻结永续回测在配置的 `perpetual.source_rows` 中接收 [EconomicPages](../domain/src/execution_history/pages.rs) 原页。[来源校验](src/perpetual.rs)按报告窗口核对每分钟的普通 MARK 和 INDEX、原文摘要与显式资金费原对。`Components::configuration_fingerprint` 按展开的原始配置计算身份。[经济结果](src/backtest_result.rs)的 `scope.perpetual.source_rows` 仅留页目录。[有限结果复核](src/finite_result.rs)从调用方冻结配置重算目录，逐项核对普通事实的身份、原文、角色、可见时点和不同身份总数，按原资金费对复演账户和准入。目录和旧的展开数组均不能代替分钟配置原页。其他永续配置保留原有来源数组和修订链。
+
+[分钟永续工作态](src/working.rs) 用位图记录已交付的 MARK，资金费和券商回报通过校验后才安装候选状态。`WorkingState::state` 从冻结原页按实际交付记录还原历史。`finish_with_input_pages` 接收完整有序的输入页并核对原交易身份，缺页、错序或绑定冲突均拒绝。`CompletedWorkingState::state` 首次查询时从完成事实页还原历史并缓存。`CompletedWorkingState::funding` 直接借用资金费明细，其他模型返回 null。冷读按账户命令关联的全局行号回查原页，独立复演核对全部估值和保证金义务。
+
 [冻结现货分钟回测](src/working.rs) 的估值输入绑定原始行情的页号、全局行号和单行摘要。完成时用执行输入页核对每笔成交，用账户重放结果核对权益页与业绩引用。任一引用与原件不符即拒绝。其他现货会话继续核验原账户检查点。
 
 [工作态](src/working.rs) 的 `WorkingStep::into_input` 消费已成功应用的步骤并取回原始输入。`CompletedWorkingState::into_result_parts` 仅消费已复核的完成态，依次交出完整经济结果、账户检查点和权益点。两者优先移交所有权，共享原件仍有人持有时才复制。它们不提供未发布候选的持久化或恢复入口。
@@ -39,6 +43,8 @@ schema 4 的恢复通过 [Runtime 有限 Session 原证重放](../runtime/src/tr
 [`WorkingState::recorded_order_commands`](src/working.rs) 借用当前已提交前缀的 Order 命令，按日志原序迭代。未安装的候选不进入序列，工作状态失效后拒绝读取。
 
 [`WorkingState`、`WorkingStep`、`CompletedWorkingState`](src/working.rs) 提供尚未发布的内存工作状态。准入风险拒绝和新开仓所需保证金数据缺证保留当前经济前缀。schema 3 的 MARK、INDEX、FUNDING、成交和终态使用原凭据。schema 4 的多币种事务在候选前缀成功后才安装。Prepared、Store Ready 和外部派发权限仍由对应宿主管理。
+
+[`Components::new`](src/components.rs) 和 [`WorkingState::for_run`](src/working.rs) 接受配置正文 `Value` 或只读的 `Arc<Value>`。每次装配独立校验原件。`WorkingState::perpetual_source_cut` 返回当前工作态已核验的永续行情切片，非永续配置或失效工作态返回错误。共享切片不授予逐笔应用权限。
 
 [`Error::is_admission_rejection`](src/model.rs) 识别准入写入前的拒单。超过冻结保证金档位或已有委托的预留无法覆盖最坏成交顺序时，保留原拒单原因和经济前缀，继续处理后续可证成交与撤单。
 
@@ -76,6 +82,8 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 
 有限永续会话通过 `WorkingState::check_original_input` 核对 Broker 原件。`apply_verified` 仅在各经济组件应用成功后安装候选状态。场所关联、成交量或经济证明冲突时返回 `EXECUTION_PERPETUAL_RECONCILING`，保留原观察、已有经济状态及预留，仍可提交撤单请求和处理后续已证实事实。
 
+[`WorkingState::check_shared_original_input` 与 `apply_verified_shared`](src/working.rs) 接收 `&Arc<Value>`。凭据持有核验过的只读原件，应用时仍核对工作态和已提交序号。仅同一份原件复用输入摘要，其他实例重新核对摘要，不符则拒绝。成功步骤共享实际交付的原文。MARK 和 INDEX 的校验结论仅在本次应用有效。新会话和独立复演重新核验原件。
+
 [`input_id`](src/model.rs) 从交易输入中读取规范身份字符串，缺失、类型错误、超长或非规范身份按内核标识规则返回错误。Components 接收配置和交易输入，Prepared 表示准备结果；Store、CommitIntent、Record 定义提交边界，coordinate / recover 协调提交与恢复，pending_events 提取待交付事件。LedgerReconciliation、RuntimePerformance、BacktestResult 提供所属组合查询结果。
 
 [`Components::cash_flow_performance(store)`](src/performance.rs) 查询现货 CASH 账户的现金流调整收益。它核对同一完整 Ready 前缀，使用首条事务及其原始时间作为 Account genesis 观测，分别公开 Account 期末和 Ready 头。空前缀返回 `EmptyReadyPrefix`。缺少、中断、不可读或错归属的来源返回现有验证错误，永续账户和无正式入账链路的外部现金流返回错误。
@@ -83,6 +91,8 @@ BACKTEST 配置 schema 3 支持单标的线性净仓限价多空开平。ADMIT �
 在被动行上调用 `ProjectionData::transcript` 得到 [TranscriptDraft](src/backtest_result.rs)。它提供来源、统计、明细和诊断，可用 `record()` 取得副本或用 `into_record()` 取走数据。封存、结果指纹和最终身份由持有实际 Ready 来源的结果入口生成。
 
 [`verify_finite_backtest_result`](src/finite_result.rs) 接收 `WorkingState::finish` 留存的经济正文与 Account checkpoint，以及受信的冻结配置、Kernel 工件指纹、输入指纹和起止纳秒。它校验有序执行输入和原事实关联，核对永续 Broker、MARK、FUNDING 正文与冻结来源绑定。永续订单核对准入时可见的 MARK 和 Margin 前缀，再用生产 Order 命令重建各输入前缀并比对完整终态快照。永续或配置风控规则的作业复用生产操作处理程序检查截至最后一次准入的执行前缀，核对当时的维护状态、资金与风控限制。实际原件凭据在 `WorkingState::check_original_input` 中校验。校验复用 Position、Margin、Settlement 和 StrategyLedger 的所属计算，核对 Account 命令、逐点权益、各 cluster 时间线和对账。`VerifiedFiniteBacktestResult` 通过 `equity_points()` 提供逐 Account 点的执行前缀、账户序号、NAV、高水位和回撤，通过 `closed_cycles()` 提供各 cluster 的平仓周期数。缺失字段、非规范金额或关联不符时返回 `Error`。调用方负责验证行情耗尽、Runtime 和 Strategy 的完成证据与正式发布。
+
+[`VerifiedFiniteBacktestResult::into_equity_points`](src/finite_result.rs) 消费核验结果并移交完整权益序列。若还需要平仓周期数，须在移交前读取。
 
 配置 5 通过 [`Components::verify_next_open_result`](src/finite_result.rs) 复核留存的经济正文和检查点。调用方须提供 Run、冻结执行绑定、经济政策、时间窗口和 Broker 已核对的协议日志。准入和应用回执必须与有序执行输入、原事务及 Run 下的载荷摘要相符。完整验证由 [Runtime 回调复演](../runtime/src/trading/backtest/completion.rs) 按冻结请求和原政策执行。配置 5 不支持下述归因和逐笔仓位周期扩展。
 
@@ -115,6 +125,8 @@ pub use backtest_result::{BacktestResult, TranscriptDraft};
 
 ## 状态与生命周期
 
+永续配置 3 在校验配置时核实完整行情切片，同一执行前缀的候选可以共享这份只读原件。逐次估值仅在保证金配置和检查点正文都完全相同时复用本工作态的保证金管理器。候选不继承可变实例，恢复及独立复演重新核实原件并建立状态。复用信息不写入检查点。
+
 通用现金配置 2 在配置和结算检查点正文完全相同时复用本会话的结算状态。配置 5 在会话内保留 Fee 与 Settlement 实例，只有候选变更全部通过才与其余组件一起安装。独立复演和冷恢复各自建立状态。[`WorkingState::position_order_book`](src/working.rs) 借用当前已核验的持仓和订单视图，`position_order_view` 返回独立副本。经济状态推进后重新构建视图，普通拒单保留原视图，会话失效后拒绝读取。
 
 准备与提交按显式顺序处理；恢复以已提交记录为依据，不能猜测未知操作。Store 由外部实现，数据库事务和真实外部副作用不隐藏在纯计划内。
@@ -138,6 +150,8 @@ cargo doc -p onlyalpha-execution --no-deps
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。
 
-显式 BACKTEST 配置 3 的 margin_observation_capacity 默认 512，可冻结为 1 至 512 的整数。达到上界后拒绝新风险；已接纳委托的成交、终态及随后仍发生的标记价、资金费继续由各自所有者记账。账户维护额缺证可从 maintenance_status 以及 last_confirmed_maintenance 查询。
+BACKTEST 配置 3 的 `margin_observation_capacity` 可显式冻结为 1 至 512 的总额度，普通配置缺省 512。仅[未指定总额度的冻结分钟永续回测](../../docs/execution.md#backtest-线性永续净仓)按页延续维护记录，每页最多 512 条。工作态保留可独立复核的原件，读取和完成时还原完整保证金检查点，仍受 32 MiB 总上限约束。
+
+使用总额度时，达到上界后拒绝新风险；已接纳委托的成交、终态及随后仍发生的标记价、资金费继续由各自所有者记账。账户维护额缺证可从 maintenance_status 以及 last_confirmed_maintenance 查询。
 
 性能基准入口与口径见 [BENCHMARK.md](BENCHMARK.md)。

@@ -1,20 +1,29 @@
 use super::{Error, boundary, err};
-use crate::{RunConfiguration, trading::execution::EconomicOwner};
+use crate::{Session, trading::execution::EconomicOwner};
 use onlyalpha_broker_virtual::MemoryVirtualActor;
 use onlyalpha_domain::{
     base::OnlyDomainModel,
+    execution_history::{ECONOMIC_PAGE_ROWS, economic_page_range},
     funding::{FundingCutoff, FundingReplay, FundingSchedule},
     market::{OnlyFundingRateFact, OnlyReferencePriceFact},
     market_source::{FundingMeaning, OnlyMarketSourceCut},
     time::{OnlyTimestamp, OnlyUtcDateTime},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
+    sync::{
+        Arc, Mutex,
+        mpsc::{Receiver, sync_channel},
+    },
+    thread::{Builder, Scope, ScopedJoinHandle},
+};
 
 #[derive(Default)]
 pub(super) struct ReferenceFrame {
     clock: bool,
-    references: Vec<(OnlyReferencePriceFact, Value, bool)>,
+    references: Vec<(OnlyReferencePriceFact, bool)>,
     rates: Vec<(Funding, Option<FundingMeaning>)>,
 }
 
@@ -22,21 +31,22 @@ struct Funding {
     slot: u64,
     cutoff: FundingCutoff,
     id: String,
-    rate: Value,
     mark: FundingMark,
     reason: Option<String>,
 }
 
 enum FundingMark {
     Observed(String),
-    Exact(Value),
+    Exact(String),
 }
 
 /// The frozen reference schedule advances with the original finite venue.
 /// MARK updates and funding settlement have different economic cutoffs.
 pub(super) struct PerpetualReferences {
+    cut: Arc<OnlyMarketSourceCut>,
     frames: VecDeque<(u64, ReferenceFrame)>,
-    visible_marks: BTreeMap<String, Option<(String, Value)>>,
+    minutes: Option<MinuteFrames>,
+    visible_marks: BTreeMap<String, Option<String>>,
     unpaired_mark_keys: BTreeSet<String>,
     historic_marks: BTreeSet<String>,
     conflicting_marks: BTreeMap<String, String>,
@@ -68,28 +78,138 @@ fn pair_key(record: &Value, time: &Value) -> String {
     ]))
 }
 
+// 单次交付只含一个角色的物理页切片。首行号绑定到完整冻结数组。
+type ReferencePage = Result<VecDeque<Value>, Error>;
+
+enum PageSource {
+    Frozen(Arc<Value>),
+    // 保留场所的 Sync 约束。唯一写者通过 get_mut 取页，不与其他线程抢读。
+    Prefetched(Mutex<Receiver<(usize, ReferencePage)>>),
+}
+
+// 主线程保留当前 MARK 和 INDEX 页及唯一可见游标，结算时钟另行归并。
+struct MinuteFrames {
+    source: PageSource,
+    start: u64,
+    count: usize,
+    next: usize,
+    pages: [VecDeque<Value>; 2],
+}
+
+impl MinuteFrames {
+    fn new(configuration: Arc<Value>, start: u64, count: usize) -> Self {
+        Self {
+            source: PageSource::Frozen(configuration),
+            start,
+            count,
+            next: 0,
+            pages: Default::default(),
+        }
+    }
+
+    fn at(&self) -> Option<u64> {
+        (self.next < self.count).then(|| self.start + (self.next as u64 + 1) * 60_000_000_000)
+    }
+
+    fn read_page(configuration: &Value, start: usize, limit: usize) -> ReferencePage {
+        let source = &configuration["perpetual"]["source_rows"];
+        let invalid = || err("PERPETUAL_REFERENCE_SOURCE");
+        let total = usize::try_from(source["count"].as_u64().ok_or_else(invalid)?)
+            .map_err(|_| invalid())?;
+        let end = (start + ECONOMIC_PAGE_ROWS - start % ECONOMIC_PAGE_ROWS).min(limit);
+        let mut page = VecDeque::with_capacity(end - start);
+        for row in economic_page_range(source, total, start..end).map_err(|_| invalid())? {
+            let mut row = row.map_err(|_| invalid())?;
+            let facts = row["facts"].as_array_mut().ok_or_else(invalid)?;
+            if facts.len() != 1 {
+                return Err(invalid());
+            }
+            page.push_back(facts.pop().ok_or_else(invalid)?);
+        }
+        Ok(page)
+    }
+
+    fn prefetch<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+    ) -> Result<ScopedJoinHandle<'scope, ()>, Error> {
+        let PageSource::Frozen(configuration) = &self.source else {
+            return Err(err("PERPETUAL_REFERENCE_PREFETCH_STATE"));
+        };
+        if self.next != 0 {
+            return Err(err("PERPETUAL_REFERENCE_PREFETCH_STATE"));
+        }
+        let configuration = Arc::clone(configuration);
+        let count = self.count;
+        let (send, receive) = sync_channel(0);
+        let worker = Builder::new()
+            .spawn_scoped(scope, move || {
+                let mut read = [0, 0];
+                // INDEX 起点可能在物理页中间。先读更早耗尽的一路，同刻按 take 的
+                // 顺序先 MARK 后 INDEX。零容量交接让解码线程至多领先一个页切片。
+                loop {
+                    let role = usize::from(read[1] < read[0]);
+                    if read[role] == count {
+                        break;
+                    }
+                    let offset = role * count;
+                    let start = offset + read[role];
+                    let page = Self::read_page(&configuration, start, offset + count);
+                    let len = page.as_ref().map_or(0, VecDeque::len);
+                    if send.send((start, page)).is_err() || len == 0 {
+                        break;
+                    }
+                    read[role] += len;
+                }
+            })
+            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_START"))?;
+        self.source = PageSource::Prefetched(Mutex::new(receive));
+        Ok(worker)
+    }
+
+    fn take(&mut self) -> Result<[Value; 2], Error> {
+        let invalid = || err("PERPETUAL_REFERENCE_SOURCE");
+        let mut next = [Value::Null, Value::Null];
+        for (role, page) in self.pages.iter_mut().enumerate() {
+            if page.is_empty() {
+                let offset = role * self.count;
+                let start = offset + self.next;
+                *page = match &mut self.source {
+                    PageSource::Frozen(configuration) => {
+                        Self::read_page(configuration, start, offset + self.count)?
+                    }
+                    PageSource::Prefetched(receive) => {
+                        let (first, decoded) = receive
+                            .get_mut()
+                            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_STATE"))?
+                            .recv()
+                            .map_err(|_| err("PERPETUAL_REFERENCE_PREFETCH_CLOSED"))?;
+                        if first != start {
+                            return Err(invalid());
+                        }
+                        decoded?
+                    }
+                };
+            }
+            next[role] = page.pop_front().ok_or_else(invalid)?;
+        }
+        self.next += 1;
+        Ok(next)
+    }
+}
+
 impl PerpetualReferences {
     pub(super) fn new(
-        configuration: &RunConfiguration,
+        session: &Session,
         clocks: &[u64],
         initial_at: u64,
         sample_start: u64,
         sample_end: u64,
         terminal_at: u64,
     ) -> Result<Self, Error> {
-        let terms = &configuration.record()["perpetual"];
+        let terms = &session.configuration().record()["perpetual"];
         let schedule = boundary(FundingSchedule::from_record(&terms["funding_schedule"]))?;
-        let read = if terms["funding_replay"].is_object() {
-            OnlyMarketSourceCut::read_replay_record
-        } else {
-            OnlyMarketSourceCut::read_record
-        };
-        let cut = boundary(read(
-            &terms["source_rows"],
-            terms["source_cut_sha256"]
-                .as_str()
-                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?,
-        ))?;
+        let cut = session.perpetual_source_cut()?;
         let funding_replay = terms
             .get("funding_replay")
             .map(FundingReplay::from_record)
@@ -116,10 +236,12 @@ impl PerpetualReferences {
         }
         if let Some(replay) = &funding_replay {
             for observation in boundary(cut.funding_observations(replay, terminal_at))? {
-                let id = observation.rate["fact_id"]
-                    .as_str()
-                    .expect("validated funding fact id")
-                    .to_owned();
+                let id = |fact: &Value| {
+                    fact["fact_id"]
+                        .as_str()
+                        .expect("validated funding fact id")
+                        .to_owned()
+                };
                 frames
                     .entry(observation.timing.observed_ns())
                     .or_default()
@@ -128,9 +250,8 @@ impl PerpetualReferences {
                         Funding {
                             slot: observation.timing.slot_ns(),
                             cutoff: observation.timing.cutoff().clone(),
-                            id,
-                            rate: observation.rate.clone(),
-                            mark: FundingMark::Exact(observation.mark.clone()),
+                            id: id(observation.rate),
+                            mark: FundingMark::Exact(id(observation.mark)),
                             reason: None,
                         },
                         Some(observation.meaning),
@@ -154,7 +275,6 @@ impl PerpetualReferences {
                                 slot: exact,
                                 cutoff: FundingCutoff::inclusive_simulation(exact),
                                 id: rate.fact_id().to_string(),
-                                rate: raw.clone(),
                                 mark: FundingMark::Observed(pair_key(raw, &raw["funding_time"])),
                                 reason: None,
                             },
@@ -164,34 +284,54 @@ impl PerpetualReferences {
                 }
             }
         }
-        let scope = |key: &str| {
-            terms[key]
-                .as_str()
-                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))
-        };
-        let references = cut
-            .reference_observations(
-                scope("instrument")?,
-                scope("source")?,
-                scope("data_version")?,
-            )
-            .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))?;
-        for reference in references {
-            let at = nanos(*reference.fact.ts_init())?;
-            if at <= terminal_at {
-                frames.entry(at).or_default().references.push((
-                    reference.fact,
-                    reference.record.clone(),
-                    reference.legacy_funding_mark,
-                ));
+        let minutes = if let Some(rows) = cut.minute_reference_count() {
+            if !rows.is_multiple_of(2)
+                || u64::try_from(rows / 2)
+                    .ok()
+                    .and_then(|n| n.checked_mul(60_000_000_000))
+                    .and_then(|n| sample_start.checked_add(n))
+                    != Some(sample_end)
+            {
+                return Err(err("PERPETUAL_REFERENCE_SOURCE"));
             }
-        }
-        for frame in frames.values_mut() {
-            frame.references.sort_by(|(left, _, _), (right, _, _)| {
-                left.stable_order().cmp(&right.stable_order())
-            });
-        }
+            Some(MinuteFrames::new(
+                session.configuration().shared_record(),
+                sample_start,
+                rows / 2,
+            ))
+        } else {
+            let scope = |key: &str| {
+                terms[key]
+                    .as_str()
+                    .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))
+            };
+            let references = cut
+                .reference_observations(
+                    scope("instrument")?,
+                    scope("source")?,
+                    scope("data_version")?,
+                )
+                .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))?;
+            for reference in references {
+                let at = nanos(*reference.fact.ts_init())?;
+                if at <= terminal_at {
+                    frames
+                        .entry(at)
+                        .or_default()
+                        .references
+                        .push((reference.fact, reference.legacy_funding_mark));
+                }
+            }
+            for frame in frames.values_mut() {
+                frame.references.sort_by(|(left, _), (right, _)| {
+                    left.stable_order().cmp(&right.stable_order())
+                });
+            }
+            None
+        };
         Ok(Self {
+            cut,
+            minutes,
             frames: frames.into_iter().collect(),
             visible_marks: BTreeMap::new(),
             unpaired_mark_keys: BTreeSet::new(),
@@ -208,8 +348,22 @@ impl PerpetualReferences {
         })
     }
 
+    pub(super) fn prefetch<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope Scope<'scope, 'env>,
+    ) -> Result<Option<ScopedJoinHandle<'scope, ()>>, Error> {
+        self.minutes
+            .as_mut()
+            .map(|minutes| minutes.prefetch(scope))
+            .transpose()
+    }
+
     pub(super) fn next_frame(&self) -> Option<(u64, bool)> {
-        self.frames.front().map(|(at, frame)| (*at, frame.clock))
+        let scheduled = self.frames.front().map(|(at, frame)| (*at, frame.clock));
+        match self.minutes.as_ref().and_then(MinuteFrames::at) {
+            Some(at) if scheduled.is_none_or(|(next, _)| at < next) => Some((at, false)),
+            _ => scheduled,
+        }
     }
 
     pub(super) fn observe_economic_clock(&mut self, at: u64) {
@@ -227,11 +381,37 @@ impl PerpetualReferences {
         if self.next_frame().is_none_or(|(next, _)| next != at) {
             return Ok(());
         }
-        let (_, frame) = self.frames.pop_front().expect("visible reference frame");
+        let frame = if self.frames.front().is_some_and(|(time, _)| *time == at) {
+            self.frames.pop_front().expect("visible reference frame").1
+        } else {
+            ReferenceFrame::default()
+        };
+        if let Some(minutes) = &mut self.minutes
+            && minutes.at() == Some(at)
+        {
+            let [mark, index] = minutes.take()?;
+            let visible = OnlyTimestamp::from_unix_nanos(at.into())
+                .to_datetime_exact()
+                .map_err(|_| err("PERPETUAL_REFERENCE_SOURCE"))?
+                .to_string();
+            // 冻结切片已逐行核对领域对象。同一时刻各一路时，stable_order 固定为
+            // INDEX、MARK。修订和历史配对只出现在下方非分钟帧。
+            for (kind, raw) in [("INDEX", index), ("MARK", mark)] {
+                if raw["kind"] != kind || raw["ts_init"] != visible || raw["ts_event"] != visible {
+                    return Err(err("PERPETUAL_REFERENCE_SOURCE"));
+                }
+                owner.apply_finite_reference(Cow::Owned(raw), actor.broker(), at, None)?;
+            }
+        }
         self.last_visible = self.last_visible.max(at);
-        for (mark, raw, paired) in frame.references {
+        // 帧只负责交付顺序。原文按唯一事实身份从本会话已核验的切片借用。
+        for (mark, paired) in frame.references {
+            let raw = self
+                .cut
+                .fact(mark.fact_id())
+                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?;
             if raw["kind"] == "INDEX" {
-                owner.apply_finite_reference(&raw, actor.broker(), at, None)?;
+                owner.apply_finite_reference(Cow::Borrowed(raw), actor.broker(), at, None)?;
                 continue;
             }
             let id = mark.fact_id().to_string();
@@ -242,7 +422,7 @@ impl PerpetualReferences {
             if paired && older_slot {
                 self.historic_marks.insert(id.clone());
             } else {
-                match owner.apply_finite_reference(&raw, actor.broker(), at, None) {
+                match owner.apply_finite_reference(Cow::Borrowed(raw), actor.broker(), at, None) {
                     Ok(()) if !older_slot => self.last_mark = Some(mark),
                     Ok(()) => {}
                     Err(error)
@@ -259,12 +439,16 @@ impl PerpetualReferences {
                     Err(error) => return Err(error),
                 }
             }
-            let key = pair_key(&raw, &raw["ts_event"]);
+            // 显式回放以冻结行中的结算 MARK 身份配对，无需按每分钟估值建立查找表。
+            if self.funding_replay.is_some() {
+                continue;
+            }
+            let key = pair_key(raw, &raw["ts_event"]);
             if paired {
                 self.visible_marks
                     .entry(key)
                     .and_modify(|mark| *mark = None)
-                    .or_insert(Some((id, raw)));
+                    .or_insert(Some(id));
             } else {
                 self.unpaired_mark_keys.insert(key);
             }
@@ -303,8 +487,8 @@ impl PerpetualReferences {
                 funding.reason = Some("EXECUTION_FUNDING_CONFLICT".into());
                 break;
             }
-            let (mark_id, mark) = match &funding.mark {
-                FundingMark::Exact(mark) => (None, mark),
+            let mark_id = match &funding.mark {
+                FundingMark::Exact(id) => id,
                 FundingMark::Observed(key) => {
                     let Some(candidate) = self.visible_marks.get(key) else {
                         let reason = if self.unpaired_mark_keys.contains(key) {
@@ -315,11 +499,11 @@ impl PerpetualReferences {
                         funding.reason = Some(reason.into());
                         break;
                     };
-                    let Some((id, mark)) = candidate else {
+                    let Some(id) = candidate else {
                         funding.reason = Some("EXECUTION_FUNDING_MARK_AMBIGUOUS".into());
                         break;
                     };
-                    (Some(id), mark)
+                    id
                 }
             };
             // Reference visibility and the terminal drain do not certify an economic prefix.
@@ -327,12 +511,20 @@ impl PerpetualReferences {
                 funding.reason = Some("BROKER_ECONOMIC_PREFIX_UNPROVEN".into());
                 break;
             }
+            let mark = self
+                .cut
+                .fact(mark_id)
+                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?;
+            let rate = self
+                .cut
+                .fact(&funding.id)
+                .ok_or_else(|| err("PERPETUAL_REFERENCE_SOURCE"))?;
             let result = actor
                 .funding_history_at(&funding.cutoff, now)
                 .map_err(|error| Error(error.to_string()))
                 .and_then(|history| {
                     owner.apply_finite_reference(
-                        &funding.rate,
+                        Cow::Borrowed(rate),
                         actor.broker(),
                         now,
                         Some((mark, &history)),
@@ -348,7 +540,7 @@ impl PerpetualReferences {
                             }
                         });
                     }
-                    if let Some(mark_id) = mark_id {
+                    if matches!(&funding.mark, FundingMark::Observed(_)) {
                         self.historic_marks.remove(mark_id);
                     }
                     entry.remove();
@@ -419,3 +611,7 @@ impl PerpetualReferences {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/perpetual_reference.rs"]
+mod tests;

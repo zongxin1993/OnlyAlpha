@@ -2,12 +2,17 @@
 use crate::{
     admission::{AdmissionError as Error, AuthenticatedSubject, CommandId, exact_fields},
     integration::{self, FrozenInstallation},
+    memory::MemoryReservation,
     storage::{
         AuthoritySession, AuthorityTransaction, ControlWriter, PostgresSettings, canonical,
         sha256_hex,
     },
+    worker::minute::market_memory::{reserve, slots_and_text},
 };
-use onlyalpha_json::{Value, encode_record, json};
+use onlyalpha_domain::execution_history::{
+    ECONOMIC_PAGE_ROWS as WIDTH, EconomicPages, economic_page_rows,
+};
+use onlyalpha_json::{Value, compact_len, encode_record, json};
 use onlyalpha_wasm_host::frozen_source::{
     FrozenArtifact, FrozenReferences, FrozenRequest, REFERENCE_EXECUTION_WORLD,
     REFERENCE_VERIFIER_WORLD,
@@ -21,6 +26,13 @@ const INSTRUMENT: &str = integration::USDM_INSTRUMENT;
 const DAY: i64 = 86_400_000;
 const NS: i64 = 1_000_000;
 const MAX_SERIES: usize = 8 * 1024 * 1024;
+const PRICES: usize = 1440;
+const SLOTS: usize = 3;
+const DAILY_ROWS: usize = 2 * PRICES + SLOTS;
+
+fn role_count(role: &str) -> usize {
+    if role == "FUNDING" { SLOTS } else { PRICES }
+}
 
 fn text<'a>(record: &'a Value, key: &str) -> Result<&'a str> {
     record[key]
@@ -103,21 +115,14 @@ async fn publication(
     Ok(original)
 }
 
-pub(crate) struct References {
-    pub(crate) seals: Value,
-    pub(crate) series: BTreeMap<&'static str, Vec<Value>>,
+struct References {
+    seals: Value,
+    series: BTreeMap<&'static str, Vec<Value>>,
 }
 
-impl References {
-    fn bytes(&self) -> Result<usize> {
-        self.series.values().flatten().try_fold(
-            onlyalpha_json::compact_len(&self.seals),
-            |n, row| {
-                n.checked_add(onlyalpha_json::compact_len(row))
-                    .ok_or(Error::InputBudgetExceeded)
-            },
-        )
-    }
+pub(crate) struct ReferenceRange {
+    pub(crate) seals: Value,
+    pub(crate) pages: Value,
 }
 
 fn verify(
@@ -190,7 +195,7 @@ fn verify(
             return Err(Error::Conflict);
         }
         let output = session.read(&q, &objects).map_err(|_| Error::Corrupt)?;
-        let count = if role == "FUNDING" { 3 } else { 1440 };
+        let count = role_count(role);
         if output.rows.len() != count
             || output.fact_ids.len() != count
             || output
@@ -288,35 +293,145 @@ async fn recheck_day(
     verify_seals(tx, source, seals, false).await
 }
 
+// 每日只验读一次。按角色在全窗中的行号填页，日界和角色边界都不能提前截页。
+// 每路已填区间始终连续，最多留下首尾两页。封好的页不再解码或复制。
+struct Assembly<'a> {
+    days: usize,
+    count: usize,
+    pages: Vec<Value>,
+    seals: Vec<Value>,
+    memory: &'a mut MemoryReservation,
+    _workspace: MemoryReservation,
+    market: MemoryReservation,
+}
+
+impl<'a> Assembly<'a> {
+    fn new(days: usize, memory: &'a mut MemoryReservation, bars: &Value) -> Result<Self> {
+        let count = days
+            .checked_mul(DAILY_ROWS)
+            .filter(|n| *n != 0)
+            .ok_or(Error::Invalid)?;
+        let capacity = count.div_ceil(WIDTH);
+        // 三路原文加签发时单路组装、编码。FrozenReferences::read 每行至多 8192 字节，
+        // 六个边页另加一页紧凑正文、zlib 和 Base64 暂存。目录槽位在装配前预留。
+        const RAW: usize = WIDTH * (8192 + 1) + 1;
+        const TEMPORARY: usize = 5 * MAX_SERIES + (6 + 5) * RAW + 512;
+        let scratch = capacity
+            .checked_add(days)
+            .and_then(|n| n.checked_mul(size_of::<Value>()))
+            .and_then(|n| n.checked_add(TEMPORARY))
+            .ok_or(Error::InputBudgetExceeded)?;
+        // BAR 已在手中。参考页、日封存和装配中的临时页共用其剩余额度。
+        let market =
+            reserve(scratch, slots_and_text(bars)).map_err(|_| Error::InputBudgetExceeded)?;
+        let workspace = memory
+            .reserve_workspace(scratch)
+            .map_err(|_| Error::InputBudgetExceeded)?;
+        Ok(Self {
+            days,
+            count,
+            pages: vec![Value::Null; capacity],
+            seals: Vec::with_capacity(days),
+            memory,
+            _workspace: workspace,
+            market,
+        })
+    }
+
+    fn push(&mut self, mut day: References) -> Result<()> {
+        let mut base = 0;
+        for role in ROLES {
+            let width = role_count(role);
+            let rows = day
+                .series
+                .remove(role)
+                .filter(|rows| rows.len() == width)
+                .ok_or(Error::Corrupt)?;
+            self.place(base + self.seals.len() * width, rows)?;
+            base += self.days * width;
+        }
+        self.market
+            .grow_candidate(slots_and_text(&day.seals))
+            .map_err(|_| Error::InputBudgetExceeded)?;
+        self.memory.retain_history(compact_len(&day.seals))?;
+        self.seals.push(day.seals);
+        Ok(())
+    }
+
+    fn place(&mut self, mut start: usize, rows: Vec<Value>) -> Result<()> {
+        let mut remaining = rows.into_iter();
+        while remaining.len() != 0 {
+            let index = start / WIDTH;
+            let first = index * WIDTH;
+            let page = self.pages.get_mut(index).ok_or(Error::Corrupt)?;
+            let size = WIDTH.min(self.count - first);
+            if page.is_null() {
+                *page = Value::Array(vec![Value::Null; size]);
+            }
+            let slots = page.as_array_mut().ok_or(Error::Corrupt)?;
+            for (slot, row) in slots[start - first..].iter_mut().zip(&mut remaining) {
+                if !slot.is_null() || !row.is_object() {
+                    return Err(Error::Corrupt);
+                }
+                *slot = row;
+                start += 1;
+            }
+            if slots.iter().any(Value::is_null) {
+                continue;
+            }
+            let mut sealed = EconomicPages::encode(std::mem::take(slots))["pages"][0].take();
+            sealed["first"] = first.into();
+            self.market
+                .grow_candidate(slots_and_text(&sealed))
+                .map_err(|_| Error::InputBudgetExceeded)?;
+            self.memory.retain_history(compact_len(&sealed))?;
+            *page = sealed;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<ReferenceRange> {
+        if self.seals.len() != self.days || self.pages.iter().any(|page| !page.is_object()) {
+            return Err(Error::Corrupt);
+        }
+        let mut pages = EconomicPages::default().finish();
+        pages["count"] = self.count.into();
+        // 各页和封存正文已计费，只补外层对象、数组括号和逗号。
+        let separators = self.pages.len() - 1 + if self.days > 1 { self.days + 1 } else { 0 };
+        self.memory
+            .retain_history(compact_len(&pages) + separators)?;
+        pages["pages"] = Value::Array(self.pages);
+        let seals = if self.days == 1 {
+            self.seals.remove(0)
+        } else {
+            Value::Array(self.seals)
+        };
+        Ok(ReferenceRange { pages, seals })
+    }
+}
+
 pub(crate) async fn load_range(
     subject: &AuthenticatedSubject,
     settings: &PostgresSettings,
     writer: &ControlWriter,
     source: &Value,
-    memory: &mut crate::memory::MemoryReservation,
-) -> Result<References> {
-    if source["kind"] != "RECORDED_RANGE" {
-        let day = load(subject, settings, writer, source, None).await?;
-        memory.retain_history(day.bytes()?)?;
-        return Ok(day);
+    memory: &mut MemoryReservation,
+    bars: &Value,
+) -> Result<ReferenceRange> {
+    let parts = super::recorded_parts(source)?;
+    let mut assembly = Assembly::new(parts.len(), memory, bars)?;
+    for part in parts {
+        assembly.push(load(subject, settings, writer, &part, None).await?)?;
     }
-    let mut series: BTreeMap<&'static str, Vec<Value>> = BTreeMap::new();
-    let mut seals = Vec::new();
-    for part in super::recorded_parts(source)? {
-        let day = load(subject, settings, writer, &part, None).await?;
-        memory.retain_history(day.bytes()?)?;
-        seals.push(day.seals);
-        for (role, rows) in day.series {
-            series.entry(role).or_default().extend(rows);
-        }
+    let range = assembly.finish()?;
+    if source["kind"] == "RECORDED_RANGE" {
+        // 旧日授权可能在下一日加载期间变化。返回前在同一快照复核完整区间。
+        let mut reader = AuthoritySession::connect(settings).await?;
+        reader
+            .observe(async |tx| recheck(tx, subject, source, &range.seals, false).await)
+            .await?;
     }
-    // 旧日授权可能在下一日加载期间变化。返回前在同一快照复核完整区间。
-    let seals = Value::Array(seals);
-    let mut reader = AuthoritySession::connect(settings).await?;
-    reader
-        .observe(async |tx| recheck(tx, subject, source, &seals, false).await)
-        .await?;
-    Ok(References { series, seals })
+    Ok(range)
 }
 
 async fn load(
@@ -372,12 +487,63 @@ pub(crate) async fn acquire(
             writer,
             source,
             &mut crate::worker::history_memory()?,
+            &Value::Null,
         )
         .await?
+        .seals
     } else {
-        load(subject, settings, writer, source, paths).await?
+        load(subject, settings, writer, source, paths).await?.seals
     };
-    Ok(json!({"source":source,"seals":sealed.seals}))
+    Ok(json!({"source":source,"seals":sealed}))
+}
+
+/// 只供已核实原受理归属的本人历史使用。单笔查询仍统一隐藏无权和封存不符。
+pub(crate) async fn run_visible(
+    tx: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    source: &Value,
+) -> Result<bool> {
+    let access = check_run_source_access(tx, subject, source).await;
+    history_visibility(source, access, async |part: &Value| {
+        super::require_subject_source_grant(tx, subject, part).await
+    })
+    .await
+}
+
+async fn history_visibility(
+    source: &Value,
+    access: Result<()>,
+    mut grant: impl AsyncFnMut(&Value) -> Result<()>,
+) -> Result<bool> {
+    match access {
+        Ok(()) => return Ok(true),
+        Err(Error::Denied) => {}
+        Err(error) => return Err(error),
+    }
+    // 只有拒绝时才在同一事务中澄清授权。全部授权完整也不能放行原件未通过的 Run。
+    let parts = if source.get("kind").is_none() {
+        vec![source.clone()]
+    } else {
+        super::recorded_parts(source)?
+    };
+    let roles = if source["expected_type_id"] == CONTRACT {
+        ROLES.as_slice()
+    } else {
+        &[]
+    };
+    for mut part in parts {
+        for role in std::iter::once(None).chain(roles.iter().copied().map(Some)) {
+            if let Some(role) = role {
+                part["source_id"] = json!(role_source(role));
+            }
+            match grant(&part).await {
+                Ok(()) => {}
+                Err(Error::Denied) => return Ok(false),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Err(Error::MissingEvidence)
 }
 
 /// This is the access barrier for Run operations. Standalone trade BAR reads
@@ -437,31 +603,26 @@ pub(crate) fn check_commitments(
     seals: &Value,
     series: Option<&Value>,
 ) -> Result<()> {
-    if source["kind"] != "RECORDED_RANGE" {
-        return check_day(source, seals, series);
-    }
     let days = daily_seals(source, seals)?;
-    if let Some(all) = series {
-        exact_fields(all, &ROLES)?;
-        for role in ROLES {
-            let count = if role == "FUNDING" { 3 } else { 1440 };
-            if all[role].as_array().map(Vec::len)
-                != Some(days.len().checked_mul(count).ok_or(Error::Corrupt)?)
-            {
+    for (day, proof) in &days {
+        check_day(day, proof)?;
+    }
+    let Some(record) = series else { return Ok(()) };
+    let count = days.len().checked_mul(DAILY_ROWS).ok_or(Error::Corrupt)?;
+    let mut rows = economic_page_rows(record, count)
+        .map_err(|_| Error::Corrupt)?
+        .map(|row| row.map_err(|_| Error::Corrupt));
+    let mut body = Vec::with_capacity(MAX_SERIES);
+    for role in ROLES {
+        for (_, proof) in &days {
+            let actual = reference_digest(&mut rows, role_count(role), &mut body)?;
+            if proof[role]["evidence"]["rows_sha256"] != actual {
                 return Err(Error::Corrupt);
             }
         }
     }
-    for (i, (day, proof)) in days.into_iter().enumerate() {
-        let mut slice = json!({});
-        if let Some(all) = series {
-            for role in ROLES {
-                let count = if role == "FUNDING" { 3 } else { 1440 };
-                let rows = all[role].as_array().ok_or(Error::Corrupt)?;
-                slice[role] = Value::Array(rows[i * count..(i + 1) * count].to_vec());
-            }
-        }
-        check_day(&day, proof, series.map(|_| &slice))?;
+    if rows.next().is_some() {
+        return Err(Error::Corrupt);
     }
     Ok(())
 }
@@ -489,18 +650,52 @@ fn daily_seals<'a>(source: &Value, seals: &'a Value) -> Result<Vec<(Value, &'a V
     Ok(parts.into_iter().zip(items).collect())
 }
 
-fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()> {
+// 签发原文是 [fact_ids, rows]。按行写入 ID 摘要，仅暂存当日当前角色的规范行字节。
+// 传输页可以跨日或跨角色，消费准确的行数后在下一份封印接续。
+fn reference_digest(
+    rows: &mut impl Iterator<Item = Result<Value>>,
+    count: usize,
+    body: &mut Vec<u8>,
+) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"[[");
+    body.clear();
+    for i in 0..count {
+        let row = rows.next().ok_or(Error::Corrupt)??;
+        let fact = row["facts"]
+            .as_array()
+            .and_then(|facts| facts.last())
+            .ok_or(Error::Corrupt)?;
+        text(fact, "fact_id")?;
+        if i != 0 {
+            if body.len() == MAX_SERIES {
+                return Err(Error::Corrupt);
+            }
+            digest.update(b",");
+            body.push(b',');
+        }
+        digest.update(onlyalpha_json::compact_bytes(&fact["fact_id"]));
+        let available = MAX_SERIES - body.len();
+        onlyalpha_json::write_record(&row, &mut *body, available).map_err(|_| Error::Corrupt)?;
+    }
+    digest.update(b"],[");
+    digest.update(body.as_slice());
+    digest.update(b"]]");
+    Ok(onlyalpha_domain::execution_history::digest_hex(
+        &digest.finalize(),
+    ))
+}
+
+fn check_day(source: &Value, seals: &Value) -> Result<()> {
     window(source)?;
     exact_fields(seals, &ROLES)?;
-    if let Some(all) = series {
-        exact_fields(all, &ROLES)?;
-    }
     let mut version = None;
     for role in ROLES {
         let item = &seals[role];
         exact_fields(item, &["revision_fingerprint", "evidence"])?;
         let e = &item["evidence"];
-        let expected = if role == "FUNDING" { 3 } else { 1440 };
+        let expected = role_count(role);
         let data_version = text(&e["configuration"], "data_version")?;
         if e["role"] != role
             || e["configuration"]["kind"] != role
@@ -527,51 +722,108 @@ fn check_day(source: &Value, seals: &Value, series: Option<&Value>) -> Result<()
         {
             return Err(Error::Corrupt);
         }
-        if let Some(all) = series {
-            let rows = all[role]
-                .as_array()
-                .filter(|rows| rows.len() == expected)
-                .ok_or(Error::Corrupt)?;
-            let ids = rows
-                .iter()
-                .map(|row| {
-                    text(
-                        row["facts"]
-                            .as_array()
-                            .and_then(|facts| facts.last())
-                            .ok_or(Error::Corrupt)?,
-                        "fact_id",
-                    )
-                })
-                .collect::<Result<Vec<_>>>()?;
-            if e["rows_sha256"]
-                != sha256_hex(&onlyalpha_json::compact_array(&[&json!(ids), &all[role]]))
-            {
-                return Err(Error::Corrupt);
-            }
-        }
     }
     Ok(())
 }
 
 #[cfg(test)]
+pub(crate) use tests::simulated_daily_references;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::memory::{MemoryCharge, MemoryManager};
     use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
 
-    #[test]
-    fn two_days_bind_each_role_to_its_own_seal_in_order() {
-        // 受控 UTC 时钟，仅验证封存证据和分段顺序，不代表实际行情。
-        let pin = |start: i64, a: &str, b: &str| {
-            json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
-            "integration_revision_fingerprint":a.repeat(64),"market_data_revision_fingerprint":b.repeat(64),
-            "start_ns":start,"end_ns":start+DAY*NS})
-        };
-        let source = json!({"kind":"RECORDED_RANGE","source_id":CONTRACT,"expected_type_id":CONTRACT,
-            "environment":"GLOBAL","instrument_id":INSTRUMENT,"start_ns":0,"end_ns":2*DAY*NS,
+    #[tokio::test]
+    async fn history_skips_only_explicitly_denied_original_grants() {
+        let spot = json!({"source_id":"bar","expected_type_id":"spot"});
+        for access in [Ok(()), Err(Error::Corrupt), Err(Error::Unavailable)] {
+            assert_eq!(
+                history_visibility(&spot, access, async |_| panic!("不应重查授权")).await,
+                access.map(|()| true)
+            );
+        }
+        let denied = Err(Error::Denied);
+        assert_eq!(
+            history_visibility(&spot, denied, async |part: &Value| {
+                assert_eq!(part, &spot);
+                Ok(())
+            })
+            .await,
+            Err(Error::MissingEvidence)
+        );
+        assert_eq!(
+            history_visibility(&spot, denied, async |_| denied).await,
+            Ok(false)
+        );
+        assert_eq!(
+            history_visibility(&spot, denied, async |_| Err(Error::Unavailable)).await,
+            Err(Error::Unavailable)
+        );
+
+        // 模拟两个连续交易日。原件断链时仍按每日的原修订核对成交柱及三种参考价角色。
+        let (range, _, _) = simulated_daily_references(2);
+        let mut seen = Vec::new();
+        let visible = history_visibility(&range, denied, async |part: &Value| {
+            let role = text(part, "source_id")?;
+            seen.push((
+                part["integration_revision_fingerprint"].clone(),
+                role.to_owned(),
+            ));
+            if part["start_ns"] == DAY * NS && role == "binance.usdm.funding.archive" {
+                return denied;
+            }
+            Ok(())
+        })
+        .await;
+        assert_eq!(visible, Ok(false));
+        assert_eq!(seen.len(), 8);
+        for (day, keys) in seen.as_chunks::<4>().0.iter().enumerate() {
+            for ((revision, role), expected) in keys.iter().zip([
+                CONTRACT,
+                "binance.usdm.mark.archive",
+                "binance.usdm.index.archive",
+                "binance.usdm.funding.archive",
+            ]) {
+                assert_eq!(
+                    revision,
+                    &range["parts"][day]["integration_revision_fingerprint"]
+                );
+                assert_eq!(role, expected);
+            }
+        }
+        assert_eq!(
+            history_visibility(&range, denied, async |_| Ok(())).await,
+            Err(Error::MissingEvidence)
+        );
+    }
+
+    // 受控 UTC 时钟，每日独立修订。只模拟行身份与封存，不代表实际行情。
+    pub(crate) fn simulated_daily_references(days: i64) -> (Value, Value, Value) {
+        let parts: Vec<_> = (0..days)
+            .map(|day| {
+                json!({"integration_id":"f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",
+                "integration_revision_fingerprint":format!("{:064x}",2*day+1),
+                "market_data_revision_fingerprint":format!("{:064x}",2*day+2),
+                "start_ns":day*DAY*NS,"end_ns":(day+1)*DAY*NS})
+            })
+            .collect();
+        let mut source = json!({"kind":"RECORDED_RANGE","source_id":CONTRACT,"expected_type_id":CONTRACT,
+            "environment":"GLOBAL","instrument_id":INSTRUMENT,"start_ns":0,"end_ns":days*DAY*NS,
             "bar_semantic":OnlyBarSemantic::fixed_duration(1.into(),None).unwrap().to_record(),
-            "parts":[pin(0,"a","b"),pin(DAY*NS,"c","d")]});
-        let mut proofs = vec![];
+            "parts":parts});
+        if days == 1 {
+            source["kind"] = json!("RECORDED_REVISION");
+            let part = source.as_object_mut().unwrap().remove("parts").unwrap();
+            source
+                .as_object_mut()
+                .unwrap()
+                .extend(part[0].as_object().unwrap().clone());
+        }
+        let pool = MemoryManager::new(128 << 20).unwrap();
+        let mut held = pool.try_reserve(MemoryCharge::default()).unwrap();
+        let mut assembly = Assembly::new(days as usize, &mut held, &Value::Null).unwrap();
         let mut all = json!({"MARK":[],"INDEX":[],"FUNDING":[]});
         for (day, part) in super::super::recorded_parts(&source)
             .unwrap()
@@ -579,6 +831,7 @@ mod tests {
             .enumerate()
         {
             let mut proof = json!({});
+            let mut series = BTreeMap::new();
             for role in ROLES {
                 let count = if role == "FUNDING" { 3 } else { 1440 };
                 let ids: Vec<_> = (0..count).map(|i| format!("{day}-{role}-{i}")).collect();
@@ -598,20 +851,91 @@ mod tests {
                     .unwrap()
                     .1;
                 proof[role] = json!({"revision_fingerprint":fingerprint,"evidence":evidence});
-                all[role].as_array_mut().unwrap().extend(rows);
+                all[role]
+                    .as_array_mut()
+                    .unwrap()
+                    .extend(rows.iter().cloned());
+                series.insert(role, rows);
             }
-            proofs.push(proof);
+            assembly
+                .push(References {
+                    seals: proof,
+                    series,
+                })
+                .unwrap();
         }
-        let seals = Value::Array(proofs);
+        let range = assembly.finish().unwrap();
+        let bytes = 2 * (compact_len(&range.pages) + compact_len(&range.seals));
+        assert_eq!(pool.usage().reserved.workspace, bytes);
+        assert!(pool.usage().peak_bytes > bytes);
+        drop(held);
+        assert_eq!(pool.usage().reserved, MemoryCharge::default());
+        let original = ["MARK", "INDEX", "FUNDING"]
+            .into_iter()
+            .flat_map(|role| all[role].as_array().unwrap().iter().cloned());
+        assert_eq!(range.pages, EconomicPages::encode(original));
+        assert!(check_commitments(&source, &range.seals, Some(&all)).is_err());
+        (source, range.seals, range.pages)
+    }
+
+    #[test]
+    fn streamed_day_matches_the_original_seal_encoding_and_rejects_an_incomplete_fact() {
+        let digest = |rows: &Value| {
+            let items = rows.as_array().unwrap();
+            reference_digest(
+                &mut items.iter().cloned().map(Ok),
+                items.len(),
+                &mut Vec::new(),
+            )
+        };
+        let ids = json!(["报价\\\"\\n", "B"]);
+        let mut rows = json!([{"facts":[{"fact_id":"m"},{"fact_id":ids[0]}],"raw":"a,b"},
+            {"facts":[{"fact_id":"B"}],"value":"-0.00000001"}]);
+        let original = sha256_hex(&onlyalpha_json::compact_array(&[&ids, &rows]));
+        assert_eq!(digest(&rows).unwrap(), original);
+        rows[1]["value"] = json!("0.00000001");
+        assert_ne!(digest(&rows).unwrap(), original);
+        for missing in [Value::Null, json!("")] {
+            rows[1]["facts"][0]["fact_id"] = missing;
+            assert!(matches!(digest(&rows), Err(Error::Invalid)));
+        }
+        rows[0]["facts"] = json!([]);
+        assert!(matches!(digest(&rows), Err(Error::Corrupt)));
+    }
+
+    #[test]
+    fn reference_assembly_reserves_before_loading_and_keeps_single_day_seals() {
+        let pool = MemoryManager::new(1 << 20).unwrap();
+        let mut held = pool.try_reserve(MemoryCharge::default()).unwrap();
+        assert!(matches!(
+            Assembly::new(1, &mut held, &Value::Null),
+            Err(Error::InputBudgetExceeded)
+        ));
+        assert_eq!(pool.usage().reserved, MemoryCharge::default());
+        let (source, seals, pages) = simulated_daily_references(1);
+        assert!(seals.is_object());
+        check_commitments(&source, &seals, Some(&pages)).unwrap();
+    }
+
+    #[test]
+    fn two_days_bind_each_role_to_its_own_seal_in_order() {
+        let (source, seals, mut all) = simulated_daily_references(2);
         check_commitments(&source, &seals, Some(&all)).unwrap();
         let mut swapped = seals.clone();
         swapped.as_array_mut().unwrap().swap(0, 1);
         assert!(check_commitments(&source, &swapped, None).is_err());
-        let mark = all["MARK"].as_array_mut().unwrap();
-        mark.swap(0, 1440);
-        assert!(check_commitments(&source, &seals, Some(&all)).is_err());
-        all["MARK"].as_array_mut().unwrap().swap(0, 1440);
-        all["FUNDING"].as_array_mut().unwrap().pop();
+        let mut rows = economic_page_rows(&all, 5766)
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+        rows.swap(0, 1440);
+        let changed = EconomicPages::encode(rows.iter().cloned());
+        assert!(check_commitments(&source, &seals, Some(&changed)).is_err());
+        rows.swap(0, 1440);
+        rows.pop();
+        let short = EconomicPages::encode(rows);
+        assert!(check_commitments(&source, &seals, Some(&short)).is_err());
+        all["pages"][45]["first"] = json!(5759);
         assert!(check_commitments(&source, &seals, Some(&all)).is_err());
     }
 }

@@ -22,6 +22,8 @@ BACKTEST 的线性全仓开仓使用 schema 2 MARK_MAINTENANCE，输入绑定原
 
 Manager::new 接收配置和容量；apply 接收规范指令并返回 Effect，Effect::replay_input / record 暴露重放与结果记录。snapshot / snapshots 查询状态，release_quote 计算指定数量的释放结果。
 
+[`Manager::matches_context`](src/manager.rs) 核对完整配置和容量。`records()` 按入账顺序只读遍历全部原始指令及结果，平仓证明可以追溯到此前各页。`checkpoint_digest` 返回与对整个检查点调用 `digest` 一致的摘要。每笔只追加已验证的规范记录字节，继续核对原深度、节点数和字节上限。分叉只共享不可变记录，恢复时按原文逐条重建并核对完整检查点和摘要。
+
 公开入口以 [`src/lib.rs`](src/lib.rs) 为准；以下为当前公开模块和重导出，详细签名、方法和前置条件以源码及 `cargo doc` 为准。Rust 库接口不等同于面向 Web / Agent 的版本化控制 API。
 
 ```rust
@@ -53,6 +55,8 @@ cargo doc -p onlyalpha-margin --no-deps
 
 一级目录仅允许 `src/`、`tests/`、`examples/`、`benches/`，按需创建。编译资源归入 `src/`，专用测试数据随测试组织，共享参考数据使用根目录 `test-data/`。
 
-Manager::new 的显式 BACKTEST 配置可含正整数 observation_capacity，不能超过传入的生命周期容量。该格式生成 schema 2 检查点，observation_capacity_reached 读取历史计算额度。尖峰时 MARK_MAINTENANCE 不占用预留的成交、释放槽；额度用尽后新风险被拒绝，首次无法更新已开仓维护额使用 MARK_UNAVAILABLE 保留原始证据。一次连续缺证仅记录一个起点。带 model_notional_limit 的生产配置使用 covers_open_notional 按真实已开仓量核对最新单位合约名义，有限模型以外的欠证记录为 MARK_OUTSIDE_MODEL。新事实回到已知档、还有观测额度时才能确认新的完整维护额；反复退出并恢复模型的次数受同一额度约束。未选择此配置的原现金历史使用 schema 1。
+Manager::new 的显式 BACKTEST 配置可含正整数 observation_capacity，不能超过传入的生命周期容量。未绑定分钟输入时生成 schema 2 检查点，observation_capacity_reached 按累计维护记录核对额度。尖峰时 MARK_MAINTENANCE 不占用预留的成交、释放槽；额度用尽后新风险被拒绝，首次无法更新已开仓维护额使用 MARK_UNAVAILABLE 保留原始证据。一次连续缺证仅记录一个起点。带 model_notional_limit 的生产配置使用 covers_open_notional 按真实已开仓量核对最新单位合约名义，有限模型以外的欠证记录为 MARK_OUTSIDE_MODEL。新事实回到已知档、还有观测额度时才能确认新的完整维护额；反复退出并恢复模型的次数受同一额度约束。未选择此配置的原现金历史使用 schema 1。
+
+[冻结分钟永续回测](../../docs/margin_model.md#线性永续的入场与标记价)仅在未显式限制观测总量时向 Margin 传入 `minute_input_pin`。此时 `observation_capacity` 与履约容量均固定为 512。schema 3 按每页 512 条保留全部记录，检查点总量仍受 32 MiB 限制。换页后继续核验原有的命令、来源、成交、资金及前驱关系，恢复拒绝换页、缺行及非规范分段。
 
 性能基准入口与口径见 [BENCHMARK.md](BENCHMARK.md)。

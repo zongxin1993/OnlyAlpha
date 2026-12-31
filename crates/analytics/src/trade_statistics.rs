@@ -7,7 +7,7 @@ use bigdecimal::{BigDecimal, Signed, Zero};
 use onlyalpha_domain::numeric::OnlyDecimal;
 use std::{cmp::Ordering, collections::BTreeSet};
 
-pub const TRADE_STATISTICS_VERSION: &str = "ANALYTICS_TRADE_STATISTICS@1";
+pub const TRADE_STATISTICS_VERSION: &str = "ANALYTICS_TRADE_STATISTICS@2";
 
 /// A caller-verified flat-to-flat cycle and its economic amounts in the report currency.
 /// The caller verifies the currency projection when a fee component comes from another currency.
@@ -30,6 +30,11 @@ pub struct TradeStatisticsSettings {
     pub scope: PositionCycleScope,
     pub start_ns: i128,
     pub end_ns: i128,
+}
+
+impl TradeStatisticsSettings {
+    /// Maximum number of closed cycles in a single complete report.
+    pub const MAX_CYCLES: usize = MAX_OBSERVATIONS;
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -56,6 +61,9 @@ pub struct TradeStatisticsReport {
     pub holding_periods: Vec<HoldingPeriod>,
     pub win_rate: Metric<OnlyDecimal>,
     pub profit_factor: Metric<OnlyDecimal>,
+    /// Mean positive net PnL divided by the magnitude of mean negative net PnL.
+    /// Break-even cycles are excluded from both groups.
+    pub payoff_ratio: Metric<OnlyDecimal>,
     /// Mean net realized PnL in the report currency per closed cycle.
     pub expectancy: Metric<OnlyDecimal>,
 }
@@ -75,7 +83,7 @@ pub fn analyze_closed_trades(
             "invalid trade statistics window",
         ));
     }
-    if cycles.len() > MAX_OBSERVATIONS {
+    if cycles.len() > TradeStatisticsSettings::MAX_CYCLES {
         return Err(AnalyticsError::InvalidInput(
             "too many closed position cycles",
         ));
@@ -149,24 +157,35 @@ pub fn analyze_closed_trades(
     } else {
         Metric::Unavailable(UnavailableReason::MissingTradePnl)
     };
-    let (win_rate, profit_factor, expectancy) = if sample_count == 0 {
-        let unavailable = Metric::Unavailable(UnavailableReason::EmptySample);
-        (unavailable.clone(), unavailable.clone(), unavailable)
-    } else if complete_pnl_count < sample_count {
-        let unavailable = Metric::Unavailable(UnavailableReason::MissingTradePnl);
-        (unavailable.clone(), unavailable.clone(), unavailable)
-    } else {
-        let count = BigDecimal::from(sample_count as u64);
-        let winning = BigDecimal::from(outcomes.winning as u64);
-        let win_rate = Metric::Value(output_ratio(&winning, &count)?);
-        let profit_factor = if losses.is_zero() {
-            Metric::Unavailable(UnavailableReason::ZeroDenominator)
+    let [win_rate, profit_factor, payoff_ratio, expectancy] =
+        if sample_count == 0 || complete_pnl_count < sample_count {
+            let reason = if sample_count == 0 {
+                UnavailableReason::EmptySample
+            } else {
+                UnavailableReason::MissingTradePnl
+            };
+            std::array::from_fn(|_| Metric::Unavailable(reason))
         } else {
-            Metric::Value(output_ratio(&gains, &losses)?)
+            let count = BigDecimal::from(sample_count as u64);
+            let winning = BigDecimal::from(outcomes.winning as u64);
+            let win_rate = Metric::Value(output_ratio(&winning, &count)?);
+            let profit_factor = if losses.is_zero() {
+                Metric::Unavailable(UnavailableReason::ZeroDenominator)
+            } else {
+                Metric::Value(output_ratio(&gains, &losses)?)
+            };
+            let payoff_ratio = if outcomes.winning == 0 || outcomes.losing == 0 {
+                Metric::Unavailable(UnavailableReason::InsufficientSample)
+            } else {
+                // Use the original totals so neither group mean is rounded before division.
+                Metric::Value(output_ratio(
+                    &(&gains * BigDecimal::from(outcomes.losing as u64)),
+                    &(&losses * &winning),
+                )?)
+            };
+            let expectancy = Metric::Value(output_ratio(&(gains - losses), &count)?);
+            [win_rate, profit_factor, payoff_ratio, expectancy]
         };
-        let expectancy = Metric::Value(output_ratio(&(gains - losses), &count)?);
-        (win_rate, profit_factor, expectancy)
-    };
 
     Ok(TradeStatisticsReport {
         calculation_version: TRADE_STATISTICS_VERSION,
@@ -177,6 +196,7 @@ pub fn analyze_closed_trades(
         holding_periods: periods,
         win_rate,
         profit_factor,
+        payoff_ratio,
         expectancy,
     })
 }

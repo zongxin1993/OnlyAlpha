@@ -3,6 +3,7 @@ use super::{Error, FactorExpr, ResearchPanel, ResearchPlan, TargetExpr, Value, e
 use onlyalpha_execution::digest;
 use onlyalpha_research_statistics::time_series as stats;
 use serde_json::json;
+pub use stats::Descriptive;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling {
@@ -36,7 +37,8 @@ impl Study {
             return Err(error("RESEARCH_WINDOW"));
         }
         let n = width / bar;
-        if !(4..=4096).contains(&n)
+        // 两段分别统计。单段最多 4,096 项，奇数行时后段多一项。
+        if !(4..=8192).contains(&n)
             || horizon == 0
             || horizon >= n as usize / 2
             || sampling.expected_block_length <= horizon
@@ -120,6 +122,28 @@ impl Study {
         rows: &[Value],
         statistics: &[Value],
     ) -> Result<(), Error> {
+        self.verified_observations(source, rows, statistics)
+            .map(drop)
+    }
+
+    /// 在原计划、轴和两段统计均核对后构造描述性分析。原发布、标的和来源授权由宿主核实。
+    /// 特征保留每段最后一根，只有远期收益排除越过段尾的标签。
+    pub fn describe(
+        &self,
+        source: &Value,
+        rows: &[Value],
+        statistics: &[Value],
+    ) -> Result<Descriptive, Error> {
+        let observations = self.verified_observations(source, rows, statistics)?;
+        Descriptive::new(self.segments(source, &observations, &fingerprint(&source["study"])?)?)
+    }
+
+    fn verified_observations(
+        &self,
+        source: &Value,
+        rows: &[Value],
+        statistics: &[Value],
+    ) -> Result<Vec<stats::Observation>, Error> {
         let invalid = || error("RESEARCH_COMPLETION_MISMATCH");
         let window = ((self.end - self.start) / self.bar) as usize;
         let warmup = rows.len().checked_sub(window).ok_or_else(invalid)?;
@@ -168,7 +192,7 @@ impl Study {
         for ((plan, sample), record) in segments.into_iter().zip(statistics) {
             plan.verify_segment(sample, record)?;
         }
-        Ok(())
+        Ok(observations)
     }
 
     pub fn target(&self) -> Result<TargetExpr, Error> {

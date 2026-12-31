@@ -70,6 +70,7 @@ fn execution_capabilities_require_matching_probes() {
         json!({
             "contract":if spot {"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1"}else{"ONLYALPHA_MINUTE_USDM_EXECUTION_PROBE_V1"},
             "profile":if spot {cash_profile}else{linear_profile},
+            "strategy_entries":if spot {json!(["official_minute_spot_round_trip","moving_average_strategy","weighted_spot_strategy"])}else{json!(["official_minute_usdm_day_long","weighted_usdm_strategy"])},
             "market":if spot {"BINANCE_SPOT"}else{"BINANCE_USDM"},
             "execution_config_version":if spot {4}else{3},"account_checkpoint_version":5,
             "bars":12,"trades":2,"fill_sequences":[2,12],

@@ -1,6 +1,7 @@
 //! Human confirmation and explicit publication of a scoped Agent factor proposal.
 
 mod authoring;
+mod observation;
 mod proposals;
 mod records;
 
@@ -18,11 +19,31 @@ use crate::{
     },
 };
 use authoring::{Publish, load_authoring, publish, read_publication, save_draft};
+pub(crate) use proposals::ProposalKey;
 use proposals::{
-    CONFIRM, GRANT, REVOKE, STAGE, grant_for_credential, load_confirmation, load_grant,
-    load_snapshot, lock_lineage, verified_head, write_grant, write_snapshot,
+    CONFIRM, GRANT, REVOKE, STAGE, grant_for_key, load_confirmation, load_grant, load_snapshot,
+    lock_lineage, verified_head, write_grant, write_snapshot,
 };
 use records::{Intent, Stamp, fingerprint, required_pin, verify_absent};
+
+pub(crate) fn valid_factor_id(id: &str) -> bool {
+    id.strip_prefix("private.factor.").is_some_and(|name| {
+        name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+            && name.split(['.', '_', '-']).all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            })
+    })
+}
+
+pub(crate) fn publication_fields() -> std::collections::BTreeSet<String> {
+    ["open", "high", "low", "close", "volume"]
+        .map(str::to_owned)
+        .into_iter()
+        .collect()
+}
 
 /// Inputs to the Human-authorized, bounded Agent staging grant.
 pub struct ProposalGrant {
@@ -51,6 +72,8 @@ pub struct StageFactorProposal {
     pub usage_summary: String,
     pub hypothesis: String,
     pub expected_proposal_fingerprint: Option<String>,
+    /// 首版为 None。修改已发布的因子时必须指定读取时的不可变版本。
+    pub expected_revision_fingerprint: Option<String>,
     pub expected_draft_fingerprint: Option<String>,
     pub expected_display_fingerprint: Option<String>,
 }
@@ -61,6 +84,7 @@ pub struct ConfirmedFactor {
     command_id: CommandId,
     proposal_fingerprint: String,
     factor_id: String,
+    base_revision_fingerprint: Option<String>,
     draft_fingerprint: String,
     display_fingerprint: String,
 }
@@ -104,6 +128,7 @@ impl PublishedFactor {
                 command_id: CommandId::parse("cba193dd-caf1-4132-b358-fe19a36c659a").unwrap(),
                 proposal_fingerprint: "a".repeat(64),
                 factor_id: format!("private.factor.{name}"),
+                base_revision_fingerprint: None,
                 draft_fingerprint: "b".repeat(64),
                 display_fingerprint: "c".repeat(64),
             },
@@ -122,6 +147,10 @@ impl PublishedFactor {
     }
     pub fn revision_fingerprint(&self) -> &str {
         &self.revision_fingerprint
+    }
+    /// 原确认所依据的已发布版本。首版没有父版本。
+    pub fn parent_revision_fingerprint(&self) -> Option<&str> {
+        self.confirmed.base_revision_fingerprint.as_deref()
     }
     pub fn source_sha256(&self) -> &str {
         &self.source_sha256
@@ -333,11 +362,33 @@ impl FactorConfirmationService {
         command: CommandId,
         input: StageFactorProposal,
     ) -> Result<String> {
+        let key = ProposalKey::parse(credential)?;
+        self.stage_with_key(&key, None, command, input).await
+    }
+
+    pub(crate) async fn stage_scoped(
+        &self,
+        key: &ProposalKey,
+        service: &str,
+        command: CommandId,
+        input: StageFactorProposal,
+    ) -> Result<String> {
+        self.stage_with_key(key, Some(service), command, input)
+            .await
+    }
+
+    async fn stage_with_key(
+        &self,
+        key: &ProposalKey,
+        service: Option<&str>,
+        command: CommandId,
+        input: StageFactorProposal,
+    ) -> Result<String> {
         let body = proposals::stage_body(&input)?;
         self.write(async |ctx| {
             ctx.lock_command(&command).await?;
             let tx = ctx.sql();
-            let grant = grant_for_credential(tx, credential).await?;
+            let grant = grant_for_key(tx, key, service, true).await?;
             let intent = Intent::proposal(
                 &command,
                 STAGE,
@@ -353,6 +404,7 @@ impl FactorConfirmationService {
                 if previous.effect != json!({"proposal_fingerprint":pin}) || saved != snapshot {
                     return Err(Error::Corrupt);
                 }
+                grant.require_active_at(Stamp::now(tx).await?.unix_ms)?;
                 return Ok(pin);
             }
             lock_lineage(tx, factor_id).await?;
@@ -361,16 +413,15 @@ impl FactorConfirmationService {
                 return Err(Error::Conflict);
             }
             head.verify_capacity()?;
-            load_authoring(tx, factor_id)
+            load_authoring(tx, factor_id, &grant.owner)
                 .await?
                 .verify_bases(&snapshot)?;
             write_snapshot(tx, &grant, &snapshot, &pin).await?;
+            // 仍持有授权行锁。用同一份服务器受理时间核对到期边界，超期整笔回滚。
+            let accepted = Stamp::now(tx).await?;
+            grant.require_active_at(accepted.unix_ms)?;
             intent
-                .finish(
-                    tx,
-                    json!({"proposal_fingerprint":pin}),
-                    &Stamp::now(tx).await?,
-                )
+                .finish(tx, json!({"proposal_fingerprint":pin}), &accepted)
                 .await?;
             Ok(pin)
         })
@@ -399,7 +450,7 @@ impl FactorConfirmationService {
             ctx.lock_commands([&command, &save_command, &display_command]).await?;
             let tx = ctx.sql();
             if intent.read(tx).await?.is_some() {
-                return load_confirmation(tx, owner, &command).await;
+                return authoring::read_confirmation(tx, owner, &command).await;
             }
             let snapshot = load_snapshot(tx, proposal_fingerprint, owner).await?;
             let factor_id = records::text(&snapshot, "factor_id")?;
@@ -423,7 +474,9 @@ impl FactorConfirmationService {
     ) -> Result<ConfirmedFactor> {
         AuthoritySession::connect(&self.settings)
             .await?
-            .control_snapshot(async |ctx| load_confirmation(ctx.sql(), subject.id(), command).await)
+            .control_snapshot(async |ctx| {
+                authoring::read_confirmation(ctx.sql(), subject.id(), command).await
+            })
             .await
     }
 

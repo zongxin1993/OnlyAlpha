@@ -68,20 +68,25 @@ fn perpetual_sample() -> Value {
     .unwrap()
 }
 
-#[test]
-fn funding_observations_never_carry_an_old_rate_into_a_later_slot() {
-    const AT: u64 = 1_788_249_600_000_000_000; // 模拟时钟 2026-09-01 08:00 UTC
-    const HOUR: u64 = 3_600_000_000_000;
-    let sample = perpetual_sample();
+const AT: u64 = 1_788_249_600_000_000_000; // 模拟时钟 2026-09-01 08:00 UTC
+
+fn simulated_funding_row(sample: &Value) -> Value {
     let raw = r#"{"at":"2026-09-01T08:00:00Z","price":"31.00","rate":"0.001"}"#;
-    let rows = json!([{
+    json!({
         "raw":raw, "raw_sha256":sha(raw.as_bytes()),
         "facts":[sample["inputs"][5]["payload"]["fact"],sample["inputs"][6]["payload"]["fact"]],
         "funding_timing":{
             "version":1,"kind":"CONTROLLED_REPLAY","slot_ns":AT,"exact_ns":AT,
             "cutoff_ns":AT,"observed_ns":AT,"rule_version":"offline-v1","before":[],"after":[],
         },
-    }]);
+    })
+}
+
+#[test]
+fn funding_observations_never_carry_an_old_rate_into_a_later_slot() {
+    const HOUR: u64 = 3_600_000_000_000;
+    let sample = perpetual_sample();
+    let rows = json!([simulated_funding_row(&sample)]);
     let cut =
         OnlyMarketSourceCut::read_record(&rows, &sha(&serde_json::to_vec(&rows).unwrap())).unwrap();
     // 08:00 有原件，09:00 仍计划结算但缺原件，10:00 起规则暂停。
@@ -113,6 +118,80 @@ fn funding_observations_never_carry_an_old_rate_into_a_later_slot() {
             .unwrap()
             .is_empty()
     );
+}
+
+#[test]
+fn minute_pages_bind_both_price_roles_and_keep_the_original_funding_pair() {
+    use crate::execution_history::{EconomicPages, record_array_digest};
+    use crate::time::OnlyTimestamp;
+
+    // 受控整点结算。07:01 起的 65 根模拟分钟柱让 INDEX 跨过第一个 128 行页尾。
+    const MINUTE: u64 = 60_000_000_000;
+    let start = AT - 59 * MINUTE;
+    let end = start + 65 * MINUTE;
+    let sample = perpetual_sample();
+    let replay = FundingReplay::from_record(&json!({
+        "sample_start_ns":start, "sample_end_ns":end,
+        "rule_segments":[{"start_ns":start,"end_ns":end,"schedule":sample["config"]["perpetual"]["funding_schedule"]}]
+    })).unwrap();
+    let mut rows = Vec::new();
+    for role in ["MARK", "INDEX"] {
+        for i in 1..=65 {
+            let at = OnlyTimestamp::from_unix_nanos((start + i * MINUTE).into())
+                .to_datetime_exact()
+                .unwrap()
+                .to_string();
+            let raw = format!("simulated,{role},{i}");
+            let digest = sha(raw.as_bytes());
+            let mut fact = sample["inputs"][0]["payload"]["fact"].clone();
+            fact["fact_id"] = json!(format!("{role}-{i}"));
+            fact["kind"] = json!(role);
+            fact["ts_event"] = json!(at);
+            fact["ts_init"] = json!(at);
+            fact["source_record_hash"] = json!(digest);
+            fact["provider_evidence_id"] = fact["fact_id"].clone();
+            rows.push(json!({"raw":raw,"raw_sha256":digest,"facts":[fact]}));
+        }
+    }
+    rows.push(simulated_funding_row(&sample));
+    let read = |rows: &[Value], digest: &str| {
+        OnlyMarketSourceCut::read_minute_pages(
+            &EconomicPages::encode(rows.iter().cloned()),
+            digest,
+            &replay,
+            |_, _| Ok::<(), super::OnlyDomainError>(()),
+        )
+    };
+    let digest = record_array_digest(&rows);
+    let cut = read(&rows, &digest).unwrap();
+    assert_eq!(cut.fingerprint(), digest);
+    assert_eq!(cut.minute_reference_count(), Some(130));
+    assert!(cut.fact("MARK-1").is_none());
+    assert!(rows.iter().all(|row| cut.contains(&row["facts"][0])));
+    let (mark, rate) = (&rows[130]["facts"][0], &rows[130]["facts"][1]);
+    assert_eq!(cut.fact("funding-50"), Some(rate));
+    assert!(cut.contains_same_row(mark, rate));
+    assert!(!cut.contains_same_row(&rows[58]["facts"][0], rate));
+    assert_eq!(cut.funding_observations(&replay, end).unwrap().len(), 1);
+    let mut altered = rows[0]["facts"][0].clone();
+    altered["value"]["value"] = json!("31.00");
+    assert!(!cut.contains(&altered));
+    let mut forged = rows.clone();
+    forged[0]["facts"][0] = altered;
+    assert!(read(&forged, &digest).is_err());
+    for (index, field, value) in [
+        (128, "fact_id", json!("MARK-1")),
+        (0, "fact_id", json!("funding-50")),
+        (129, "kind", json!("MARK")),
+        (65, "ts_init", rows[1]["facts"][0]["ts_init"].clone()),
+        (64, "source_record_hash", rows[0]["raw_sha256"].clone()),
+    ] {
+        let mut changed = rows.clone();
+        changed[index]["facts"][0][field] = value;
+        assert!(read(&changed, &record_array_digest(&changed)).is_err());
+    }
+    rows[130].as_object_mut().unwrap().remove("funding_timing");
+    assert!(read(&rows, &record_array_digest(&rows)).is_err());
 }
 
 fn source_row() -> Value {

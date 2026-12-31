@@ -1,4 +1,4 @@
--- The exact relation ACL comes from 0077–0083, 0086–0087 and 0089–0091.
+-- 对照原授权迁移逐项核对权限，组合修订只允许控制角色读取和追加。
 -- Each row records group(s), one privilege, relation(s) and the allowed columns.
 WITH
 capabilities(position, role_name) AS (VALUES
@@ -14,6 +14,8 @@ database_row AS (
     SELECT oid, datacl FROM pg_database WHERE datname = current_database()
 ),
 relation_policy(role_positions, privilege, relations, columns) AS (VALUES
+        ('1', 'SELECT', 'research_blend_revision', ''),
+        ('1', 'INSERT', 'research_blend_revision', ''),
         ('1', 'SELECT', 'market_reference_seal', ''),
         ('1', 'INSERT', 'market_reference_seal', ''),
         ('1', 'SELECT', 'market_acquisition_source_origin', ''),

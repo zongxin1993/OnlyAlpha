@@ -75,3 +75,26 @@ pub fn parse_record(bytes: &[u8], max_bytes: usize) -> Result<Value, JsonError> 
     check_record(&value, 0, false)?;
     Ok(value)
 }
+
+/// 只接受逐字节等于紧凑编码的持久化记录。普通文档仍用 parse_value。
+/// 键有序且唯一、数字保真和完全消费均由重编码逐字比较确认。
+pub fn parse_compact_record(bytes: &[u8], max_bytes: usize) -> Result<Value, JsonError> {
+    if bytes.len() > max_bytes {
+        return Err(JsonError::ResourceLimit);
+    }
+    // Serde 的 Value 读者会重解释两个保留键。含 '$' 或转义的输入走通用
+    // 记录读者，避免在比较原文前就重解释伪装的 RawValue 或精确数字。
+    let value = if bytes.contains(&b'$') || bytes.contains(&b'\\') {
+        parse_record(bytes, max_bytes)?
+    } else {
+        // 此处的节点、对象成员和数字长度上限均等于字节预算。每个都至少
+        // 占一个输入字节；容器深度仍由 Serde 及持久化记录规则核实。
+        let value = serde_json::from_slice(bytes).map_err(|_| JsonError::Syntax)?;
+        check_record(&value, 0, false)?;
+        value
+    };
+    if !crate::compact_matches(&value, bytes) {
+        return Err(JsonError::Syntax);
+    }
+    Ok(value)
+}

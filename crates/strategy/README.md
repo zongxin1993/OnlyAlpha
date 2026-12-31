@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+[`InstrumentStrategy::declared_factors`](src/callback.rs) 默认返回作者的 `FACTORS`。组合策略从冻结参数独立声明别名，原生装载器核对实际绑定与声明完全相同。[`weighted`](src/weighted.rs) 的 `valid_alias`、`weights`、`aliases` 校验 2 至 8 个 `weight_q18_<别名>` 非零有符号整数权重，绝对值合计必须为 10¹⁸。`signal_inputs` 按别名连接权重与当前有效值，绑定不齐时报错，成员缺值时返回 `None`。`long_action` 接受当前只读上下文及调用方提供的定点求和函数，返回 `LongAction`。正信号空仓开多，负信号按实际多仓平仓，零、缺值或在途维持。时间错位、非预期空头或求和失败均返回 `StrategyError`。
+
 [`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
 
 [`CallbackStrategy`](src/callback.rs) 是 Rust 宿主的回调端口，提供已核验的策略定义、执行绑定指纹及两种回调。WASM 宿主实现此端口。受信任的原生宿主先核验可执行文件 SHA-256，用 `NativeInstrumentRegistry` 和 `NativePortfolioRegistry` 分别安装单标的与组合静态入口。每种入口表只安装一次，并拒绝同名条目。`artifact_manifest` 将可执行文件摘要与对应的 `ENTRY_POINT` 绑定。`load` 核对冻结定义中的清单摘要、触发类型和因子声明，再使用登记的回调。组合装载接受 `PortfolioWeeklyClose`，成功后可交给 Runtime 的 `PortfolioCallback`。回测参数从冻结上下文读取。

@@ -1,6 +1,52 @@
 use super::*;
 
 #[test]
+fn compact_record_reader_matches_strict_validation_and_original_bytes() {
+    let equivalent = |raw: &[u8]| {
+        let original = parse_record(raw, raw.len())
+            .ok()
+            .filter(|v| compact_matches(v, raw));
+        let actual = parse_compact_record(raw, raw.len());
+        assert_eq!(actual.ok(), original);
+        if !raw.is_empty() {
+            assert_eq!(
+                parse_compact_record(raw, raw.len() - 1),
+                Err(JsonError::ResourceLimit)
+            );
+        }
+    };
+    for raw in [
+        r#"[{"a":1,"b":"中文"},{"n":90071992547409931234567890}]"#,
+        r#"{"a":1,"a":1}"#,
+        r#"{"b":2,"a":1}"#,
+        r#"{"a":{"x":1,"x":2}}"#,
+        r#"{"\u0061":1,"a":1}"#,
+        r#"{"$serde_json::private::Number":"42"}"#,
+        r#"{"\u0024serde_json::private::RawValue":"0"}"#,
+        r#"{"!":1,"$serde_json::private::RawValue":"0"}"#,
+        r#"{"msg":"a\nb\\c"}"#,
+        "[1, 2]",
+        "[1]0",
+        "-0",
+        "0.000000000000000001",
+        "1e-4096",
+        "1.0e+8",
+        "false",
+        "null",
+        "{}",
+        "",
+        "[",
+        "true ",
+    ] {
+        equivalent(raw.as_bytes());
+    }
+    equivalent(b"[\xff]");
+    for depth in [126, 127, 128] {
+        equivalent(format!("{}0{}", "[".repeat(depth), "]".repeat(depth)).as_bytes());
+    }
+}
+
+#[test]
 fn compact_comparison_rejects_changed_prefix_and_suffix() {
     let value = json!({"example":["西",true,37]});
     let raw = r#"{"example":["西",true,37]}"#.as_bytes();

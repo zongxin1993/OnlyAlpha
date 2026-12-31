@@ -7,7 +7,19 @@ use onlyalpha_json::{Value, compact_text, json, record_fields};
 use onlyalpha_wasm_host::is_valid_sha256_hex as pin;
 use std::collections::BTreeMap;
 
+mod analysis;
+mod curve;
+mod daily;
+mod signals;
+mod study;
+pub(crate) use curve::CurveRisk;
+pub(crate) use study::{Signals, Study};
+#[cfg(test)]
+pub(crate) use study::{describe, project};
 mod minute;
+#[cfg(test)]
+pub(crate) use minute::{check_minute_report, check_signal_page};
+mod pages;
 mod payload;
 pub(crate) use payload::Payload;
 mod research;
@@ -17,14 +29,15 @@ pub(crate) use spot::check_probe;
 mod query;
 mod reader;
 pub(crate) use query::{
-    charge_report, read_member, read_statistics, report_frame, report_manager, reserve_report,
-    snapshot,
+    BacktestRead, ResearchComparison, charge_report, comparison_identity, read_backtest,
+    read_member, read_signals, read_statistics, read_study, report_frame, report_manager,
+    research_comparison, reserve_report, snapshot,
 };
 pub use reader::{Observation, Published, observe, observe_readonly, read};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{minute_roundtrip, research_candidate};
+pub(crate) use tests::{minute_roundtrip, research_candidate, research_roundtrip};
 
 // 0078 的单条物理记录限制。大回测成员分块，逻辑长度按实际内存核算。
 pub(crate) const ROW_BYTES: usize = 128 << 20;

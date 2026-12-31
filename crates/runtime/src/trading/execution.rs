@@ -14,7 +14,7 @@ use onlyalpha_domain::{
     time::OnlyTimestamp,
 };
 use serde_json::Value;
-use std::collections::VecDeque;
+use std::{borrow::Cow, collections::VecDeque};
 
 pub struct Admission {
     pub facts: Vec<Value>,
@@ -60,9 +60,10 @@ pub trait EconomicOwner {
     ) -> Result<Vec<onlyalpha_strategy::callback::OpenOrder>> {
         Err(error("TRADING_ORDER_VIEW_UNAVAILABLE"))
     }
+    /// 交付有限回测的参考价或资金费原件。分钟参考价移交所有权，冻结切片内的原件可借用。
     fn apply_finite_reference(
         &mut self,
-        _: &Value,
+        _: Cow<'_, Value>,
         _: &onlyalpha_broker::MemoryBroker,
         _: u64,
         _: Option<(&Value, &onlyalpha_broker::source::SourceHistory)>,

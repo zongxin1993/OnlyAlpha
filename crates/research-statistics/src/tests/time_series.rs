@@ -39,6 +39,380 @@ fn observations(rows: usize) -> Vec<Observation> {
         .collect()
 }
 
+// 模拟十纳秒网格和同一冻结研究的两个等长样本。
+fn plans(start: i64, n: usize) -> [Plan; 2] {
+    let mut dev = plan(n);
+    let width = dev.end_ns;
+    dev.start_ns = start;
+    dev.end_ns = start + width;
+    dev.family = [start, start + width]
+        .into_iter()
+        .flat_map(|at| {
+            [Metric::Pearson, Metric::Spearman].map(|metric| Comparison {
+                start_ns: at,
+                end_ns: at + width,
+                horizon_bars: 1,
+                metric,
+            })
+        })
+        .collect();
+    let mut oos = dev.clone();
+    oos.start_ns += width;
+    oos.end_ns += width;
+    oos.family.reverse();
+    [dev, oos]
+}
+
+fn describe(start: i64, n: usize, rows: &[Observation]) -> Descriptive {
+    let [dev, oos] = plans(start, n);
+    let split = rows.partition_point(|r| r.timestamp_ns < oos.start_ns);
+    Descriptive::new([(dev, &rows[..split]), (oos, &rows[split..])]).unwrap()
+}
+
+#[test]
+fn descriptive_reuses_development_cutoffs_and_preserves_gaps() {
+    let mut rows = observations(20);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.target = Some((i % 10).to_string());
+        row.feature = Some(
+            if i < 10 {
+                i
+            } else {
+                [9, 0, 1, 9, 4, 8, 1, 0, 1, 1][i - 10]
+            }
+            .to_string(),
+        );
+    }
+    rows[11].target = None;
+    rows[12].feature = None;
+    rows.remove(17);
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!(["1", "3", "5", "7"]));
+    let dev = &result["samples"][0];
+    assert_eq!(dev["adjacent_pairs"], "9");
+    assert_eq!(dev["transition_rate"], "0.444444444444");
+    assert_eq!(dev["autocorrelation"]["decimal_value"], "1");
+    assert_eq!(dev["buckets"][4]["complete_pairs"], "1");
+    assert_eq!(dev["spread"], "7.5");
+    let oos = &result["samples"][1];
+    assert_eq!(oos["missing_signals"], "2");
+    assert_eq!(oos["missing_targets"], "1");
+    assert_eq!(oos["boundary_exclusions"], "1");
+    assert_eq!(oos["signal_count"], "8");
+    assert_eq!(oos["adjacent_pairs"], "5");
+    assert_eq!(oos["transitions"], "4");
+    assert_eq!(oos["transition_rate"], "0.8");
+    assert_eq!(
+        oos["buckets"][0],
+        json!({"level":"1","signal_count":"4","complete_pairs":"2","mean_return":"7"})
+    );
+    assert_eq!(oos["buckets"][4]["mean_return"], "2.666666666667");
+    assert_eq!(oos["spread"], "-4.333333333333");
+}
+
+#[test]
+fn descriptive_handles_ties_empty_development_and_single_rounding() {
+    let mut rows = observations(20);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(if i < 8 {
+            "-0.00".into()
+        } else {
+            (i - 7).to_string()
+        });
+        row.target = Some(
+            if i < 8 {
+                "-0.0000000000015"
+            } else {
+                "-0.0000000000005"
+            }
+            .to_owned(),
+        );
+    }
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!(["0", "0", "0", "0"]));
+    let dev = &result["samples"][0];
+    assert_eq!(dev["buckets"][0]["signal_count"], "8");
+    assert_eq!(dev["buckets"][0]["mean_return"], "-0.000000000002");
+    assert!(dev["buckets"][1]["mean_return"].is_null());
+    assert_eq!(dev["buckets"][4]["mean_return"], "0");
+    assert_eq!(dev["spread"], "0.000000000001");
+    assert!(result["samples"][1]["spread"].is_null());
+    for row in &mut rows[..10] {
+        row.feature = None;
+    }
+    let result = describe(0, 10, &rows).distribution().unwrap();
+    assert_eq!(result["boundaries"], json!([]));
+    let oos = &result["samples"][1];
+    assert_eq!(oos["signal_count"], "10");
+    assert_eq!(oos["autocorrelation"]["decimal_value"], "1");
+    assert_eq!(oos["buckets"].as_array().unwrap().len(), 5);
+    assert!(
+        oos["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|b| b["signal_count"] == "0" && b["mean_return"].is_null())
+    );
+    assert!(oos["transition_rate"].is_null());
+}
+
+#[test]
+fn horizon_views_distinguish_signal_changes_from_return_sample_changes() {
+    let mut rows = observations(20);
+    for row in &mut rows {
+        row.target = Some("1".into());
+    }
+    rows[0].feature = None;
+    rows[9].target = Some("90".into());
+    for row in &mut rows[10..] {
+        row.target = None;
+    }
+    let original = describe(0, 10, &rows);
+    assert_eq!(original.mean_returns(), [Some("1".into()), None]);
+    rows[9].feature = None;
+    let tail = describe(0, 10, &rows);
+    assert!(!original.same_signals(&tail));
+    assert!(original.same_return_sample(&tail));
+    rows[2].target = Some("1.5".into());
+    let changed = describe(0, 10, &rows);
+    assert!(tail.same_signals(&changed));
+    assert!(!tail.same_return_sample(&changed));
+    assert_eq!(changed.mean_returns()[0].as_deref(), Some("1.0625"));
+    // 相同数量、相同收益、不同入样时刻。
+    rows[2].target = Some("1".into());
+    rows[0].feature = Some("0".into());
+    rows[1].feature = None;
+    assert!(!tail.same_return_sample(&describe(0, 10, &rows)));
+}
+
+#[test]
+fn descriptive_pairs_features_by_role_and_time_even_without_targets() {
+    let mut rows = observations(11);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some([0, 1, 1, 2, 3, 4, 4, 4, 4, 4, 4][i].to_string());
+        row.target = None;
+    }
+    let left = describe(0, 5, &rows[..10]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(i.to_string());
+    }
+    rows[7].feature = None;
+    rows.remove(8);
+    let right = describe(10, 5, &rows[1..]);
+    let pairs = left.correlations(&right).unwrap();
+    let dev = &pairs[0];
+    assert_eq!(dev["start_ns"], "10");
+    assert_eq!(dev["end_ns"], "50");
+    assert_eq!(dev["complete_pairs"], "4");
+    assert_eq!(dev["pearson"]["decimal_value"], "0.943879807449");
+    assert_eq!(dev["spearman"]["decimal_value"], "0.948683298051");
+    assert_eq!(pairs[1]["common_rows"], "3");
+    assert_eq!(pairs[1]["complete_pairs"], "2");
+    assert_eq!(
+        pairs[1]["pearson"],
+        json!({"status":"ZERO_VARIANCE_FEATURE","decimal_value":null})
+    );
+    assert_eq!(
+        right.correlations(&left).unwrap()[1]["spearman"]["status"],
+        "ZERO_VARIANCE_TARGET"
+    );
+    let disjoint = left.correlations(&describe(50, 5, &rows[5..])).unwrap();
+    for sample in disjoint.as_array().unwrap() {
+        assert!(sample["start_ns"].is_null() && sample["end_ns"].is_null());
+        assert_eq!(sample["common_rows"], "0");
+        assert_eq!(sample["spearman"]["status"], "INSUFFICIENT_PAIRS");
+    }
+}
+
+#[test]
+fn descriptive_rejects_changed_plan_discontinuous_or_unverified_rows() {
+    let [dev, oos] = plans(0, 5);
+    let mut rows = observations(10);
+    let new = |plan, rows: &[Observation]| {
+        Descriptive::new([(dev.clone(), &rows[..5]), (plan, &rows[5..])])
+    };
+    assert!(new(oos.clone(), &rows).is_ok());
+    let mut other = oos.clone();
+    other.dataset = "1".repeat(64);
+    assert!(new(other, &rows).is_err());
+    assert!(new(dev.clone(), &rows).is_err());
+    rows[9].target = Some("3e-2".into());
+    assert!(new(oos.clone(), &rows).is_err());
+    rows[9].target = None;
+    rows[8].timestamp_ns = 90;
+    assert!(new(oos, &rows).is_err());
+}
+
+#[test]
+fn blend_requires_canonical_nonzero_weights_and_exact_unit_gross() {
+    let validate = Descriptive::validate_weights;
+    assert!(validate(&["0.5", "-0.5"]).is_ok());
+    assert!(validate(&["0.125"; 8]).is_ok());
+    assert!(validate(&["-0.999999999999999999", "0.000000000000000001"]).is_ok());
+    for invalid in [
+        "0.50",
+        "+0.5",
+        "00.5",
+        "5e-1",
+        "0.5 ",
+        ".5",
+        "0.5000000000000000001",
+        "0.499999999999999999",
+        "0.500000000000000001",
+        "0.5.1",
+        "０.５",
+    ] {
+        assert!(validate(&[invalid, "0.5"]).is_err(), "{invalid}");
+    }
+    assert!(validate(&["0", "0.5", "0.5"]).is_err());
+    assert!(validate(&["-0.0", "0.5", "0.5"]).is_err());
+    assert!(validate(&["1"]).is_err());
+    assert!(
+        validate(&[
+            "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.1", "0.2"
+        ])
+        .is_err()
+    );
+    assert!(Descriptive::blend(&[]).is_err());
+}
+
+#[test]
+fn blend_rounds_the_full_signed_sum_once_at_q18() {
+    let constant = |value: &str| {
+        let mut rows = observations(10);
+        for row in &mut rows {
+            row.feature = Some(value.to_owned());
+        }
+        describe(0, 5, &rows)
+    };
+    let maximum = "99999999999999999999.999999999999999999";
+    let small = "0.000000000000000001";
+    for (a, b, expected) in [
+        (maximum, maximum, maximum),
+        (small, small, small),
+        (small, "0", "0"),
+        ("-0.000000000000000003", "0", "-0.000000000000000002"),
+        ("0.000000000000000005", "0", "0.000000000000000002"),
+    ] {
+        let report = Descriptive::blend(&[(&constant(a), "0.5"), (&constant(b), "0.5")]).unwrap();
+        assert_eq!(
+            Descriptive::weighted_signal(&[(a, "0.5"), (b, "0.5")]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            report["combination"]["boundaries"],
+            json!([expected, expected, expected, expected])
+        );
+    }
+    let inputs = [constant("3"), constant("20"), constant("8")];
+    let weighted = [
+        (&inputs[0], "0.2"),
+        (&inputs[1], "0.3"),
+        (&inputs[2], "-0.5"),
+    ];
+    let report = Descriptive::blend(&weighted).unwrap();
+    assert_eq!(
+        Descriptive::weighted_signal(&[("3", "0.2"), ("20", "0.3"), ("8", "-0.5")]).unwrap(),
+        "2.6"
+    );
+    assert!(Descriptive::weighted_signal(&[("0", "0.5"), ("0", "-0.4")]).is_err());
+    assert!(Descriptive::weighted_signal(&[("0", "0.5"), ("1e-5", "-0.5")]).is_err());
+    assert_eq!(
+        report["combination"]["boundaries"],
+        json!(["2.6", "2.6", "2.6", "2.6"])
+    );
+    let reversed = Descriptive::blend(&[weighted[2], weighted[1], weighted[0]]).unwrap();
+    assert_eq!(reversed["combination"], report["combination"]);
+    assert_eq!(reversed["components"][2], report["components"][0]);
+    assert_eq!(reversed["components"][0], report["components"][2]);
+}
+
+#[test]
+fn blend_intersects_roles_and_masks_every_series_before_binning() {
+    let mut rows = observations(13);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(i.to_string());
+        row.target = Some(i.to_string());
+    }
+    let left = describe(0, 6, &rows[..12]);
+    for (i, row) in rows.iter_mut().enumerate() {
+        row.feature = Some(format!("-{i}"));
+    }
+    rows[2].feature = None;
+    rows[3].target = None;
+    rows[6].target = Some("999".into()); // 右侧开发段与左侧样本外段不混用。
+    rows.remove(8);
+    let right = describe(10, 6, &rows[1..]);
+    let report = Descriptive::blend(&[(&left, "0.5"), (&right, "-0.5")]).unwrap();
+    // 两个信号 x 和 -x 各占一半，第二项取负，合成后正好得到 x。
+    let combination = &report["combination"];
+    assert_eq!(combination, &report["components"][0]);
+    assert_eq!(combination["boundaries"], json!(["1", "3", "4", "5"]));
+    assert_eq!(
+        report["components"][1]["boundaries"],
+        json!(["-5", "-4", "-3", "-1"])
+    );
+    for (view, slope) in [(combination, "1"), (&report["components"][1], "-1")] {
+        for (role, start, end, count, mean) in [
+            (0, "10", "60", "2", "2.5"),
+            (1, "70", "120", "3", "8.666666666667"),
+        ] {
+            let row = &view["samples"][role];
+            assert_eq!(row["start_ns"], start);
+            assert_eq!(row["end_ns"], end);
+            assert_eq!(row["signal_count"], "4");
+            assert_eq!(row["missing_signals"], "1");
+            assert_eq!(row["boundary_exclusions"], "1");
+            assert_eq!(row["adjacent_pairs"], "2");
+            assert_eq!(row["complete_pairs"], count);
+            assert_eq!(row["mean_return"], mean);
+            for key in ["pearson", "spearman"] {
+                assert_eq!(row[key], json!({"status":"VALID","decimal_value":slope}));
+            }
+        }
+        assert_eq!(view["samples"][0]["missing_targets"], "1");
+        assert_eq!(view["samples"][1]["missing_targets"], "0");
+    }
+}
+
+#[test]
+fn blend_rejects_disjoint_axes_mixed_horizons_and_inconsistent_returns() {
+    let mut rows = observations(10);
+    let left = describe(0, 5, &rows);
+    let rejects = |right: Descriptive| {
+        assert!(Descriptive::blend(&[(&left, "0.3"), (&right, "0.7")]).is_err());
+    };
+    rejects(describe(1, 5, &[]));
+    rejects(describe(50, 5, &[]));
+    let [dev, oos] = plans(0, 5).map(|mut p| {
+        p.horizon_bars = 2;
+        p.expected_block_length = 3;
+        for comparison in &mut p.family {
+            comparison.horizon_bars = 2;
+        }
+        p
+    });
+    rejects(Descriptive::new([(dev, &rows[..5]), (oos, &rows[5..])]).unwrap());
+    rows[1].target = Some("99".into());
+    rejects(describe(0, 5, &rows));
+    rows[1].feature = None;
+    rejects(describe(0, 5, &rows));
+    let empty = describe(0, 5, &[]);
+    let result = Descriptive::blend(&[(&left, "0.5"), (&empty, "0.5")]).unwrap();
+    assert_eq!(result["combination"]["boundaries"], json!([]));
+    let sample = &result["components"][0]["samples"][0];
+    assert_eq!(sample["signal_count"], "0");
+    assert_eq!(sample["missing_signals"], "5");
+    assert_eq!(sample["missing_targets"], "0");
+    assert_eq!(sample["boundary_exclusions"], "0");
+    assert_eq!(sample["complete_pairs"], "0");
+    assert!(sample["mean_return"].is_null());
+    assert_eq!(
+        sample["pearson"],
+        json!({"status":"INSUFFICIENT_PAIRS","decimal_value":null})
+    );
+}
+
 #[test]
 fn tied_ranks_use_only_pairs_whose_exit_precedes_the_boundary() {
     let mut rows = observations(5);

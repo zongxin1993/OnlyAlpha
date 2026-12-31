@@ -833,6 +833,7 @@ mod receipt_tests {
                 {"capability":execution_capability(minute::SPOT_CONTRACT), "evidence":{
                     "contract":"ONLYALPHA_MINUTE_SPOT_EXECUTION_PROBE_V1",
                     "profile":Profile::Spot.name(), "market":Profile::Spot.market(),
+                    "strategy_entries":["official_minute_spot_round_trip","moving_average_strategy","weighted_spot_strategy"],
                     "execution_config_version":4, "account_checkpoint_version":5,
                     "bars":12, "trades":2, "fill_sequences":[2,12], "fees":"0.00000000",
                     "funding":"NOT_APPLICABLE", "final_cash":"1000.02000000",

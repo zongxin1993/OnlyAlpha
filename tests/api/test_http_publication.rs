@@ -5,7 +5,9 @@ use super::{
 };
 use crate::{
     Stage, backtest_preparation, preparation_fixture, required, research_day,
-    runtime_generation::descriptor, sha256,
+    research_novelty::{research_pins, single_source},
+    runtime_generation::descriptor,
+    sha256,
 };
 use onlyalpha_json::{Value, compact_text, encode_record, json, parse_record};
 use reqwest::Client;
@@ -77,8 +79,8 @@ impl Api {
         ]);
         let sources = research
             .iter()
-            .map(ResearchFixture::source_revision)
-            .collect::<Vec<_>>();
+            .flat_map(ResearchFixture::source_revisions)
+            .collect::<std::collections::BTreeSet<_>>();
         for i in 0..3 {
             grants[i]["research_sources"] = json!(sources);
         }
@@ -209,18 +211,20 @@ impl Api {
         for key in ["observations_start_ns", "observations_end_ns"] {
             record[key] = record[key].to_string().into();
         }
-        let scope = &mut record["source_scope"];
-        for key in ["start_ns", "end_ns"] {
-            scope[key] = scope[key].to_string().into();
-        }
-        scope["bar_construction_json"] = compact_text(&scope["bar_construction"]).into();
-        for key in [
-            "bar_construction",
-            "first_sequence",
-            "last_sequence",
-            "data_kind",
-        ] {
-            scope.as_object_mut().unwrap().remove(key).unwrap();
+        for source in record["sources"].as_array_mut().unwrap() {
+            let scope = &mut source["source_scope"];
+            for key in ["start_ns", "end_ns"] {
+                scope[key] = scope[key].to_string().into();
+            }
+            scope["bar_construction_json"] = compact_text(&scope["bar_construction"]).into();
+            for key in [
+                "bar_construction",
+                "first_sequence",
+                "last_sequence",
+                "data_kind",
+            ] {
+                scope.as_object_mut().unwrap().remove(key).unwrap();
+            }
         }
         self.call(
             &self.restricted,
@@ -236,10 +240,10 @@ impl Api {
         );
         self.call(&self.restricted, &path, None, 403).await;
         let mut other_scope = record.clone();
-        other_scope["source_revision_fingerprint"] = "b".repeat(64).into();
+        other_scope["sources"][0]["source_revision_fingerprint"] = "b".repeat(64).into();
         assert_ne!(
-            other_scope["source_revision_fingerprint"],
-            record["source_revision_fingerprint"]
+            other_scope["sources"][0]["source_revision_fingerprint"],
+            record["sources"][0]["source_revision_fingerprint"]
         );
         for route in [
             "research/novelty/lookup",
@@ -386,8 +390,10 @@ impl Api {
         let [spot, usdm] = studies else {
             panic!("整日研究应分别发布现货和永续")
         };
-        assert_eq!(spot.record["source_scope"]["market"], "SPOT");
-        assert_eq!(usdm.record["source_scope"]["market"], "USDM");
+        let spot_source = single_source(&spot.record);
+        let usdm_source = single_source(&usdm.record);
+        assert_eq!(spot_source["source_scope"]["market"], "SPOT");
+        assert_eq!(usdm_source["source_scope"]["market"], "USDM");
         for key in [
             "factor_confirmation_command_id",
             "factor_publication_command_id",
@@ -400,13 +406,13 @@ impl Api {
         ] {
             assert_eq!(spot.record[key], usdm.record[key], "{key}");
         }
-        for key in [
-            "command_id",
-            "preparation_command_id",
-            "source_revision_fingerprint",
-        ] {
+        for key in ["command_id", "preparation_command_id"] {
             assert_ne!(spot.record[key], usdm.record[key], "{key}");
         }
+        assert_ne!(
+            spot_source["source_revision_fingerprint"],
+            usdm_source["source_revision_fingerprint"]
+        );
         for key in ["dataset_snapshot_fingerprint", "dataset_axis_fingerprint"] {
             assert_ne!(spot.prepared[key], usdm.prepared[key], "{key}");
         }
@@ -417,9 +423,7 @@ impl Api {
         // 两个来源都已获权，仍不能在原准备与创建命令上交换市场。
         for (original, replacement) in [(spot, usdm), (usdm, spot)] {
             let mut swapped = original.record.clone();
-            for key in ["source_scope", "source_revision_fingerprint"] {
-                swapped[key] = replacement.record[key].clone();
-            }
+            swapped["sources"] = replacement.record["sources"].clone();
             assert_eq!(
                 self.call(&self.writer, "research", Some(&swapped), 409)
                     .await,
@@ -1005,6 +1009,57 @@ impl Api {
             "strategy_revision_fingerprint":origin["strategy_revision_fingerprint"],"source":source,
             "release_manifest_fingerprint":active[release],"expected_active_generation":self.generation})
     }
+    // 两个市场都用本人同一份 $close 发布。先核对研究，随后仍按原准备显式受理。
+    async fn check_strategy_research(&self, prep: &Value, study: &Study, ready: &Value) {
+        let strategy = json!({"strategy_id":prep["strategy_id"],
+            "strategy_revision_fingerprint":prep["strategy_revision_fingerprint"]});
+        let inspect = "strategies/inspect";
+        self.call(&self.other, inspect, Some(&strategy), 403).await;
+        let detail = self.call(&self.reader, inspect, Some(&strategy), 200).await;
+        assert!(detail["parent_revision_fingerprint"].is_null());
+        assert_eq!(detail["factors"].as_array().unwrap().len(), 1);
+        let close = &detail["factors"][0];
+        assert_eq!(close["alias"], "close");
+        assert_eq!(close["effective_parameters_json"], "{}");
+        assert_eq!(close["warmup_rows"], 0);
+        for field in [
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "expression_sha256",
+        ] {
+            assert_eq!(close[field], ready[field], "{field}");
+        }
+        let mut query = strategy.clone();
+        query["research"] = json!([{"alias":"close","run_id":study.run(),
+            "publication_fingerprint":study.status["publication_fingerprint"]}]);
+        let compare = "strategies/compare-research";
+        let mut wrong = query.clone();
+        wrong["research"][0]["publication_fingerprint"] = json!("0".repeat(64));
+        assert_eq!(
+            self.call(&self.reader, compare, Some(&wrong), 409).await,
+            json!({"code":"MISMATCH"})
+        );
+        for token in [&self.other, &self.restricted] {
+            assert_eq!(
+                self.call(token, compare, Some(&query), 403).await,
+                json!({"code":"DENIED"})
+            );
+        }
+        let mut expected = strategy.clone();
+        expected["all_matched"] = json!(true);
+        expected["comparisons"] = json!([{"alias":"close","run_id":study.run(),
+            "publication_fingerprint":study.status["publication_fingerprint"],
+            "same_factor":true,"same_parameters":true,"same_graph":true}]);
+        assert_eq!(
+            self.call(&self.reader, compare, Some(&query), 200).await,
+            expected
+        );
+        self.agents
+            .strategy_research(&strategy, &detail, &query, &wrong, &expected)
+            .await;
+    }
+
     async fn minute(
         &self,
         origin: &Value,
@@ -1015,6 +1070,9 @@ impl Api {
         perpetual: bool,
     ) -> [MinuteRun; 2] {
         let prep = self.minute_request(origin, perpetual);
+        self.check_strategy_research(&prep, study, &fixture.ready)
+            .await;
+        assert!(!queue.consumed(&prep).await);
         if perpetual {
             // 三个参考角色都已授权，且与成交柱共用同一 Integration。
             // 只替换来源身份，保留所有其他字段及本轮随后要成功使用的命令对。
@@ -1312,8 +1370,9 @@ async fn cold_read_days(
     let before = queue.controls(&expected).await;
     let tokens = [unique_command(), unique_command()];
     let grants = tokens.iter().zip(studies).map(|(token, study)| {
+        let sources = research_pins(&study.record).collect::<Vec<_>>();
         json!({"token_sha256":sha256(token.as_str().as_bytes()),"subject":OWNER,"access":"observe",
-            "research_sources":[study.record["source_revision_fingerprint"]],"mcp":true})
+            "research_sources":sources,"mcp":true})
     }).collect::<Vec<_>>();
     queue.writer(0).await;
     let (host, address, worker) = Operator::http(&binary("A"), &json!(grants), generation).await;
@@ -1653,7 +1712,7 @@ async fn storage_http_minute_mean() {
         }
     };
     crate::postgres_fixture::check_test_databases().unwrap();
-    let (mut first, mut range) = crate::research_dataset::minute_sources(false, authorize);
+    let (mut first, mut range, five) = crate::research_dataset::minute_sources(false, authorize);
     const MINUTE: i64 = 60_000_000_000;
     first["end_ns"] = json!(first["start_ns"].as_i64().unwrap() + 132 * MINUTE);
     let boundary = range["parts"][0]["end_ns"].as_i64().unwrap();
@@ -1680,13 +1739,23 @@ async fn storage_http_minute_mean() {
         vec![],
     ))
     .await;
-    let (first, range) = crate::research_dataset::minute_sources(true, authorize);
+    Box::pin(verify_minute_http(
+        "spot_five",
+        generation,
+        five,
+        &strategy,
+        &release,
+        vec![],
+    ))
+    .await;
+    let (first, range, five) = crate::research_dataset::minute_sources(true, authorize);
     let release = issue(&[
         "issue-backtest-release",
         generation,
         "BTC_USDM_MINUTE_BACKTEST_V1",
     ]);
-    let strategy = Box::pin(crate::minute_strategy::publish_perpetual(&first)).await;
+    let [strategy, overnight] =
+        Box::pin(crate::minute_strategy::publish_perpetual(&first, &five)).await;
     Box::pin(verify_minute_http(
         "usdm",
         generation,
@@ -1696,6 +1765,126 @@ async fn storage_http_minute_mean() {
         vec![],
     ))
     .await;
+    Box::pin(verify_minute_http(
+        "usdm_five",
+        generation,
+        five,
+        &overnight,
+        &release,
+        vec![],
+    ))
+    .await;
+}
+
+// 正式读取已复核四件原文。只展开本次核算需要的子项，避免再复制整条券商轨迹和参考序列。
+fn check_five_days(
+    publication: &onlyalpha::publication::Published,
+    source: &Value,
+    perpetual: bool,
+) {
+    use onlyalpha_domain::execution_history::economic_page_rows;
+    use onlyalpha_json::record_fields;
+    const START: i64 = 1_796_083_200_000_000_000;
+    const MINUTE: i64 = 60_000_000_000;
+    let parse = |raw: &str| parse_record(raw.as_bytes(), raw.len()).unwrap();
+    let cause = record_fields(publication.member("causal_evidence").unwrap(), 5).unwrap();
+    let body = record_fields(cause["body"], 3).unwrap();
+    let input = record_fields(body["input"], 16).unwrap();
+    let minute = record_fields(input["minute"], 4).unwrap();
+    let dataset = parse(minute["dataset"]);
+    assert_eq!(dataset["selection"], *source);
+    assert_eq!(dataset["bar_count"], 7200);
+    assert_eq!(source["parts"].as_array().unwrap().len(), 5);
+    assert_eq!(source["parts"][3]["end_ns"], START + 5760 * MINUTE);
+    assert_eq!(source["parts"][4]["start_ns"], START + 5760 * MINUTE);
+
+    // 第 45 页末与下一页首分属两个修订。永续此时持多，现货同一卖单仍未触价。
+    let proof = record_fields(body["evidence"], 4).unwrap();
+    let mut observed = json!({"schema_version":2,"count":7200});
+    observed["pages"] = parse(proof["observations"]);
+    let mut sell = Value::Null;
+    for (i, row) in economic_page_rows(&observed, 7200).unwrap().enumerate() {
+        let row = row.unwrap();
+        let n = i + 1;
+        assert_eq!(row["timestamp_ns"], START + n as i64 * MINUTE);
+        if perpetual {
+            let positions = row["account"]["positions"].as_array().unwrap();
+            assert_eq!(positions.len(), usize::from((5756..5766).contains(&n)));
+            if let Some(position) = positions.first() {
+                assert_eq!(position["quantity"], "0.002");
+            }
+        } else {
+            match n {
+                3195 => {
+                    assert_eq!(row["intent"]["side"], "SELL");
+                    sell = row["intent"]["reason"].clone();
+                }
+                5760 => assert_eq!(
+                    row["factors"],
+                    json!({"fast":"45329.324","slow":"45471.6005"})
+                ),
+                5761 => assert_eq!(
+                    row["factors"],
+                    json!({"fast":"45445.108","slow":"45480.067"})
+                ),
+                _ => {}
+            }
+            if n > 3195 {
+                assert!(row["intent"].is_null());
+                assert_eq!(row["open_orders"].as_array().unwrap().len(), 1);
+                assert_eq!(row["open_orders"][0]["request_id"], sell);
+            }
+        }
+    }
+    if !perpetual {
+        let result = record_fields(publication.member("economic_result").unwrap(), 32).unwrap();
+        let account = parse(result["final_account"]);
+        let btc = &account["asset_balances"]["BTC"];
+        assert_eq!(btc["available"], "0.00300000");
+        assert_eq!(btc["frozen"], "0.00000000");
+        return;
+    }
+
+    let seals = dataset["reference_seals"].as_array().unwrap();
+    assert_eq!(seals.len(), 5);
+    for (day, seal) in seals.iter().enumerate() {
+        for (role, count) in [("MARK", 1440), ("INDEX", 1440), ("FUNDING", 3)] {
+            let evidence = &seal[role]["evidence"];
+            assert_eq!(evidence["role"], role);
+            assert_eq!(evidence["count"], count);
+            assert_eq!(
+                evidence["contract_revision"],
+                source["parts"][day]["market_data_revision_fingerprint"]
+            );
+        }
+    }
+    let refs = parse(minute["references"]);
+    let rows =
+        onlyalpha_domain::execution_history::economic_page_range(&refs, 14_415, 14_400..14_415)
+            .unwrap()
+            .map(|row| row.unwrap())
+            .collect::<Vec<_>>();
+    let facts = record_fields(publication.member("execution_facts").unwrap(), 6).unwrap();
+    let flows = parse(facts["funding"]);
+    assert_eq!(rows.len(), 15);
+    assert_eq!(flows.as_object().unwrap().len(), 15);
+    for (i, row) in rows.iter().enumerate() {
+        let slot = START + i as i64 * 480 * MINUTE;
+        assert_eq!(row["funding_timing"]["slot_ns"], slot);
+        let flow = &flows[string(&row["facts"][1]["fact_id"])];
+        assert_eq!(flow["applied_at"], slot + MINUTE);
+        assert_eq!(
+            flow["cashflow"]["amount"],
+            if i == 12 { "-0.00118577" } else { "0.00000000" }
+        );
+    }
+    // 第五日首槽实际迟 3 毫秒，按该条结算 MARK 与费率扣费。
+    assert_eq!(
+        rows[12]["funding_timing"]["cutoff_ns"],
+        START + 5760 * MINUTE + 3_000_000
+    );
+    assert_eq!(rows[12]["facts"][0]["value"]["value"], "45466.80000000");
+    assert_eq!(rows[12]["facts"][1]["rate"], "0.00001304");
 }
 
 async fn verify_minute_http(
@@ -1707,13 +1896,16 @@ async fn verify_minute_http(
     checks: Vec<(Value, Value)>,
 ) {
     // 两个现货窗口独立按原始 CSV 以整数比较 MA5 与 MA20。跨修订窗口的第 60 根买入，第 87 根才卖出。
-    // 永续在第一日第 956、966 根成交，第二日空仓，6 个资金费槽仅首日 16 点产生扣款。
+    // 两日永续在首日第 956、966 根成交，五日永续跨第四个零点持仓。
     let (bars, trades, cycles, cash) = match label {
         "spot" | "spot_range" => ("132", "11", "5", "2307.05000000"),
+        "spot_five" => ("7200", "131", "65", "2145.05000000"),
         "usdm" => ("2880", "2", "1", "999.88698960"),
+        "usdm_five" => ("7200", "2", "1", "999.70851423"),
         _ => unreachable!(),
     };
-    let perpetual = label == "usdm";
+    let perpetual = matches!(label, "usdm" | "usdm_five");
+    let five_days = (bars == "7200").then(|| source.clone());
     let (market, profile, initial) = if perpetual {
         ("BINANCE_USDM", "BTC_USDM_MINUTE_BACKTEST_V1", "1000")
     } else {
@@ -1787,6 +1979,11 @@ async fn verify_minute_http(
         release["release_manifest_fingerprint"]
     );
     assert_eq!(stats["attempt_id"], status["attempt_id"]);
+    assert_eq!(stats["run_id"], receipt["run_id"]);
+    assert_eq!(
+        stats["publication_fingerprint"],
+        status["publication_fingerprint"]
+    );
     assert_eq!(stats["bar_count"], bars);
     assert_eq!(stats["trade_count"], trades);
     assert_eq!(stats["closed_cycles"], cycles);
@@ -1800,8 +1997,19 @@ async fn verify_minute_http(
     );
     assert_eq!(stats["final_cash"], cash);
     if perpetual {
-        assert_eq!(stats["funding"], "-0.01090040");
+        if five_days.is_some() {
+            assert_eq!(stats["fees"]["USDT"], "0.09030000");
+            assert_eq!(stats["funding"], "-0.00118577");
+            assert_eq!(stats["benchmark"]["funding"], "-0.06711290");
+        } else {
+            assert_eq!(stats["funding"], "-0.01090040");
+        }
         assert_eq!(stats["final_equity"], cash);
+    } else if five_days.is_some() {
+        // 65 次价差各亏 2.70，末笔买入后仍持 0.003 BTC，按末柱 43078.71 估值。
+        assert_eq!(stats["fees"]["USDT"], "0.00000000");
+        assert_eq!(stats["benchmark"]["valuation_price"], "43078.71");
+        assert_eq!(stats["final_equity"], "2274.28613000");
     }
     let run = MinuteRun {
         receipt,
@@ -1809,7 +2017,13 @@ async fn verify_minute_http(
         statistics: stats,
         members: BTreeMap::new(),
     };
-    let digests = MinuteRun::digests(&run.publication().await);
+    let digests = {
+        let publication = run.publication().await;
+        if let Some(source) = &five_days {
+            check_five_days(&publication, source, perpetual);
+        }
+        MinuteRun::digests(&publication)
+    };
     let worker = api.worker.clone();
     drop(api);
     host.shutdown_http().await;
@@ -1817,6 +2031,7 @@ async fn verify_minute_http(
     assert_ne!(cold.worker, worker);
     assert_eq!(cold.get(&url).await, run.statistics);
     assert_eq!(MinuteRun::digests(&run.publication().await), digests);
+    assert_eq!(host.compute_snapshot(), [0; 4], "冷读重跑了计算");
     cold.verify_attempt_for(
         &worker,
         &mut queue,

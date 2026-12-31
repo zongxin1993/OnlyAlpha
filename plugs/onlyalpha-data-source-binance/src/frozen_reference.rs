@@ -147,12 +147,27 @@ fn funding_rows(
     }).collect()
 }
 
-#[test]
-fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
+#[cfg(test)]
+fn funding_fixture(day: i64) -> (OnlyInstrument, Value, Objects, Value) {
     use std::fs;
     let data =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/crypto-backtest");
-    let dir = data.join("binance-2026-12-02/funding");
+    let name = basename(day).unwrap();
+    let date = name.strip_prefix("BTCUSDT-1m-").unwrap();
+    let directory = data.join(format!("binance-{date}"));
+    let dir = directory.join("funding");
+    // 前两日的清单只登记行情归档，后三日另有资金费的精确时刻和六份回执摘要。
+    let funding = match date {
+        "2026-12-01" => json!({"exact_ms":[day, day + INTERVAL, day + 2 * INTERVAL + 7]}),
+        "2026-12-02" => json!({"exact_ms":[day, day + INTERVAL, day + 2 * INTERVAL]}),
+        _ => {
+            let raw = fs::read(directory.join("archives.json")).unwrap();
+            let mut manifest = parse_record(&raw, 16_384).unwrap();
+            assert_eq!(manifest["utc_day"], date);
+            assert!(exact(&manifest["funding"]["receipts_sha256"], &FUNDING));
+            manifest["funding"].take()
+        }
+    };
     let instrument = OnlyInstrument::from_record(
         &parse_record(
             &fs::read(data.join("usdm-instrument-v1.json")).unwrap(),
@@ -163,18 +178,28 @@ fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
     .unwrap();
     let mut objects = Objects::new();
     let mut bundle = json!({});
-    let day = 1_796_169_600_000i64;
-    let mut config = json!({"exact_ms":[day, day + INTERVAL, day + 2 * INTERVAL],
+    let mut config = json!({"day_start_ms":day,"exact_ms":funding["exact_ms"],
         "rule_version":"ONLYALPHA_BINANCE_USDM_OFFICIAL_MINUTE_MODEL_V1",
         "data_version":"official-minute-usdm-2026-12-01-v1","objects":{}});
     for role in FUNDING {
         let body = fs::read(dir.join(format!("{role}.body"))).unwrap();
         config["objects"][role] = json!(sha256(&body));
         objects.insert(role.to_string(), body);
-        bundle[role] = json!({"receipt":fs::read_to_string(dir.join(format!("{role}.json"))).unwrap(),
+        let receipt = fs::read_to_string(dir.join(format!("{role}.json"))).unwrap();
+        if let Some(pins) = funding.get("receipts_sha256") {
+            assert_eq!(pins[role], sha256(receipt.as_bytes()));
+        }
+        bundle[role] = json!({"receipt":receipt,
             "headers":fs::read_to_string(dir.join(format!("{role}.headers"))).unwrap()});
     }
     objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
+    (instrument, config, objects, bundle)
+}
+
+#[test]
+fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
+    let day = 1_796_169_600_000i64;
+    let (instrument, config, mut objects, mut bundle) = funding_fixture(day);
     assert_eq!(
         funding_rows(&config, &objects, &instrument, day)
             .unwrap()
@@ -186,6 +211,71 @@ fn next_day_accepts_exact_funding_neighbors_and_rejects_shifted_cursors() {
     bundle[FUNDING[4]]["receipt"] = json!(old.replace("1796256000002", "1796256000001"));
     objects.insert("receipts".into(), onlyalpha_json::compact_bytes(&bundle));
     assert!(funding_rows(&config, &objects, &instrument, day).is_err());
+}
+
+#[test]
+fn five_official_days_keep_fifteen_funding_slots_and_exact_controlled_cutoffs() {
+    use onlyalpha_domain::market_source::funding_mark_matches;
+
+    // 费率和结算 MARK 来自五日官方原件。八小时名义槽、观察与仓位截点按受控规则回放。
+    let start = 1_796_083_200_000i64;
+    let mut rows = Vec::new();
+    for index in 0..5 {
+        let day = start + index * DAY_MS;
+        let (instrument, mut config, objects, _) = funding_fixture(day);
+        assert_eq!(day_start(&config).unwrap(), day);
+        rows.extend(funding_rows(&config, &objects, &instrument, day).unwrap());
+        if index == 0 {
+            config["exact_ms"][2] = json!(day + 2 * INTERVAL);
+            assert!(funding_rows(&config, &objects, &instrument, day).is_err());
+        } else if index >= 2 {
+            // 首笔实际结算晚于零点，不得据此移动整个 UTC 日界。
+            config["day_start_ms"] = config["exact_ms"][0].clone();
+            assert!(day_start(&config).is_err());
+        }
+    }
+    let delays_ms = [0, 0, 7, 0, 0, 0, 1, 0, 0, 6, 0, 2, 3, 3, 2];
+    assert_eq!(rows.len(), delays_ms.len());
+    for (i, row) in rows.iter().enumerate() {
+        let slot = (start + i as i64 * INTERVAL) * 1_000_000;
+        let exact = slot + delays_ms[i] * 1_000_000;
+        let timing = &row["funding_timing"];
+        assert_eq!(timing["slot_ns"], slot);
+        for key in ["exact_ns", "cutoff_ns", "observed_ns"] {
+            assert_eq!(timing[key], exact);
+        }
+        let mark = &row["facts"][0];
+        let rate = &row["facts"][1];
+        assert!(funding_mark_matches(mark, rate));
+        assert_eq!(rate["source"], SOURCE);
+        assert_eq!(rate["source_sequence"], slot / (MINUTE * 1_000_000));
+    }
+    for (i, time, rate, price) in [
+        (
+            2,
+            "2026-12-01T16:00:00.007000Z",
+            "0.00008935",
+            "60998.32397826",
+        ),
+        (3, "2026-12-02T00:00:00Z", "0.00002097", "59673.00000000"),
+        (
+            12,
+            "2026-12-05T00:00:00.003000Z",
+            "0.00001304",
+            "45466.80000000",
+        ),
+        (
+            13,
+            "2026-12-05T08:00:00.003000Z",
+            "-0.00002168",
+            "44842.27117391",
+        ),
+    ] {
+        let facts = &rows[i]["facts"];
+        assert_eq!(facts[1]["funding_time"], time);
+        assert_eq!(facts[1]["rate"], rate);
+        assert_eq!(facts[0]["value"]["value"], price);
+    }
 }
 
 impl FrozenPages for Reader {

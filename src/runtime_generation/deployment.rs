@@ -119,6 +119,57 @@ pub(crate) async fn require_issued(
     verify_recorded_issuance(tx.sql(), tx.semantic_store(), release, None).await
 }
 
+// 同一代际和模型允许多份清单。这里仅定位候选，不能替代原件和签发记录的交叉核验。
+pub(super) async fn issued_candidate(
+    tx: &AuthorityTransaction<'_, '_>,
+    generation: &str,
+    profile: &str,
+) -> Result<String> {
+    let rows = tx
+        .sql()
+        .query(
+            "SELECT release_fingerprint FROM public.backtest_release_issuance
+             WHERE semantic_store_id=$1::text::uuid AND purpose=$2 AND generation_fingerprint=$3
+               AND profile=$4 LIMIT 2",
+            &[&tx.semantic_store(), &PURPOSE, &generation, &profile],
+        )
+        .await
+        .map_err(|_| Error::Unavailable)?;
+    let pins = rows
+        .iter()
+        .map(|row| row.try_get::<_, &str>(0))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|_| Error::Corrupt)?;
+    unique_candidate(&pins).map(str::to_owned)
+}
+
+fn unique_candidate<'a>(pins: &[&'a str]) -> Result<&'a str> {
+    match pins {
+        [] => Err(Error::Missing),
+        [pin] if super::is_digest(pin) => Ok(pin),
+        [_] => Err(Error::Corrupt),
+        _ => Err(Error::CommandConflict),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn discovery_requires_exactly_one_issued_candidate() {
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    assert_eq!(unique_candidate(&[]), Err(Error::Missing));
+    assert_eq!(unique_candidate(&[&first]), Ok(first.as_str()));
+    assert_eq!(unique_candidate(&["invalid"]), Err(Error::Corrupt));
+    assert_eq!(
+        unique_candidate(&[&first, &second]),
+        Err(Error::CommandConflict)
+    );
+    assert_eq!(
+        unique_candidate(&[&second, &first]),
+        Err(Error::CommandConflict)
+    );
+}
+
 pub(super) async fn verify_recorded_issuance(
     tx: &tokio_postgres::Transaction<'_>,
     namespace: &str,

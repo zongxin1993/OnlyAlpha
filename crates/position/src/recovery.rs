@@ -47,7 +47,7 @@ fn restore_digest(bytes: &[u8]) -> String {
 }
 
 impl Manager {
-    fn cached_checkpoint(&self) -> Result<&CachedCheckpoint, Error> {
+    pub(crate) fn cached_checkpoint(&self) -> Result<&CachedCheckpoint, Error> {
         if let Some(checkpoint) = self.checkpoint_cache.get() {
             return Ok(checkpoint.as_ref());
         }
@@ -74,6 +74,7 @@ impl Manager {
             bytes,
             fingerprint,
             record: Arc::new(record),
+            valuation_trades: std::sync::OnceLock::new(),
         };
         let _ = self.checkpoint_cache.set(Arc::new(checkpoint));
         // Shared readers observe the same immutable accepted owner state.

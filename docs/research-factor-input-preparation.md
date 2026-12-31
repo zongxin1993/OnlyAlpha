@@ -8,6 +8,14 @@
 2. 由 [Calculation](../crates/calculation/README.md) 编译声明式因子。因子只读取在对应时点已可见的数据。预测区间的未来信息只用于独立的研究标签。
 3. 明确展示研究假设、样本、预热、标签、来源、预算及权限。按[对话研究契约](conversational-factor-research.md)单独确认研究。准备时复核授权和输入，不能从此前确认因子推断已同意执行研究。
 
+## 连续多段研究
+
+[HTTP 和 MCP](architecture/product-transport-contracts.md#因子详情与研究范围)统一使用有序 `sources` 数组，单段也必须传一项。逐项复制研究行情目录中的 `source_revision_fingerprint` 和 `source_scope`。同一市场、标的、来源、数据版本和构造规则下，按原开盘区间无缝衔接，允许各段绑定各自的接入修订。重叠、缺口、乱序、重复修订、缺少任一授权或原件都不能拼接。复用原命令时连同顺序一起核对。单段沿用原修订指纹，多段的组合摘要只标识本次有序选择。
+
+所有段形成一个 Dataset。总行数含预热最多 8,192 行，仍需满足实际原件、目录、冻结记录和传输字节预算。只在首段开始前计算一次所需历史。预热行占用原始行情，首个观察时刻取预热后第一根的闭合时刻。标签可跨日，末尾缺失保留 null，不另取窗口外行情。整个观察窗按行数等分，奇数时后段多一行。每段最多 4,096 行，较长段行数乘 `sampling.replicates` 不得超过 8,388,608，超限请求直接拒绝。
+
+例如用连续三日共 4,320 根一分钟成交柱计算 SMA，取一步标签和长度 5 的期望区块。5 周期预热 4 行，两段各有 2,157 对。20 周期预热 19 行，两段分别有 2,149 和 2,150 对。以上计数以完整、无缺值的成交柱为前提。研究者显式选择每次请求的参数。在 95% 置信度和四项比较族下，3,200 次重采样满足尾部样本要求。若只请求 400 次，即使点估计有效，区间也会标为 `TAIL_RESOLUTION`。
+
 ## 两市场的整日研究
 
 当前 [HTTP 和 MCP](architecture/product-transport-contracts.md) 已提供因子校验、单标的研究准备、查重、受理、状态及正式成员查询。因子校验只查已发布修订和精确参数对应的 READY 证书。[Binance 冻结来源](../plugs/onlyalpha-data-source-binance/src/frozen.rs)分别提供现货和 USD-M 线性永续成交柱。同一冻结因子在两个市场分别执行整日研究，与[对应的分钟回测](job-execution-contract.md#双市场分钟回测的冻结与交接)按各自可见的成交柱逐点对账。
@@ -77,12 +85,7 @@ UTC 时间用整数运算转换，保留原始精度，禁止经浮点秒往返�
 
 ## Native immutable Dataset boundary
 
-The [Backend materializer](../src/research_dataset.rs) consumes an exact sealed Source Revision through the existing market-data
-Storage owner, after validating the requested Definition, source scope and construction. The first
-slice accepts one instrument and provider-native fixed bars with equal window/stride. Source interval
-ownership `(s,e]` maps explicitly to Dataset event membership `[s+bar,e+bar)`; grid alignment, warmup,
-forecast end and budgets are checked before physical reads. Unsupported construction requires an
-explicit future implementation, not scope widening or a latest-revision substitution.
+[Backend 物化入口](../src/research_dataset.rs)逐段通过行情存储核对已封存的精确修订、定义、来源范围与构造身份。仅接受单标的、等窗等步长的原生固定周期柱。原区间 `(s,e]` 的闭合时刻对应 Dataset 事件窗 `[s+bar,e+bar)`。物理读取前核对网格、预热、预测终点和行数，读取时累计核对各段原件预算。按原顺序保留每段来源和谱系，重开时重新核对全部修订。
 
 Dataset V2 retains the original 27-column Arrow/Decimal(38,18) schema, length-framed canonical row
 content hash, Snapshot fingerprint and materialization-lineage identity. Semantic identity does not

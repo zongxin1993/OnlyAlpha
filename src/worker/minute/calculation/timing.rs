@@ -1,5 +1,6 @@
 //! 仅用于定向测试。时间、输入准备和黄金答案均不进入 Runtime、检查点及发布身份。
 use onlyalpha_runtime::TradingEvent;
+use std::io::{self, Write};
 use std::time::{Duration, Instant};
 
 #[derive(Default, Clone, Copy)]
@@ -13,16 +14,18 @@ impl Group {
         self.bars += 1;
         self.elapsed += elapsed;
     }
-    fn print(&self, name: &str) {
+    fn print(&self, output: &mut impl Write, name: &str) {
         let rate = if self.elapsed.is_zero() {
             "n/a".to_owned()
         } else {
             format!("{:.0}", self.bars as f64 / self.elapsed.as_secs_f64())
         };
-        eprintln!(
+        writeln!(
+            output,
             "{name} bars={} elapsed={:?} bars_per_second={rate}",
             self.bars, self.elapsed
-        );
+        )
+        .expect("输出回测分组耗时");
     }
 }
 
@@ -114,6 +117,13 @@ impl Timing {
     }
 
     pub(crate) fn report(self, output_end: Instant, expected: usize, fills: usize) {
+        assert_eq!(self.signal.bars, 2);
+        assert!(self.quiet.bars > 0 && self.response.bars > 0);
+        self.report_history(output_end, expected, fills);
+    }
+
+    // 长窗允许多次换向，同一根柱既有成交回报又产生下单意图时仍只计一根成交柱。
+    pub(crate) fn report_history(self, output_end: Instant, expected: usize, fills: usize) {
         let end = Instant::now();
         let output = output_end.duration_since(self.last);
         let verification = end.duration_since(output_end);
@@ -129,33 +139,42 @@ impl Timing {
             self.signal.bars + self.response.bars + self.quiet.bars,
             expected
         );
-        assert_eq!(self.signal.bars, 2);
-        assert!(self.quiet.bars > 0 && self.response.bars > 0);
         assert_eq!(self.fill_bars, fills);
-        eprintln!(
+        // 测试入口不透传 --nocapture，直接写标准错误并保持同一轮报告连续。
+        let mut stderr = io::stderr().lock();
+        writeln!(
+            stderr,
             "input={:?} output_with_finish={output:?} verify={verification:?} total={total:?} segment_and_drain={tail:?} fill_bars={}",
             self.preparation, self.fill_bars
-        );
-        eprintln!(
+        )
+        .expect("输出回测总耗时");
+        writeln!(
+            stderr,
             "fixture={:?} runtime_preparation={:?} runtime_finish={:?} output_encoding={:?}",
             self.request,
             self.preparation - self.request,
             self.finish,
             output - self.finish
-        );
-        self.trading.print("trading");
-        self.signal.print("signal");
-        self.response.print("order_response_only");
-        self.quiet.print("quiet");
+        )
+        .expect("输出回测阶段耗时");
+        self.trading.print(&mut stderr, "trading");
+        Group {
+            bars: expected,
+            elapsed: total,
+        }
+        .print(&mut stderr, "end_to_end");
+        self.signal.print(&mut stderr, "signal");
+        self.response.print(&mut stderr, "order_response_only");
+        self.quiet.print(&mut stderr, "quiet");
         Group {
             bars: self.quiet.bars + self.response.bars,
             elapsed: self.quiet.elapsed + self.response.elapsed,
         }
-        .print("no_new_signal");
+        .print(&mut stderr, "no_new_signal");
         Group {
             bars: self.signal.bars + self.response.bars,
             elapsed: self.signal.elapsed + self.response.elapsed,
         }
-        .print("signal_and_response");
+        .print(&mut stderr, "signal_and_response");
     }
 }

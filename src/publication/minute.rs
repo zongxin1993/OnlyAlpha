@@ -1,6 +1,8 @@
 //! 冷读只复核留存的事实、账户和独立基准。原件身份来自获胜 Run 的冻结绑定。
 use super::*;
-use crate::worker::minute::{binding as execution_binding, calculation, retained};
+use crate::worker::minute::{
+    binding_with_references as execution_binding, calculation, retained_with_references,
+};
 use bigdecimal::{BigDecimal, RoundingMode};
 
 fn amount(raw: &Value) -> Result<BigDecimal> {
@@ -87,6 +89,319 @@ fn statistics(result: &Value, facts: &Value, benchmark: &Value, binding: &Value)
     Ok(stats)
 }
 
+#[cfg(test)]
+pub(crate) fn check_signal_page(
+    payload: &Value,
+    input: &Value,
+    perpetual: bool,
+    days: usize,
+) -> (Vec<Value>, [Member; 4], Value) {
+    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+    let (market, profile) = if perpetual {
+        ("BINANCE_USDM", MINUTE_USDM_PROFILE)
+    } else {
+        ("BINANCE_SPOT", MINUTE_SPOT_PROFILE)
+    };
+    let count = days * 1440;
+    let stats = statistics(
+        &payload["economic_result"],
+        &payload["execution_facts"],
+        &payload["close_curve"]["benchmark"],
+        &json!({"market":market,"profile":profile,"result_plan":{"members":[null,{"rows":count}]}}),
+    )
+    .unwrap();
+    // 离线投影夹具保留原回调和行情页。未签发的外层关联不提供模拟身份。
+    let members = BACKTEST.map(|key| Member {
+        key: key.into(),
+        descriptor: String::new(),
+        content: if key == "causal_evidence" {
+            compact_text(
+                &json!({"axis":null,"binding":null,"join":null,"members":null,
+                "body":{"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","input":input,
+                    "evidence":payload[key]}}),
+            )
+        } else {
+            compact_text(&payload[key])
+        },
+    });
+    let rows = signals::rows(&members, &stats, 0..count).unwrap();
+    assert_eq!(rows.len(), count);
+    let cut = count - 1440;
+    let preview = signals::rows(&members, &stats, cut - 1..cut + 1).unwrap();
+    assert_eq!(preview, rows[cut - 1..cut + 1]);
+    let fills = rows
+        .iter()
+        .flat_map(|r| array(&r["trades"]).unwrap())
+        .count();
+    assert_eq!(stats["trade_count"], fills.to_string());
+    if input["factors"].as_object().is_some_and(|m| m.len() == 3) {
+        assert_eq!(days, 3);
+        assert_eq!(fills, 3);
+        assert!(rows[..4].iter().all(|r| r["factors"]["close"].is_null()));
+        assert!(rows[..19].iter().all(|r| r["factors"]["slow"].is_null()));
+        assert!(rows.iter().all(|r| r["factors"]["fast"].is_string()));
+        let orders = rows
+            .iter()
+            .filter(|r| !r["order_id"].is_null())
+            .collect::<Vec<_>>();
+        assert_eq!(orders.len(), 4);
+        assert_eq!(orders[0]["action"], "BUY");
+        assert_eq!(orders[1]["action"], "SELL");
+        assert_eq!(orders[2]["action"], "BUY");
+        assert_eq!(orders[3]["action"], "SELL");
+        assert_eq!(orders[3]["order_status"], "EXPIRED");
+        assert_eq!(orders[3]["trades"], json!([]));
+    } else if perpetual {
+        // 12 月 5 日零点前后五分钟发单，分别在下一柱成交。
+        for (index, action, price) in [(cut - 6, "BUY", "45200.00"), (cut + 4, "SELL", "45100.00")]
+        {
+            let signal = &rows[index];
+            assert_eq!(signal["action"], action);
+            assert_eq!(signal["order_status"], "FILLED");
+            assert_eq!(signal["trades"][0]["price"], price);
+            assert_eq!(
+                signal["trades"][0]["applied_ns"],
+                rows[index + 1]["timestamp_ns"]
+            );
+        }
+        if days == 3 {
+            assert_eq!(
+                amount(&rows[0]["factors"]["close"]).unwrap(),
+                amount(&json!("58920.10")).unwrap()
+            );
+        }
+    } else {
+        // 12 月 3 日官方首五、二十根收盘价按整数分相加。最后一个卖单到期未成交。
+        assert_eq!(days, 3);
+        assert!(rows[..4].iter().all(|r| r["factors"]["fast"].is_null()));
+        assert!(rows[..19].iter().all(|r| r["factors"]["slow"].is_null()));
+        assert_eq!(rows[4]["factors"]["fast"], "59031.982");
+        assert_eq!(rows[19]["factors"]["slow"], "59070.501");
+        assert_eq!(rows[309]["action"], "BUY");
+        assert_eq!(rows[309]["trades"][0]["price"], "59900.00");
+        assert_eq!(rows[314]["action"], "SELL");
+        assert_eq!(rows[314]["order_status"], "EXPIRED");
+        assert_eq!(rows[314]["trades"], json!([]));
+        assert_eq!(
+            rows[2879]["factors"],
+            json!({"fast":"45329.324","slow":"45471.6005"})
+        );
+        assert_eq!(
+            rows[2880]["factors"],
+            json!({"fast":"45445.108","slow":"45480.067"})
+        );
+    }
+    (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_daily(members: &[Member], stats: &Value, days: usize, size: &str, change: &str) {
+    let first = daily::report(members, stats, 0, 1).unwrap();
+    let tail = daily::report(members, stats, 1, days).unwrap();
+    assert_eq!(first["summary"], tail["summary"]);
+    assert_eq!(first["total"], days.to_string());
+    let summary = &first["summary"];
+    assert_eq!(summary["return_rate"], change);
+    assert_eq!(summary["net_pnl"], stats["net_pnl"]);
+    assert_eq!(
+        summary["benchmark_final_equity"],
+        stats["benchmark"]["final_equity"]
+    );
+    assert_eq!(summary["partial_day"], false);
+    assert_eq!(array(&first["items"]).unwrap().len(), 1);
+    assert_eq!(array(&tail["items"]).unwrap().len(), days - 1);
+    if days != 3 {
+        return;
+    }
+    // 12 月 3 至 5 日。现货首开 58934.83，日末 52853.16、45500、43078.71；
+    // 第一天七次往返和末笔买入后保持仓位。永续首开 58900.20，日末 MARK
+    // 52828.6、45464.4、43072.4。开仓费 0.05890020，逐槽取八位后累计
+    // 资金费 -0.00077392、-0.01737290、-0.02216988。
+    let (nav, held, excess) = match size {
+        "0.002" => (
+            ["1000.00000000", "1000.48360000", "999.70851423"],
+            ["987.79712588", "973.05212690", "968.26332992"],
+            "0.03144518",
+        ),
+        "0.003" => (
+            ["2460.20948000", "2438.15000000", "2430.88613000"],
+            ["2482.00499000", "2459.94551000", "2452.68164000"],
+            "-0.00871733",
+        ),
+        "0.004" => (
+            ["2446.86264000", "2417.45000000", "2407.76484000"],
+            ["2475.92332000", "2446.51068000", "2436.82552000"],
+            "-0.01162310",
+        ),
+        _ => unreachable!(),
+    };
+    assert_eq!(summary["excess_return"], excess);
+    let mut before = &stats["initial_equity"];
+    let mut baseline = before;
+    let mut start = &stats["start_ns"];
+    for (index, day) in array(&first["items"])
+        .unwrap()
+        .iter()
+        .chain(array(&tail["items"]).unwrap())
+        .enumerate()
+    {
+        assert_eq!(day["start_ns"], *start);
+        assert_eq!(day["partial_day"], false);
+        assert_eq!(day["bar_count"], "1440");
+        assert_eq!(day["initial_equity"], *before);
+        assert_eq!(day["benchmark_initial_equity"], *baseline);
+        assert_eq!(day["final_equity"], nav[index]);
+        assert_eq!(day["benchmark_final_equity"], held[index]);
+        assert_eq!(
+            amount(&day["return_rate"]).unwrap() - amount(&day["benchmark_return"]).unwrap(),
+            amount(&day["excess_return"]).unwrap()
+        );
+        before = &day["final_equity"];
+        baseline = &day["benchmark_final_equity"];
+        start = &day["end_ns"];
+    }
+    assert_eq!(*start, stats["end_ns"]);
+}
+
+#[cfg(test)]
+pub(crate) fn check_minute_report(
+    payload: &Value,
+    input: &Value,
+    perpetual: bool,
+    days: usize,
+    size: &str,
+) -> CurveRisk {
+    // 期初分别为 1000 和 2500.25。手算 (期末权益 - 期初权益) / 期初权益，半偶至八位。
+    let (equity, quantity, change) = match (perpetual, size) {
+        (true, "0.002") => ("999.70851423", "0.002", "-0.00029149"),
+        (false, "0.003") => ("2430.88613000", "0.00300", "-0.02774277"),
+        (false, "0.004") => ("2407.76484000", "0.00400", "-0.03699036"),
+        _ => panic!("未登记这个样本的成交与权益预期"),
+    };
+    let (prices, n) = if perpetual {
+        (["45200.00", "45100.00"], 2)
+    } else {
+        (["59900.00", "59000.00"], 15)
+    };
+    let count = days * 1440;
+    let (signals, members, mut stats) = check_signal_page(payload, input, perpetual, days);
+    assert_eq!(stats["final_equity"], equity);
+    assert_eq!(stats["trade_count"], n.to_string());
+    assert_eq!(
+        stats["funding"],
+        if perpetual {
+            "-0.00118577"
+        } else {
+            "NOT_APPLICABLE"
+        }
+    );
+    // 分别跨过日界和物理页。两天间不能多交付一次期初，也不能漏掉午夜收盘。
+    let start = 1_796_515_200_000_000_000_i64 - count as i64 * 60_000_000_000;
+    let midnights = (1..days).map(|day| day * 1440 - 1..day * 1440 + 1);
+    for range in [0..1, 127..130, count - 1..count]
+        .into_iter()
+        .chain(midnights)
+    {
+        let points = pages::rows(&members, &stats, false, range.clone()).unwrap();
+        assert_eq!(points.len(), range.len());
+        for (i, point) in range.zip(points) {
+            assert_eq!(
+                point["timestamp_ns"],
+                (start + (i as i64 + 1) * 60_000_000_000).to_string()
+            );
+            if i + 1 == count {
+                assert_eq!(
+                    amount(&point["nav"]).unwrap(),
+                    amount(&stats["final_equity"]).unwrap()
+                );
+            }
+        }
+    }
+    // 仅在离线样本中以经济原件摘要标识输入，未向数据库签发发布。
+    stats["publication_fingerprint"] = json!(hash(&payload["economic_result"]));
+    stats["instrument_id"] = json!(if perpetual {
+        crate::integration::USDM_INSTRUMENT
+    } else {
+        "BTCUSDT.BINANCE"
+    });
+    stats["start_ns"] = json!(start.to_string());
+    stats["end_ns"] = json!("1796515200000000000");
+    check_daily(&members, &stats, days, size, change);
+    let mut linked = signals.iter().flat_map(|r| array(&r["trades"]).unwrap());
+    let mut fees = BigDecimal::from(0);
+    for range in [0..1, 1..n] {
+        let fills = pages::rows(&members, &stats, true, range.clone()).unwrap();
+        assert_eq!(fills.len(), range.len());
+        let positions = analysis::positions(&members, &stats, range.start, range.len()).unwrap();
+        assert_eq!(positions["total"], stats["trade_count"]);
+        let changes = array(&positions["items"]).unwrap();
+        assert_eq!(changes.len(), range.len());
+        for ((i, fill), position) in range.zip(fills).zip(changes) {
+            assert_eq!(linked.next(), Some(&fill));
+            assert_eq!(position["trade"], fill);
+            assert_eq!(position["cycle"], (i / 2 + 1).to_string());
+            assert_eq!(position["before_quantity"], ["0", size][i % 2]);
+            assert_eq!(position["after_quantity"], [size, "0"][i % 2]);
+            assert_eq!(
+                position["change"],
+                if i % 2 == 0 {
+                    size.to_string()
+                } else {
+                    format!("-{size}")
+                }
+            );
+            assert_eq!(fill["quantity"], quantity);
+            assert_eq!(fill["price"], prices[i % 2]);
+            assert_eq!(fill["side"], ["BUY", "SELL"][i % 2]);
+            if perpetual {
+                fees += amount(&fill["fees"]["USDT"]).unwrap();
+            } else {
+                assert_eq!(fill["fees"], json!({}));
+            }
+        }
+    }
+    assert!(linked.next().is_none());
+    assert_eq!(fees, amount(&stats["fees"]["USDT"]).unwrap());
+    let cycles = analysis::analyze(&members, &stats, 0, 4).unwrap();
+    assert_eq!(cycles["closed_count"], stats["closed_cycles"]);
+    assert_eq!(cycles["losing"], cycles["closed_count"]);
+    assert_eq!(cycles["win_rate"], "0");
+    assert!(cycles["payoff_ratio"].is_null());
+    assert_eq!(cycles["fees"], stats["fees"]["USDT"]);
+    if perpetual {
+        assert!(cycles["open_position"].is_null());
+        assert_eq!(cycles["items"][0]["gross_pnl"], "-0.20000000");
+        assert_eq!(cycles["net_pnl"], "-0.29030000");
+        assert_eq!(
+            amount(&cycles["net_pnl"]).unwrap() + amount(&stats["funding"]).unwrap(),
+            amount(&stats["final_equity"]).unwrap() - amount(&stats["initial_equity"]).unwrap()
+        );
+    } else {
+        let last = analysis::analyze(&members, &stats, 4, 4).unwrap();
+        assert_eq!(cycles["open_position"]["quantity"], size);
+        assert_eq!(cycles["items"].as_array().unwrap().len(), 4);
+        assert_eq!(last["items"].as_array().unwrap().len(), 3);
+        assert_eq!(last["items"][2]["cycle"], "7");
+        assert_eq!(last["net_pnl"], cycles["net_pnl"]);
+        assert_eq!(
+            amount(&cycles["net_pnl"]).unwrap(),
+            amount(&json!(size)).unwrap() * -6300
+        );
+    }
+    let first = curve::scan(&members, &stats, 0, 128).unwrap();
+    assert_eq!(first.summary["total_return"], change);
+    let remaining = (count - 1) % 128 + 1;
+    let tail = curve::scan(&members, &stats, first.last - remaining, 128).unwrap();
+    assert_eq!(first.points.len(), 128);
+    assert_eq!(tail.points.len(), remaining);
+    assert_eq!(first.summary, tail.summary);
+    assert_eq!(
+        amount(&tail.points.last().unwrap().1["nav"]).unwrap(),
+        amount(&stats["final_equity"]).unwrap()
+    );
+    first
+}
+
 fn axis_digest(rows: impl Iterator<Item = Result<Value>>) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
@@ -112,21 +427,91 @@ fn determinism(links: &Value) -> Result<String> {
     ])))
 }
 
+fn market_reservation(
+    binding: &Value,
+    body: &str,
+) -> Result<Option<crate::memory::MemoryReservation>> {
+    // 原报告由查询预算持有，仅为其中的成交柱和三路参考行情预留解码空间。
+    if binding["profile"] == crate::runtime_generation::MINUTE_USDM_PROFILE {
+        let cause = fields(body, 3)?;
+        let input = fields(required(&cause, "input")?, 13)?;
+        // 缺少参考原件时保持与 inspect 的 pointer_mut 检查相同的完整性错误。
+        let minute = record_fields(required(&input, "minute")?, 4).map_err(|_| Error::Integrity)?;
+        let bytes = required(&input, "bars")?
+            .len()
+            .checked_add(minute.get("references").ok_or(Error::Integrity)?.len())
+            .ok_or(Error::BudgetExceeded)?;
+        let count = binding["result_plan"]["members"][1]["rows"]
+            .as_u64()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or(Error::Integrity)?;
+        Ok(Some(
+            crate::worker::minute::market_memory::before_decode(bytes, count)
+                .map_err(|_| Error::BudgetExceeded)?,
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn cold_market_reservation_only_counts_the_four_sources() {
+    // 受控原文仅验证拆分和额度转换。完整成员校验仍由 inspect 执行。
+    let mut binding = json!({"profile":crate::runtime_generation::MINUTE_USDM_PROFILE,
+        "result_plan":{"members":[null,{"rows":1440}]}});
+    let mut body = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{"observations":["unrelated"]},
+        "input":{"release":{},"runtime_work_id":null,"generation":null,"strategy_revision":null,
+        "definition":null,"factors":null,"source":null,"start_ns":0,"end_ns":86400000000000_i64,
+        "bars":[],"validation":null,"binding":null,"minute":{"dataset":null,
+        "data_version":null,"model":null,"references":{}}}});
+    let raw = compact_text(&body);
+    let mut held = market_reservation(&binding, &raw).unwrap().unwrap();
+    // 12 个 BAR 页、23 个参考页，另计数组与压缩页字段。两个空容器合计 4 字节。
+    let slots = 36 * 9 * size_of::<(String, Value)>();
+    held.grow_candidate(held.capacity() - slots - 4).unwrap();
+    assert!(held.grow_candidate(1).is_err());
+    body["input"]["minute"]
+        .as_object_mut()
+        .unwrap()
+        .remove("references");
+    assert!(matches!(
+        market_reservation(&binding, &compact_text(&body)),
+        Err(Error::Integrity)
+    ));
+    binding["result_plan"]["members"][1]["rows"] = json!(usize::MAX);
+    assert!(matches!(
+        market_reservation(&binding, &raw),
+        Err(Error::BudgetExceeded)
+    ));
+    binding["profile"] = json!(crate::runtime_generation::MINUTE_SPOT_PROFILE);
+    assert!(market_reservation(&binding, &raw).unwrap().is_none());
+}
+
 pub(super) fn inspect(
     binding: &Value,
     members: &[Member],
     body: &str,
     links: &Value,
 ) -> Result<Checked> {
+    let pending = market_reservation(binding, body)?;
     let mut cause = parse(body)?;
-    let input = cause["input"].take();
+    let mut input = cause["input"].take();
     ensure(cause["contract"] == "ONLYALPHA_MINUTE_CAUSAL_V2")?;
-    let (calc, replay) = retained(&input).map_err(|_| Error::Integrity)?;
+    ensure(binding["input_fingerprint"] == hash(&input))?;
+    let references = input
+        .pointer_mut("/minute/references")
+        .ok_or(Error::Integrity)?
+        .take();
+    let (mut calc, replay) =
+        retained_with_references(&input, &references, pending).map_err(|e| match e {
+            crate::runtime_generation::Error::Limit => Error::BudgetExceeded,
+            _ => Error::Integrity,
+        })?;
     let strategy_definition = hash(&input["definition"]);
     ensure(
         cause.as_object().is_some_and(|v| v.len() == 3)
-            && binding["input_fingerprint"] == hash(&input)
-            && input["binding"] == execution_binding(&calc, &input)
+            && input["binding"] == execution_binding(&calc, &input, &references)
             && binding["scope"]["run_id"] == calc["run_id"]
             && binding["runtime_generation"] == calc["generation"]
             && binding["profile"] == calc["profile"]
@@ -135,15 +520,33 @@ pub(super) fn inspect(
             && binding["release_manifest_fingerprint"]
                 == input["release"]["release_manifest_fingerprint"],
     )?;
-    drop(input);
+    calc["references"] = references;
     let mut payload = json!({});
     payload["causal_evidence"] = cause["evidence"].take();
     for key in ["execution_facts", "economic_result", "close_curve"] {
         payload[key] = parse(content(members, key)?)?;
     }
     // 确定性身份绑定实际发布原文。仅展开执行输入一次，权益原件按页消费。
+    let mut start = calc["start_ns"].as_i64().ok_or(Error::Integrity)?;
+    let end_ns = calc["end_ns"].as_i64().ok_or(Error::Integrity)?;
     let (event_count, event_axis) =
-        calculation::validate_verified(&calc, &payload, replay, |events| {
+        calculation::validate_verified(calc, &payload, replay, |events| {
+            let result = &payload["economic_result"];
+            if result["scope"]["schema_version"] == 3 {
+                let axis = onlyalpha_domain::execution_history::economic_page_rows(
+                    &result["facts"],
+                    events.len(),
+                )
+                .map_err(|_| Error::Integrity)
+                .and_then(|rows| {
+                    axis_digest(rows.enumerate().map(|(i, fact)| {
+                        let row = fact.map_err(|_| Error::Integrity)?;
+                        let event = &row["input"];
+                        Ok(json!([i + 1, text(&event["op"])?, hash(event)]))
+                    }))
+                });
+                return (events.len(), axis);
+            }
             (
                 events.len(),
                 axis_digest(
@@ -155,19 +558,31 @@ pub(super) fn inspect(
             )
         })
         .map_err(|_| Error::Mismatch)?;
+    drop(input);
     let plan = &binding["result_plan"]["members"];
     let curve = &payload["close_curve"];
-    let rows = array(&curve["rows"])?;
-    ensure(!rows.is_empty() && plan[1]["rows"] == rows.len())?;
-    let mut start = calc["start_ns"].as_i64().ok_or(Error::Integrity)?;
-    let axis = axis_digest(rows.iter().map(|point| {
+    let count = plan[1]["rows"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .filter(|n| *n > 0)
+        .ok_or(Error::Integrity)?;
+    let mut interval = |point: &Value| {
         let end = start.checked_add(60_000_000_000).ok_or(Error::Integrity)?;
         ensure(point["timestamp_ns"] == end)?;
         let row = json!([start.to_string(), end.to_string()]);
         start = end;
         Ok(row)
-    }))?;
-    ensure(plan[1]["axis"] == axis && calc["end_ns"] == start)?;
+    };
+    let axis = if binding["market"] == "BINANCE_USDM" {
+        let rows = onlyalpha_domain::execution_history::economic_page_rows(&curve["rows"], count)
+            .map_err(|_| Error::Integrity)?;
+        axis_digest(rows.map(|point| interval(&point.map_err(|_| Error::Integrity)?)))?
+    } else {
+        let rows = array(&curve["rows"])?;
+        ensure(rows.len() == count)?;
+        axis_digest(rows.iter().map(interval))?
+    };
+    ensure(plan[1]["axis"] == axis && end_ns == start)?;
     let facts = &payload["execution_facts"];
     ensure(event_count > 0)?;
     let mut desc = plan[3].clone();

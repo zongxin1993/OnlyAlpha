@@ -19,12 +19,21 @@ pub(crate) enum Operation {
     Cancel,
     Snapshot,
     Statistics,
+    CompareResearch,
+    PublishedReport,
     Member,
 }
 impl Operation {
     pub(crate) fn parse(op: &str, writable: bool) -> Result<Self, AdmissionError> {
         match op {
-            "observe_run"
+            "discover_runtime"
+            | "read_market_bars"
+            | "list_market_data"
+            | "inspect_factor"
+            | "inspect_strategy"
+            | "list_factors"
+            | "list_strategies"
+            | "observe_run"
             | "observe_factor_ready"
             | "observe_research_preparation"
             | "observe_backtest_preparation"
@@ -32,11 +41,34 @@ impl Operation {
             | "observe_research_novelty" => Ok(Self::Observe),
             "read_run" => Ok(Self::Snapshot),
             "read_statistics" => Ok(Self::Statistics),
+            "compare_strategy_research" => Ok(Self::CompareResearch),
+            "research_analysis"
+            | "research_correlations"
+            | "research_decay"
+            | "research_blend"
+            | "observe_research_blend"
+            | "inspect_research_blend"
+            | "research_blend_history"
+            | "list_research_blends"
+            | "compare_strategy_blend"
+            | "compare_research"
+            | "research_history"
+            | "backtest_details"
+            | "backtest_trades"
+            | "backtest_curve"
+            | "compare_backtests"
+            | "backtest_history"
+            | "backtest_analysis"
+            | "backtest_positions"
+            | "backtest_daily"
+            | "backtest_research"
+            | "backtest_comparison" => Ok(Self::PublishedReport),
             "read_member" => Ok(Self::Member),
             "cancel_research" | "cancel_backtest" if writable => Ok(Self::Cancel),
             "cancel_backtest_preparation" if writable => Ok(Self::CancelPreparation),
             "prepare_research"
             | "issue_research_novelty"
+            | "save_research_blend"
             | "admit_research"
             | "prepare_backtest"
             | "advance_backtest_preparation"
@@ -121,6 +153,19 @@ impl Application {
         self.operator.close().await
     }
 
+    pub(crate) async fn author(
+        &self,
+        actor: super::authoring::Actor<'_>,
+        op: &str,
+        body: &Value,
+    ) -> ResultBody {
+        self.operator
+            .author(actor, op, body)
+            .await
+            .map(|value| (value, None))
+            .map_err(admission_error)
+    }
+
     pub(crate) async fn execute(&self, op: &str, body: &Value, writable: bool) -> ResultBody {
         let operation = Operation::parse(op, writable).map_err(admission_error)?;
         if matches!(
@@ -129,13 +174,36 @@ impl Application {
                 | "admit_research"
                 | "issue_research_novelty"
                 | "observe_research_novelty"
-        ) && !self
-            .subject
-            .allows_research(body["source_revision_fingerprint"].as_str())
+        ) && !self.subject.allows_research_sources(&body["sources"])
         {
             return Err(admission_error(AdmissionError::Denied));
         }
         match operation {
+            Operation::Update | Operation::PublishedReport
+                if matches!(
+                    op,
+                    "save_research_blend"
+                        | "observe_research_blend"
+                        | "inspect_research_blend"
+                        | "research_blend_history"
+                        | "list_research_blends"
+                ) =>
+            {
+                self.operator
+                    .blend_revision(op, body, &self.reports)
+                    .await
+                    .map(|value| (value, None))
+            }
+            Operation::PublishedReport => self
+                .operator
+                .published_report(op, body, &self.reports)
+                .await
+                .map(|value| (value, None)),
+            Operation::CompareResearch => self
+                .operator
+                .compare_strategy_research(body, &self.reports)
+                .await
+                .map(|value| (value, None)),
             Operation::Snapshot | Operation::Member | Operation::Statistics => {
                 self.query(body, operation).await
             }
@@ -171,7 +239,7 @@ fn query_identity(
     Ok((kind, run))
 }
 
-fn read_error(error: publication::Error) -> Value {
+pub(super) fn read_error(error: publication::Error) -> Value {
     use publication::Error::*;
     let code = match error {
         Denied => "DENIED",
@@ -193,6 +261,17 @@ mod tests {
     #[test]
     fn trusted_pipe_excludes_deployment_and_preserves_observation_scope() {
         for op in [
+            "list_market_data",
+            "read_market_bars",
+            "list_factors",
+            "list_strategies",
+            "inspect_factor",
+            "inspect_strategy",
+        ] {
+            assert_eq!(Operation::parse(op, false), Ok(Operation::Observe));
+            assert_eq!(Operation::parse(op, true), Ok(Operation::Observe));
+        }
+        for op in [
             "register_data_source",
             "build_factor",
             "issue_backtest_release",
@@ -206,11 +285,57 @@ mod tests {
             "cancel_backtest_preparation",
             "advance_backtest_preparation",
             "issue_research_novelty",
+            "save_research_blend",
         ] {
             assert_eq!(Operation::parse(op, false), Err(AdmissionError::Denied));
             assert!(Operation::parse(op, true).is_ok());
         }
         assert_eq!(Operation::parse("read_run", false), Ok(Operation::Snapshot));
+        for op in [
+            "research_analysis",
+            "research_correlations",
+            "research_decay",
+            "research_blend",
+            "inspect_research_blend",
+            "observe_research_blend",
+            "research_blend_history",
+            "compare_strategy_blend",
+            "compare_research",
+            "research_history",
+            "backtest_details",
+            "backtest_trades",
+            "backtest_curve",
+            "compare_backtests",
+            "backtest_history",
+            "backtest_analysis",
+            "backtest_positions",
+            "backtest_daily",
+            "backtest_research",
+            "backtest_comparison",
+        ] {
+            for writable in [false, true] {
+                assert_eq!(
+                    Operation::parse(op, writable),
+                    Ok(Operation::PublishedReport)
+                );
+            }
+        }
+        assert_eq!(
+            Operation::parse("compare_strategy_research", false),
+            Ok(Operation::CompareResearch)
+        );
+        for writable in [false, true] {
+            for operation in [
+                "observe_private_strategy_draft",
+                "save_private_strategy_draft",
+                "publish_private_strategy_revision",
+            ] {
+                assert_eq!(
+                    Operation::parse(operation, writable),
+                    Err(AdmissionError::Denied)
+                );
+            }
+        }
         assert_eq!(
             Operation::parse("read_member", false),
             Ok(Operation::Member)

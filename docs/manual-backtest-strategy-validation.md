@@ -18,15 +18,36 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 
 #### 策略与因子
 
-两市场的定时策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究已批准待验收)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+两市场的定时策略修订分别绑定对应标的、已核验的回调工件、收盘调度及数量和限价规则。两者与[两次 Research](research-factor-input-preparation.md#两市场的整日研究)共同引用同一已发布的 `$close` 因子修订，精确参数为 `{}`。按原确认、发布和构建记录核对规范表达式、程序、算子注册表、数值规范及实际工件对应的认证。禁止按名称重建因子、改用最新修订或借用双均线证书。手工准备只消费自身的验证、冻结、资格和晋升证据。研究结果用于整日逐点对账，不作为手工准入的前置条件，也不自动授予回测权限。
+
+作者通过[本地操作员](strategy.md#保存和查回私有策略)按当前发布与草稿双指纹改稿，按独立发布命令、原保存命令及草稿指纹发布。读者可先按[策略别名核对已发布研究](cli.md#从研究核对策略)，再将选定的策略 ID 和修订指纹用于原准备。单因子研究只说明对应因子在该次研究中的计算和统计，不能据此签发策略冻结、资格或晋升证据。匹配、差异或未做对照均不改变手工准入条件。
+
+#### 取得分钟策略的冻结输入
+
+通过本地 `OnlyAlpha research operator` 的专用管道调用 `describe_private_strategy_callback`。`body` 为空对象时仍查询默认双均线入口，只给 `entry_point` 时仍查询指定入口的工件信息。准备分钟策略时，在 `body` 中同时给出入口、市场和标的。下面是一条完整的单行请求，发送时以换行符结束。
+
+```json
+{"request_id":"spot_input_1","op":"describe_private_strategy_callback","body":{"entry_point":"weighted_spot_strategy","market":"SPOT","instrument_id":"BTCUSDT.BINANCE"}}
+```
+
+现货可选 `moving_average_strategy`、`official_minute_spot_round_trip` 和 `weighted_spot_strategy`，标的为受支持的币安 USDT 现货交易对。USD-M 永续使用 `USDM` 和 `BTCUSDT-PERP.BINANCE`，入口为 `official_minute_usdm_day_long` 或 `weighted_usdm_strategy`。字段缺失、市场与入口或标的不符、夹带自填指纹均拒绝。
+
+回复在原工件信息外增加 `input_binding`。组装草稿时，把其中的 `universe_sha256`、`bar_semantic_sha256`、`calendar_version`、`visibility_policy_sha256` 和回复中的 `artifact_sha256` 分别填入 `callback.definition` 同名字段，勿把 `input_binding` 或 `artifact_sha256` 留在 `callback` 顶层。这些输入只适用于分钟回放。查询不证明行情存在或已获授权，也不保存草稿、发布策略或取得回测资格。
 
 #### 现货分钟双均线
 
-现货分钟签发清单的 `simulation.strategy_entries` 同时列出定时策略和 `moving_average_strategy`。后者使用[现有作者入口](../examples/strategy/moving_average_strategy.rs)。签发清单与当前映像、实际回调工件及市场必须匹配，旧清单不能授权新增入口。
+现货分钟签发清单的 `simulation.strategy_entries` 列出定时策略、`moving_average_strategy` 和 `weighted_spot_strategy`。双均线使用[现有作者入口](../examples/strategy/moving_average_strategy.rs)。签发清单与当前映像、实际回调工件及市场必须匹配，旧清单不能授权新增入口。
 
 1. 确认并发布收盘均线因子，按[因子构建](factor-program.md)分别认证快慢周期。例如将 [SMA](../examples/tb-lib/indicator/sma.json) 的 `period` 分别绑定为整数 5 和 20。即使两者同属一个因子修订，也须核对各自的 READY 证书、规范表达式和参数。
 2. 通过 `describe_private_strategy_callback` 选择 `moving_average_strategy`。在 `save_private_strategy_draft` 的 `callback.factor_publications` 中按 `fast`、`slow` 各填入 `factor_id`、`confirmation_command_id`、`publication_command_id` 和 `parameters`。定义中按别名绑定修订及 `expression_sha256`，两项均取各自参数对应的 `build_factor` 或 `observe_factor_ready` 回执。参数化资产取 [FrozenFactor::expression_sha256](../crates/runtime/src/trading/callback.rs) 的绑定摘要，普通公式取规范文本的 SHA-256。数量 `target_quantity` 与双向限价 `buy_limit`、`sell_limit` 均为正十进制参数，不带开平仓时刻。使用 `publish_private_strategy_revision` 发布策略。
 3. 经 [HTTP 或 MCP](architecture/product-transport-contracts.md) 的 `prepare_backtest` 选择该策略 ID 和修订指纹、现货分钟 profile、授权行情和初始资金。原准备逐项重开因子和策略，要求快线周期严格小于慢线周期，窗口至少覆盖慢线预热。变更周期或限价须重新发布策略。确认后由统一 Runtime 按已闭合柱推进。仅在真实窗口结束后，按[期末处理](strategy.md#分钟回测策略)结清挂单。
+
+#### 分钟权重组合
+
+1. 用 [组合版本接口](architecture/product-transport-contracts.md#保存与查询组合版本) 选定本人组合修订。使用原 `market` 和 `instrument_id`，分别选择现货 `weighted_spot_strategy` 或 USD-M `weighted_usdm_strategy`。安装探针核对该市场的全部入口均已注册，定时样例只验证市场执行。新增入口要求用当前映像重新验证并签发。
+2. 在本地草稿的 `callback` 中填写 `blend_id`、`blend_revision_fingerprint`（所选版本的 `revision_fingerprint`）及 `configuration_fingerprint`。按 2 至 8 个原别名逐一提供因子发布命令、确认命令、修订、精确参数和表达式绑定。核对有效参数、计算图及对应的 READY 证书。只接受当前有认证路径的收盘价、收盘均线和三周期收盘均线减收盘价。
+3. `definition.params` 对每个别名声明 `weight_q18_<别名>`，用有符号整数表示原十进制权重乘以 10¹⁸。例如权重 `-0.4` 对应 `{"integer":-400000000000000000}`。不能取近似值或自动归一化。另给十进制的 `buy_limit`、`sell_limit` 及现货 `target_quantity` 或永续 `quantity`。沿用原草稿和发布流程。
+4. 选取本人获准的同市场同标的回测行情，独立核对时间轴、全体别名预热、窗口内逐点信号和恢复检查点。研究引用不决定回测窗口，也不授予执行资格。改权重或研究成员须先另存组合修订并重新发布策略。
 
 #### 准备原件
 

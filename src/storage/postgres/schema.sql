@@ -7,6 +7,13 @@ tables AS (
     WHERE n.nspname = 'public' AND c.relkind = 'r' AND c.relpersistence = 'p'
 ),
 columns(table_name, column_name, type_name) AS (VALUES
+    ('research_blend_revision', 'command_id', 'uuid'),
+    ('research_blend_revision', 'command_kind', 'text'),
+    ('research_blend_revision', 'command_fingerprint', 'text'),
+    ('research_blend_revision', 'owner', 'text'),
+    ('research_blend_revision', 'blend_id', 'text'),
+    ('research_blend_revision', 'revision_fingerprint', 'text'),
+    ('research_blend_revision', 'payload', 'text'),
     ('market_reference_seal', 'role', 'text'),
     ('market_reference_seal', 'revision_fingerprint', 'text'),
     ('market_reference_seal', 'evidence', 'jsonb'),
@@ -60,6 +67,9 @@ columns(table_name, column_name, type_name) AS (VALUES
     ('job_publication', 'publication_fingerprint', 'text')
 ),
 keys(table_name, kind, column_names) AS (VALUES
+    ('research_blend_revision', 'p', ARRAY['command_id']),
+    ('research_blend_revision', 'u', ARRAY['owner','blend_id','revision_fingerprint']),
+    ('research_blend_revision', 'u', ARRAY['owner','blend_id','parent_revision_fingerprint']),
     ('strategy_validation_publication', 'p', ARRAY['preparation_command_id']),
     ('strategy_freeze_record', 'u', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint']),
     ('qualification_command_admission', 'p', ARRAY['command_id']),
@@ -93,6 +103,9 @@ keys(table_name, kind, column_names) AS (VALUES
     ('job_publication', 'p', ARRAY['job_kind','run_id'])
 ),
 foreign_keys(table_name, local_columns, target_name, target_columns, deferred) AS (VALUES
+    ('research_blend_revision', ARRAY['owner','blend_id','parent_revision_fingerprint'], 'research_blend_revision', ARRAY['owner','blend_id','revision_fingerprint'], false),
+    ('research_blend_revision', ARRAY['command_id','command_kind','command_fingerprint'], 'product_command_admission', ARRAY['command_id','command_kind','command_fingerprint'], false),
+    ('research_blend_revision', ARRAY['command_id','revision_fingerprint'], 'product_command_receipt', ARRAY['command_id','outcome_id'], false),
     ('qualification_command_admission', ARRAY['freeze_record_fingerprint','preparation_command_id','subject_strategy_fingerprint'], 'strategy_freeze_record', ARRAY['freeze_record_fingerprint','preparation_command_id','strategy_fingerprint'], false),
     ('market_reference_seal', ARRAY['semantic_store_id'], 'research_deployment_semantic_store_binding', ARRAY['semantic_store_id'], false),
     ('market_reference_seal', ARRAY['integration_id','integration_revision'], 'integration_revision', ARRAY['integration_id','revision_fingerprint'], false),
@@ -117,6 +130,7 @@ foreign_keys(table_name, local_columns, target_name, target_columns, deferred) A
 -- PostgreSQL's expression printer preserves these argument types. Keep the
 -- comparison to the complete SHA predicate so OR true and other rewrites fail.
 digest_checks(table_name, content_column, digest_column) AS (VALUES
+    ('research_blend_revision', 'payload', 'revision_fingerprint'),
     ('strategy_validation_publication', 'validation_payload', 'validation_fingerprint'),
     ('strategy_catalog', 'definition_payload', 'strategy_fingerprint'),
     ('qualification_command_admission', 'decision_payload', 'decision_fingerprint'),
@@ -170,6 +184,7 @@ active_indexes(table_name, index_name) AS (VALUES
 ),
 -- pg_trigger.tgtype encodes row/before and the required DML events.
 triggers(table_name, trigger_name, function_name, trigger_type, deferred, definer, argument) AS (VALUES
+    ('research_blend_revision', 'research_blend_revision_immutable', 'job_content_immutable', 58, false, false, ''),
     ('strategy_validation_publication', 'strategy_validation_publication_relation', 'strategy_validation_publication_relation_guard', 5, true, true, ''),
     ('strategy_validation_publication', 'strategy_validation_publication_immutable', 'private_asset_revision_immutable', 58, false, false, ''),
     ('strategy_validation_publication', 'manual_validation_required', 'manual_backtest_content_guard', 7, false, false, ''),
@@ -237,6 +252,7 @@ SELECT NOT EXISTS (
 )
 AND NOT EXISTS (
     SELECT 1 FROM (VALUES
+        ('research_blend_revision','parent_revision_fingerprint','text'),
         ('strategy_validation_publication','validation_version','int2'),
         ('strategy_validation_publication','validation_payload','text'),
         ('strategy_validation_publication','producer_payload','text'),
@@ -382,6 +398,8 @@ AND NOT EXISTS (
         JOIN pg_index i ON i.indexrelid = c.conindid
         WHERE t.name = e.table_name AND c.contype::text = e.kind AND c.conenforced AND c.convalidated
             AND i.indisunique AND i.indisvalid AND i.indisready AND i.indislive
+            AND (e.table_name <> 'research_blend_revision' OR e.column_names[3] <> 'parent_revision_fingerprint'
+                OR e.kind = 'p' OR i.indnullsnotdistinct)
             AND (e.table_name NOT IN ('research_source_history', 'research_source_closed_cut', 'factor_build_request')
                 OR (i.indimmediate AND NOT c.condeferrable))
             AND ARRAY(

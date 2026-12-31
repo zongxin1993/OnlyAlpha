@@ -243,7 +243,7 @@ impl<'a, S: CloseStrategy> PlaybackTask<'a, S> {
         strategy: S,
         engine: TradingEngine,
     ) -> Result<Self, Error> {
-        let panel = replay.panel;
+        let panel = replay.panel.full()?;
         let end = i64::try_from(&model.end).map_err(|_| err("MEMORY_SAMPLE_WINDOW"))?;
         let revision = &spec.configuration.record()["profiles"][&spec.cluster]["revision"];
         let driver_binding = json!({"policy":spec.policy_settings,"strategy":{"cluster":spec.cluster,"revision":revision},"opening_profile":{"schema_version":1,"kind":"OPEN_CLOSE_V1"}});

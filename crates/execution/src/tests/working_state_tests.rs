@@ -38,6 +38,18 @@ fn reseal_account_command(
 }
 
 #[test]
+fn finite_work_shares_the_frozen_configuration_and_revalidates_replacements() {
+    let mut config = Arc::new(support::config());
+    let binding = "a".repeat(64);
+    let state = WorkingState::for_run(Arc::clone(&config), &binding).unwrap();
+    assert!(Arc::ptr_eq(&config, &state.owners.config));
+    assert!(state.perpetual_source_cut().is_err());
+    Arc::make_mut(&mut config)["schema_version"] = json!(0);
+    assert!(WorkingState::for_run(config, &binding).is_err());
+    assert_eq!(state.owners.configuration(), &support::config());
+}
+
+#[test]
 fn cash_accept_requires_the_observed_record_and_matching_order() {
     let config = support::config();
     let owners = Components::new(config.clone()).unwrap();
@@ -631,6 +643,10 @@ fn finite_result_verifies_retained_economics_and_rejects_changed_body() {
             assert!(verify(&changed).is_err());
         }
 
+        let original = verified.equity_points().as_ptr();
+        let points = verified.into_equity_points();
+        assert_eq!(points.as_ptr(), original);
+        assert_eq!(points, completed.equity_points());
         for missing in [
             "final_account",
             "final_ledgers",
@@ -802,12 +818,107 @@ fn cash_work_reuses_only_its_exact_settlement_prefix() {
         );
     }
     assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 0);
-    work.owners.config["generation"] = json!("b".repeat(64));
+    Arc::make_mut(&mut work.owners.config)["generation"] = json!("b".repeat(64));
     assert!(work.owners.settlement_owner().is_err());
     work.owners.config = cold.config.clone();
     Arc::make_mut(&mut work.owners.meta)["settlement_authority"]["orders"] = json!({});
     assert!(work.owners.settlement_owner().is_err());
     assert_eq!(SETTLEMENT_RESTORES.with(|count| count.get()), 2);
+}
+
+#[test]
+fn minute_candidates_reuse_only_the_exact_committed_margin() {
+    use crate::components::MARGIN_RESTORES;
+
+    // 模拟分钟候选交接，使用线性永续夹具的真实准入、回报、估值和整点资金费处理。
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let inputs = sample["inputs"].as_array().unwrap();
+    let mark = &inputs[5]["payload"]["fact"];
+    let rate = &inputs[6]["payload"]["fact"];
+    let raw = json!({"at":mark["ts_event"],"price":mark["value"]["value"],"rate":rate["rate"]})
+        .to_string();
+    let rows = json!([{"raw_sha256":crate::digest(raw.as_bytes()),"raw":raw,"facts":[mark,rate]}]);
+    let mut cfg = sample["config"].clone();
+    cfg["perpetual"]["source_cut_sha256"] = json!(hash(&rows));
+    cfg["perpetual"]["source_rows"] = rows;
+    let mut work = WorkingState::new(cfg).unwrap();
+    MARGIN_RESTORES.with(|count| count.set(0));
+    for input in inputs {
+        if matches!(input["op"].as_str(), Some("ACCEPT" | "FILL" | "FUNDING")) {
+            let prior = work.owners.meta["margin_authority"].clone();
+            let mut candidate = work.minute_candidate(input).unwrap();
+            candidate.apply_operation(input).unwrap();
+            if input["op"] == "FILL" {
+                assert_ne!(candidate.meta["margin_authority"], prior);
+            }
+            assert_eq!(work.owners.margin_owner().unwrap().checkpoint(), prior);
+            work.install_minute_candidate(candidate);
+        } else {
+            work.owners.apply_operation(input).unwrap();
+        }
+        assert_eq!(
+            work.owners.margin_owner().unwrap().checkpoint(),
+            work.owners.meta["margin_authority"]
+        );
+    }
+    // 首个 MARK 之后，跨回报、资金费及下一次估值不会重放历史。
+    assert_eq!(MARGIN_RESTORES.with(|count| count.get()), 1);
+    let cold = work.owners.clone_data();
+    let expected = cold.margin_owner().unwrap().checkpoint();
+    assert!(!expected["records"].as_array().unwrap().is_empty());
+    assert_eq!(expected, work.owners.meta["margin_authority"]);
+    let mut rejected = work.minute_candidate(&inputs[6]).unwrap();
+    Arc::make_mut(&mut rejected.meta)["margin_authority"]["records"][0]["result"]["id"] =
+        json!("changed");
+    assert!(rejected.margin_owner().is_err());
+    let mut changed = work.minute_candidate(&inputs[6]).unwrap();
+    Arc::make_mut(&mut changed.config)["generation"] = json!("b".repeat(64));
+    assert!(changed.margin_owner().is_err());
+    assert_eq!(work.owners.margin_owner().unwrap().checkpoint(), expected);
+    assert_eq!(MARGIN_RESTORES.with(|count| count.get()), 4);
+}
+
+#[test]
+fn minute_candidates_keep_the_committed_prefix_until_install() {
+    // 只模拟候选元数据的交接。以未准入的回报触发真实拒绝，不向账户提交交易。
+    let sample: Value = serde_json::from_str(include_str!(
+        "../../../../test-data/execution/linear-perpetual.json"
+    ))
+    .unwrap();
+    let mut cfg = sample["config"].clone();
+    cfg["perpetual"]["source_rows"] = json!([]);
+    cfg["perpetual"]["source_cut_sha256"] = json!(hash(&json!([])));
+    let mut work = WorkingState::new(cfg).unwrap();
+    let meta = Arc::make_mut(&mut work.owners.meta);
+    for family in MINUTE_HISTORY {
+        meta[family]["prior"] = json!(family);
+    }
+    for family in MINUTE_FACTS {
+        meta["perpetual"][family]["prior"] = json!(family);
+    }
+    let before = work.state().unwrap();
+    let report = &sample["inputs"][3];
+    let mut rejected = work.minute_candidate(report).unwrap();
+    for family in MINUTE_HISTORY {
+        assert!(rejected.meta.get(family).is_none());
+    }
+    for family in MINUTE_FACTS {
+        assert_eq!(rejected.meta["perpetual"][family], json!({}));
+    }
+    assert!(rejected.apply_operation(report).is_err());
+    assert_eq!(work.state().unwrap(), before);
+    let mut repeated = report.clone();
+    repeated["payload"]["broker"]["id"] = json!("prior");
+    let candidate = work.minute_candidate(&repeated).unwrap();
+    assert_eq!(
+        candidate.meta["perpetual"]["broker_facts"]["prior"],
+        "broker_facts"
+    );
+    work.install_minute_candidate(candidate);
+    assert_eq!(work.state().unwrap(), before);
 }
 
 #[test]

@@ -104,7 +104,7 @@ impl Components {
     ) -> Result<RuntimePerformance, Error> {
         let source = self.verified_source(store, |_| Ok(()))?;
         let performance = boundary(self.account.performance(initial_time))?.record();
-        let mut value = json!({"schema_version":1,"semantic_version":"RUNTIME_PORTFOLIO_PERFORMANCE@1","scope":self.config,"source":source,"performance":performance});
+        let mut value = json!({"schema_version":1,"semantic_version":"RUNTIME_PORTFOLIO_PERFORMANCE@1","scope":self.configuration(),"source":source,"performance":performance});
         value["id"] = json!(format!("RPP-{}", hash(&value)));
         Ok(RuntimePerformance { value })
     }

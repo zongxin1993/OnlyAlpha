@@ -35,7 +35,17 @@
 
 [`SingleInstrumentReplay::try_for_window`](src/trading/backtest/inputs.rs) 接受按原顺序逐根解码的冻结柱。读取错误、缺口、数量不符、时序或窗口不符都会拒绝整个输入。回放保留一份类型化行情和因子面板，来源与版本在同一窗口内共享。
 
+[`MinuteReplay`](src/trading/backtest/minute_replay.rs) 统一提供单标的回放的行数、标的、可见时间定位、策略绑定及独立游标。现有 `SingleInstrumentReplay` 可用 `flat` 读取整窗面板。永续可用 `PagedMinuteReplay::try_for_window` 传入冻结来源、按零基页号重开的原柱读取器及样本起止时间。首轮逐页核对每分钟一根、无预热、按时可见的原始闭合柱及全局序号。每页 1,440 根，末页按剩余行数读取。小窗沿用平面输入和面板摘要，超过 65,536 根沿用原页序摘要。分页输入不提供整窗面板。
+
+分页读取器可在回放存续期间借用不可变的压缩原件。小窗按原紧凑字段顺序逐页计算输入摘要。`MinuteReplay::panel_content_digest` 返回首轮核验的面板摘要，`verification_replay` 为因子和回调核验提供独立的只读行情流。该入口不提供永续交易所需的策略装配证明。
+
+`MinuteReplay::matches_minute_grid` 核对标的、起止纳秒和逐分钟可见时钟。分页输入在冻结时已逐根核对时间、标的和顺序，装配时可复用该校验结果。平面输入可能包含延迟行情，仍逐根检查。
+
+`MinuteReplayCursor::get` 按零基全局行号读取原件，切页先释放旧页。`get_with_identity` 同时返回该行的 `MarketInput` 摘要。每次重开都要复核整页原件，读取失败、页长变化或内容不一致立即返回错误。交易事件、内存模拟券商与回调观察者共享当前页，策略只看到已交付的截面。独立复核另开游标，重新核对原件并计算摘要。页界不触发收盘、资金费结算或任务结束。
+
 分钟回测可在每次 `run_segment` 成功后调用 [`SpotLimitBacktestTask::take_decisions`](src/trading/backtest/spot.rs)，按序取走尚未提取的实际回调。它只清空观察记录，继续沿用原有事件游标、因子、策略、资金和持仓。`finish` 成功后，[`CompletedSession::into_result_parts`](src/session.rs) 消费完成会话，依次移交经济结果、账户检查点、权益序列和全部原始执行输入。提取不会跳过完成复核，也不会创建新的可恢复会话。
+
+带 `minute_input_pin` 的配置 3 永续会话按实际应用顺序把执行输入写入领域 `EconomicPages`。已封存的 MARK 和 INDEX 可通过 [`AppliedEvent::input`](src/session.rs) 按需读取原件。调用方保留的事件引用继续有效，全部展开会增加内存占用。[`CompletedSession::funding`](src/session.rs) 直接读取已结算资金费，`into_minute_parts` 依次移交经济结果、账户检查点和权益序列，完整事件位于结果的事实页中。需要完整输入向量时，`into_result_parts` 仍按全局顺序逐页展开。
 
 [`Session::verify_spot_replay`](src/trading/spot_replay.rs) 消费从原检查点恢复的会话及券商，以原场所轨迹、可信摘要、经济结果、权益点和账户检查点逐项比对。沿用 `finish_spot_replay` 的场所顺序与排空检查，任一缺失或不一致都会返回错误。成功仅证明本次复核通过，不生成另一份经济明细。
 
@@ -75,7 +85,11 @@ impl OnlyAlphaRuntime {
 
 **纯因子研究**
 
+单标的 `Study` 的观察窗最多 8,192 根。开发段和样本外段各最多 4,096 根，奇数观察时样本外段多一根。较长段的行数与重采样次数之积上限为 8,388,608。预热由整个输入面板统一提供，宿主还需核对含预热的 Dataset 行数和字节预算。研究标签在连续时间轴计算，每段统计分别排除需要段外数据的配对。
+
 单标的研究由 [`Study::new` 和 `OnlyAlphaRuntime::run_time_series`](src/time_series.rs) 绑定观测窗、预测跨度、抽样参数和固定种子。受理方保存 `Study::to_record()` 中的完整四项比较族。Runtime 先核对预热行、时间轴和因子输入，再对开发段及样本外段分别排除跨界标签。返回的 `Completion` 包含计算序列、两条统计记录、报告与因果证据。宿主按原冻结输入独立重算后使用 `verify_members` 比对全部内容。超预算、错轴和正文不一致均返回错误。此接口不授予认领、发布或进程回收证明。
+
+[`Study::describe`](src/time_series.rs) 面向已核实来源的单标的研究发布。输入原因果证据正文、计算序列和两段统计，复用 `verify_statistics` 的轴、预热、数值与统计核对，正文错配即拒绝。返回[统计库](../research-statistics/README.md)的 `Descriptive`，可读取开发段定档的分层收益、相邻信号稳定性，或与同源同窗的另一份研究做分段信号相关。宿主负责核验每个发布的权限并比较行情来源。该视图不改变原抽样计划和推断。
 
 读回时，`Study::verify_statistics` 接收因果证据、计算序列和两条统计记录，按原计划核对预热、时间轴、规范数值和样本边界，再逐段调用统计库复核记录。缺项、错序、计划或统计记录不一致均返回错误。该接口不执行因子或自助抽样，调用方仍须核对来源授权和计算结果引用。
 
@@ -167,11 +181,17 @@ let slice = report.slice_view(0, 0)?;
 
 在有效的静态规则下，差额的数量、步长或名义金额不合规时按 `SPOT_LIMIT_RULES` 阻断本拍。规则过期、绑定冲突或原件异常仍返回错误。[`SpotLimitBacktestTask::decisions`](src/trading/backtest/spot.rs) 在任务完成交接前按序提供 `SpotLimitDecision` 切片。每条记录保留实际回调的可见时间、输入身份、因子、账户、在途委托、原决定与理由、阻断原因和可选意图。已有持仓或在途量覆盖目标时仍保留目标。产生意图时可按 `decision_identity` 核对意图理由码。准入、成交与入账仍须核对会话及原场所。
 
-[`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略；缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
+[`backtest_perpetual`](src/trading/backtest/perpetual.rs) 接受单标的、单资金簇、单结算币的有限线性净仓配置。调用方先从 Strategy 的可信原生注册表加载入口，用 `SingleInstrumentReplay` 或 `PagedMinuteReplay` 冻结闭合 BAR，并用 `PerpetualBacktestRequest::input_fingerprint` 把 BAR 和纯时钟绑定到 Run。该入口在首个回调前核对策略修订、入口执行摘要、日历及因子，再调用 `backtest_with_ports` 装配统一交易循环和 [永续经济端口](src/trading/perpetual_owner.rs)。永续配置只经该核验入口装配。策略读取真实多空仓位和在途单，返回显式限价合约意图。只有闭合 BAR 推进撮合。资金费在同边界原价及相关成交完成经济应用后结算，再交付该拍策略。缺证期间拒绝新增风险并继续处理可证成交和撤单。任务使用相同冻结输入从头重放。
 
-[`backtest_perpetual_observed`](src/trading/backtest/perpetual.rs) 在同一执行路径中向观察者交付每次实际回调的因子、只读账户、在途委托和原始决定。观察者可以核对维持或下单的理由，不能修改意图。核对失败时任务停止。无回调的时钟或参考价格事件不产生策略决定。
+[`PerpetualBacktestTask::with_page_prefetch`](src/trading/backtest/perpetual.rs) 消费尚未开始的任务。分页回放由两个作用域线程分别重开下一页成交柱、按物理页顺序解码下一页 MARK 或 INDEX。每路使用零容量通道，交付后才准备下一页。策略、撮合和资金费仍由同一事件循环按可见时点推进。提前结束时释放接收端并等待线程，来源错误在消费对应页时返回，线程异常拒绝结果。平面回放直接执行。独立复核不使用预读缓存。
 
-冷读现货限价结果时，[`RunBinding::for_frozen_spot_limits`](src/session.rs) 用冻结策略定义、原映像摘要、场所和限价政策恢复绑定，交由 `Session::restore_spot_prefix` 复核原检查点。永续作业使用 [`PerpetualBacktestRequest::verify_retained`](src/trading/backtest/perpetual.rs)，按冻结窗口、原始 BAR、执行配置、账户检查点和 Broker 原件核对留存的经济结果，返回权益点。该入口只适用于无额外纯时钟输入的窗口。绑定或经济事实不一致时返回错误。两种冷读都不加载策略回调，也不重新撮合。
+[`backtest_perpetual_observed`](src/trading/backtest/perpetual.rs) 在同一执行路径中向观察者交付每次实际回调的因子、只读账户、在途委托、原始决定和当前原柱的 `MarketInput` 身份。分页回放在整页验真时同步计算行摘要，观察者只收到当前行的身份。观察者可以核对维持或下单的理由，不能修改意图。核对失败时任务停止。无回调的时钟或参考价格事件不产生策略决定。
+
+现货限价任务的 [`SpotLimitBacktestRequest::input_fingerprint`](src/trading/backtest/spot.rs) 用原 `MinuteReplay` 与终止时点计算场所输入身份。分页和完整面板在同一冻结输入上身份一致。事件源、模拟场所与观察者共享当前验真页。场所只将已交付的原柱和全局位置封装为 [`SpotMarketObservation`](src/trading/spot_owner.rs) 交给经济端，`SpotLimitDecision.close` 和 `input_identity` 同取自该柱。会话只保留分页窗口的身份、时段和行数，不持有整窗行情。
+
+冷读现货限价结果时，[`RunBinding::for_frozen_spot_limits`](src/session.rs) 用冻结策略定义、原映像摘要、场所和限价政策恢复绑定。分钟检查点交给 [`Session::restore_minute_spot_prefix`](src/trading/spot_replay.rs)，从独立行情游标和经济原件页逐条核对估值与已应用的券商前缀。随后 `Session::verify_spot_replay` 以场所轨迹字节和摘要组成的元组及 `Some(replay)` 重开原柱，核对场所顺序、账户检查点和权益点。普通现货使用 `Session::restore_spot_prefix` 及检查点内的原件，核验时传 `None`。缺页、换页或绑定不符均拒绝。
+
+永续作业使用 [`PerpetualBacktestRequest::verify_retained`](src/trading/backtest/perpetual.rs)，按冻结窗口、原始 BAR、执行配置、账户检查点和 Broker 原件核对留存的经济结果，返回权益点。该入口只适用于无额外纯时钟输入的窗口。绑定或经济事实不一致时返回错误。两种冷读都不加载策略回调，也不重新撮合。
 
 现金现货和有限永续按原闭合 BAR 的首次可见时间 `ts_init` 推进因子、策略和估值，样本及预热仍归属各自的经济区间。单标的输入要求首次可见时间严格递增，同刻或倒序交付拒绝。以闭合 OHLC 驱动的撮合只使用订单在该 BAR 开盘时已具备资格的区间，同一边界按既有收盘决策和下一开盘顺序处理。成交最早在该 BAR 首次可见时形成并交付。资金费资格读取原模拟 Broker 事实及其经济前缀，BAR 的经济结束时间和明确的经济时钟推进共同约束截点证明。终止释放回报只推进可见时钟。
 
@@ -217,7 +237,7 @@ let slice = report.slice_view(0, 0)?;
 
 仓位周期分析可用 [finish_with_position_cycles](src/trading/backtest/callback.rs) 沿现有完成复核保留单簇、单标的现金回测的成交及收盘证据。`position_cycles()` 返回 [VerifiedBacktestPositionCycles](src/trading/backtest/position_cycles.rs)，其中每笔实际成交保留前后分配仓位、费项与完成事件顺序，每个 RAW 收盘保留同一运行的 MarketInput、分配快照及执行前缀。运行、输入及日历随投影冻结，Backtest Analysis 负责选择统计窗口、核对采样覆盖和计算输入。
 
-`EconomicOwner` 提供账户快照、意图准入与经济回报应用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
+`EconomicOwner` 提供账户快照、意图准入与经济回报应用。[`apply_finite_reference`](src/trading/execution.rs) 通过 `Cow<'_, Value>` 接收有限回测原件。分钟 MARK 和 INDEX 直接移交正文，常驻冻结切片中的参考价和资金费按需借用。执行端口先请场所核对原回报，再交经济端应用，最后确认交付。派单结果未知时，调用方按原命令查询和对账。虚拟场所已经推进行情、随后读取回报失败时，`VirtualEvents` 保留该行情，调用方可从 `into_parts()` 取回。[执行端口](src/trading/execution.rs)
 
 **内存会话**由 [`RunConfiguration`、`RunBinding`、`TradingInput`、`Session`、`AppliedEvent`、`CompletedSession`](src/session.rs) 提供。装配时按对应路径校验组件和运行绑定。绑定只含 Kernel 执行所需的内容身份，不授予数据权限或外部派发资格。`Session::apply` 持有当前组件状态，按输入身份核对重复和冲突。事件须按序 `acknowledge`，未排空、执行失败或未满足经济结束条件均不能 `finish`。普通资金和风控拒绝保留原经济状态。`Session::apply_original` 在推进前核验 MARK、INDEX 和 FUNDING 的原件，证据缺失或错配时拒绝输入，已确认的状态和事实仍可读取。通过原件核验后，账户上下文错绑等执行错误会使会话失效。
 
@@ -240,6 +260,8 @@ let slice = report.slice_view(0, 0)?;
 技术组合与持久化边界见[持久化契约](../../docs/rust-runtime-persistence.md)。旧 SQLite 存储、文件 journal、codec 及只读快照入口已随 ADR 0151 退役。
 
 ## 状态与生命周期
+
+[`Session::new`](src/session.rs) 与执行工作态共享 `RunConfiguration` 的冻结配置正文。[`RunConfiguration::into_record`](src/session.rs) 消费配置并取回完整原文，仍有其他持有者时才复制。永续会话的[经济端口](src/trading/perpetual_owner.rs)与[参考价和资金费调度](src/trading/backtest/perpetual_reference.rs)使用当前工作态已核验的同一只读切片，交付时按唯一事实身份取回原文。新会话、独立复演和恢复仍各自校验绑定和原件，分别建立交易状态。
 
 [回测完成正文](src/trading/backtest/completion.rs)从已完成的会话借用执行事实、经济结果、收盘曲线与账户原件。导出按实际嵌套深度检查单件、受检计量并顺序写入。接收方按独立复演的紧凑编码逐字节核对。两端不共享校验结果。
 

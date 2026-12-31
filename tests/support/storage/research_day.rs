@@ -299,7 +299,7 @@ pub(super) fn assert_day(
     let market = &binding["market"];
     assert_eq!(
         market["source_revision"],
-        request["source_revision_fingerprint"]
+        crate::research_novelty::single_source(request)["source_revision_fingerprint"]
     );
     assert_eq!(market["instruments"], json!([day.instrument]));
     let provenance = market["manifest"]["provenance"].as_array().unwrap();

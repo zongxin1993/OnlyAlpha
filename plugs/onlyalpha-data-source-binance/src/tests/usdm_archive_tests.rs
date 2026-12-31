@@ -13,14 +13,17 @@ fn instrument() -> OnlyInstrument {
     OnlyInstrument::from_record(&serde_json::from_str(INSTRUMENT).unwrap()).unwrap()
 }
 
+fn minute_row(open: i64) -> String {
+    format!(
+        "{open},78633.31,78635.00,78614.70,78614.80,0,{},0,60,0,0,0",
+        open + MINUTE - 1
+    )
+}
+
 fn lines() -> Vec<String> {
     let mut lines = vec![HEADER.into()];
     for minute in 0..1440 {
-        let open = DAY + minute * MINUTE;
-        lines.push(format!(
-            "{open},78633.31,78635.00,78614.70,78614.80,0,{},0,60,0,0,0",
-            open + MINUTE - 1
-        ));
+        lines.push(minute_row(DAY + minute * MINUTE));
     }
     lines
 }
@@ -32,6 +35,106 @@ fn csv(lines: &[String]) -> String {
 fn open(csv: &str, kind: UsdmArchiveKind) -> Result<UsdmMinuteArchive> {
     let pin = original_sha256(csv.as_bytes());
     UsdmMinuteArchive::open(csv.as_bytes(), &pin, DAY, kind)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn month_requires_utc_month_start_and_matching_series() {
+    let pins = OfficialUsdmMonthPins {
+        zip_uri: "https://data.binance.vision/data/futures/um/monthly/markPriceKlines/BTCUSDT/1m/BTCUSDT-1m-2026-09.zip",
+        archive_sha256: "",
+        checksum_sha256: "",
+        member_sha256: "",
+    };
+    let (name, end) = pins.scope(DAY, UsdmArchiveKind::Mark).unwrap();
+    assert_eq!(name, "BTCUSDT-1m-2026-09");
+    assert_eq!(end, DAY + 30 * DAY_MS);
+    assert!(pins.scope(DAY, UsdmArchiveKind::Index).is_err());
+    assert!(pins.scope(DAY + MINUTE, UsdmArchiveKind::Mark).is_err());
+    assert!(pins.scope(DAY + DAY_MS, UsdmArchiveKind::Mark).is_err());
+    assert!(pins.scope(end, UsdmArchiveKind::Mark).is_err());
+    assert!(
+        UsdmArchiveKind::Mark
+            .validate_uri(DAY, pins.zip_uri)
+            .is_err()
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn month_rejects_missing_minutes_and_binds_each_side_to_the_whole_member() {
+    // 受控 CSV 仅测试解析和取窗。模拟中间缺一整日，参考价按收盘零延迟可见。
+    let before = DAY + DAY_MS - 2 * MINUTE;
+    let after = DAY + 2 * DAY_MS;
+    let sample = |opens: &[i64]| {
+        let mut rows = vec![HEADER.to_owned()];
+        rows.extend(opens.iter().copied().map(minute_row));
+        csv(&rows)
+    };
+    let month = |text: &str, pin: &str, kind| {
+        UsdmMinuteArchive::month_csv(text.as_bytes().to_vec(), pin, DAY..DAY + 30 * DAY_MS, kind)
+    };
+    let raw = sample(&[before, before + MINUTE, after, after + MINUTE]);
+    let pin = original_sha256(raw.as_bytes());
+    let instrument = instrument();
+    let contract = month(&raw, &pin, UsdmArchiveKind::Contract).unwrap();
+    for start in [before, after] {
+        let bars = contract
+            .bars(&instrument, start, start + 2 * MINUTE)
+            .unwrap();
+        assert_eq!(bars.len(), 2);
+        assert_eq!(
+            OnlyTimestamp::from_datetime(*bars[0].bar_start()),
+            OnlyTimestamp::from_unix_millis(start.into())
+        );
+    }
+    let mark = month(&raw, &pin, UsdmArchiveKind::Mark).unwrap();
+    let read = |archive: &UsdmMinuteArchive, start, end| {
+        archive.funding_sim_reference_rows(&instrument, start, end, "fixture-v1", 0)
+    };
+    assert!(read(&mark, before, after + MINUTE).is_err());
+    assert!(read(&mark, after - MINUTE, after + MINUTE).is_err());
+    assert!(read(&mark, after, after + 3 * MINUTE).is_err());
+    assert!(contract.bars(&instrument, before, after + MINUTE).is_err());
+    // CSV 尚有四行，但第三行实际已跨过缺日，不能用它凑满三分钟。
+    assert!(
+        contract
+            .bars(&instrument, before, before + 3 * MINUTE)
+            .is_err()
+    );
+    let original = read(&mark, after, after + MINUTE).unwrap();
+    assert_eq!(original[0]["raw"], minute_row(after));
+    let changed = raw.replacen("78614.80", "78614.90", 1);
+    assert!(month(&changed, &pin, UsdmArchiveKind::Mark).is_err());
+    let revised = month(
+        &changed,
+        &original_sha256(changed.as_bytes()),
+        UsdmArchiveKind::Mark,
+    )
+    .unwrap();
+    let revised = read(&revised, after, after + MINUTE).unwrap();
+    assert_eq!(original[0]["raw_sha256"], revised[0]["raw_sha256"]);
+    assert_ne!(
+        original[0]["facts"][0]["provider_evidence_id"],
+        revised[0]["facts"][0]["provider_evidence_id"]
+    );
+    for opens in [
+        vec![],
+        vec![before, before],
+        vec![after, before],
+        vec![after + 1],
+        vec![DAY + 30 * DAY_MS],
+    ] {
+        let invalid = sample(&opens);
+        assert!(
+            month(
+                &invalid,
+                &original_sha256(invalid.as_bytes()),
+                UsdmArchiveKind::Mark
+            )
+            .is_err()
+        );
+    }
 }
 
 #[test]

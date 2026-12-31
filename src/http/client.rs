@@ -45,6 +45,48 @@ struct Resolved {
     confirmed_profile: Option<String>,
 }
 
+// 回测每次认领推进一次修订。只核对快照能证明的关系，不由最近尝试推断 Run 终态。
+fn valid_backtest_snapshot(run: &Run) -> bool {
+    use crate::storage::attempt::MAX_ATTEMPTS;
+
+    let number = match (
+        run.attempt_id.as_deref(),
+        run.attempt_number.as_deref(),
+        run.attempt_state.as_deref(),
+    ) {
+        (None, None, None) => 0,
+        (Some(id), Some(raw), Some(_)) if validate_id(id).is_ok() => {
+            let Ok(n) = raw.parse::<i32>() else {
+                return false;
+            };
+            if !(1..=MAX_ATTEMPTS).contains(&n) || n.to_string() != raw {
+                return false;
+            }
+            n
+        }
+        _ => return false,
+    };
+    let state = run.state.as_str();
+    let revision = match (state, run.attempt_state.as_deref()) {
+        ("QUEUED", None) => 0,
+        ("CANCELLED", None) => 1,
+        // 可重试失败或过期不等于 Run 失败，等待接管期间仍可请求取消。
+        ("RUNNING", Some("ACTIVE" | "FAILED" | "EXPIRED")) => number,
+        ("CANCEL_REQUESTED", Some("ACTIVE" | "FAILED" | "EXPIRED")) => number + 1,
+        ("CANCELLED", Some("CANCELLED" | "FAILED" | "EXPIRED")) => number + 2,
+        ("FAILED", Some("EXPIRED")) if number == MAX_ATTEMPTS => number + 1,
+        ("FAILED", Some("FAILED")) | ("COMPLETED", Some("SUCCEEDED")) => number + 1,
+        _ => return false,
+    };
+    let cancel_requested = state == "CANCEL_REQUESTED" || (state == "CANCELLED" && number > 0);
+    run.kind == "BACKTEST"
+        && run.revision == revision.to_string()
+        && run.terminal == matches!(state, "COMPLETED" | "FAILED" | "CANCELLED")
+        && run.cancel_requested == cancel_requested
+        // 成功缺发布仍由查回路径报告 MISSING_EVIDENCE。
+        && (state == "COMPLETED" || run.publication_fingerprint.is_none())
+}
+
 impl Session {
     fn open() -> Result<Self, Diagnostic> {
         let config = || Diagnostic::error("UNCONFIGURED");
@@ -200,22 +242,11 @@ impl Session {
         let mismatch = || Diagnostic::error("MISMATCH");
         loop {
             let status: Run = self.exchange(&format!("/{id}"), None).await?;
-            if status.run_id != id
-                || status.kind != "BACKTEST"
-                || status.revision.parse::<u64>().is_err()
-            {
+            if status.run_id != id || !valid_backtest_snapshot(&status) {
                 return Err(mismatch());
             }
             match status.state.as_str() {
-                "COMPLETED"
-                    if status.terminal
-                        && !status.cancel_requested
-                        && status.attempt_state.as_deref() == Some("SUCCEEDED")
-                        && status
-                            .attempt_number
-                            .as_deref()
-                            .is_some_and(|v| v.parse::<u32>().is_ok_and(|n| n > 0)) =>
-                {
+                "COMPLETED" => {
                     let pin = status
                         .publication_fingerprint
                         .ok_or_else(|| Diagnostic::error("MISSING_EVIDENCE"))?;
@@ -243,14 +274,10 @@ impl Session {
                     }
                     return encode_record(&json!(result), MAX_INPUT).map_err(|_| mismatch());
                 }
-                "FAILED" | "CANCELLED" if status.terminal => {
+                "FAILED" | "CANCELLED" => {
                     return Err(Diagnostic::error(&status.state));
                 }
-                "QUEUED" | "RUNNING" | "CANCEL_REQUESTED"
-                    if status.cancel_requested == (status.state == "CANCEL_REQUESTED")
-                        && !status.terminal
-                        && status.publication_fingerprint.is_none() =>
-                {
+                "QUEUED" | "RUNNING" | "CANCEL_REQUESTED" => {
                     if target.confirmed_profile.is_none() {
                         return Err(Diagnostic::error(&status.state));
                     }
@@ -275,31 +302,42 @@ fn valid(s: &Statistics) -> bool {
                 .chain(fraction.bytes())
                 .all(|b| b.is_ascii_digit())
     };
-    let window = match (
-        s.start_ns.parse::<i64>(),
-        s.end_ns.parse::<i64>(),
-        s.bar_count.parse::<i64>(),
-    ) {
-        (Ok(start), Ok(end), Ok(count)) if count > 0 && end > start => end
-            .checked_sub(start)
-            .is_some_and(|width| Some(width) == count.checked_mul(60_000_000_000)),
-        _ => false,
+    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+    const MINUTE: i64 = 60_000_000_000;
+    const DAY: i64 = 1440 * MINUTE;
+    let (Ok(start), Ok(end), Ok(count)) = (
+        canonical_i64(&s.start_ns),
+        canonical_i64(&s.end_ns),
+        canonical_i64(&s.bar_count),
+    ) else {
+        return false;
     };
+    // 两端必须落在分钟边界。按分钟相减，避免极端纳秒差或根数乘法溢出。
+    if count <= 0
+        || start % MINUTE != 0
+        || end % MINUTE != 0
+        || end / MINUTE - start / MINUTE != count
+    {
+        return false;
+    }
     s.schema_version == 1
         && s.currency == "USDT"
         && match (&s.market, s.profile.as_deref()) {
-            (Market::BinanceSpot, None | Some("BTC_SPOT_MINUTE_BACKTEST_V1")) => {
+            (Market::BinanceSpot, None | Some(MINUTE_SPOT_PROFILE)) => {
                 (if s.profile.is_some() {
-                    crate::market_source::spot_pair(&s.instrument_id)
+                    start >= 0 && count >= 3 && crate::market_source::spot_pair(&s.instrument_id)
                 } else {
-                    s.instrument_id == "BTCUSDT.BINANCE"
+                    count <= 1440 && s.instrument_id == "BTCUSDT.BINANCE"
                 }) && s.funding == "NOT_APPLICABLE"
                     && s.margin == "NOT_APPLICABLE"
                     && s.peak_margin.is_none()
                     && s.maintenance_required.is_none()
             }
-            (Market::BinanceUsdm, Some("BTC_USDM_MINUTE_BACKTEST_V1")) => {
-                s.instrument_id == "BTCUSDT-PERP.BINANCE"
+            (Market::BinanceUsdm, Some(MINUTE_USDM_PROFILE)) => {
+                start >= 0
+                    && start % DAY == 0
+                    && end % DAY == 0
+                    && s.instrument_id == "BTCUSDT-PERP.BINANCE"
                     && fixed(&s.funding)
                     && fixed(&s.margin)
                     && s.peak_margin.as_deref().is_some_and(fixed)
@@ -321,7 +359,6 @@ fn valid(s: &Statistics) -> bool {
             _ => false,
         }
         && validate_id(&s.attempt_id).is_ok()
-        && window
         && s.trade_count.parse::<u64>().is_ok()
         && [
             &s.specification_fingerprint,

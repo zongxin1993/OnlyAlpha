@@ -22,17 +22,24 @@ def run_rust_tests(description, *, functional):
     else:
         target.add_argument("--lib", action="store_true", help="只运行指定包的库单元测试")
         target.add_argument("--bin", choices=("OnlyAlpha",), help="只运行根包的可执行程序单测")
+        selection.add_argument("--libraries-only", action="store_true", help="只运行 crates/ 下所有库的单元测试")
         selection.add_argument("--backtest-input", action="store_true", help="运行回测输入的 Runtime 具名单测")
         selection.add_argument("--completion-diagnostic", action="store_true", help="验证完成记录的精确编码长度")
+        selection.add_argument("--usdm-history", nargs=2, metavar=("DIRECTORY", "DAYS"),
+                               help="永续五日回归及可选连续回测（5 至 730 天，常规构建对照用 debug-5/30）或核对两年输入（inputs），分片持有基准单独用 slices-5/30/183/365/730")
         selection.add_argument("--trading-golden", choices=(*libraries.TRADING_GOLDEN, "all"),
                                help="只运行指定交易黄金单测，all 合并全部组")
     parser.set_defaults(lib=False, bin=None, test=None, doc=False, backtest_input=False,
-                        completion_diagnostic=False, trading_golden=None)
+                        completion_diagnostic=False, trading_golden=None, usdm_history=None)
     flags = [arg.partition("=")[0] for arg in sys.argv[1:] if arg.startswith("--")]
     if len(set(flags)) != len(flags):
         parser.error("同一参数不可重复")
     args = parser.parse_args()
-    root = args.package == "onlyalpha"
+    if not functional and args.libraries_only and len(flags) != 1:
+        parser.error("--libraries-only 只能单独使用")
+    if args.usdm_history and flags != ["--usdm-history"]:
+        parser.error("--usdm-history 只能单独使用")
+    root = args.package == "onlyalpha" or args.usdm_history is not None
     run_backend = root or not flags
     if args.linux or args.list or run_backend:
         if sys.version_info < (3, 10):
@@ -63,6 +70,8 @@ def run_rust_tests(description, *, functional):
     if args.linux and (args.package or args.completion_diagnostic or sys.argv[-1] != "--linux"):
         parser.error("--linux 必须放在末尾，不能与 --package 或 --completion-diagnostic 同用")
     try:
+        if args.usdm_history:
+            return backend.run_usdm_history(*args.usdm_history)
         if not root:
             timing = libraries.UnitTimings()
             try:

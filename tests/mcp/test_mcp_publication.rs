@@ -132,6 +132,27 @@ impl Agents {
         reader.check("research_member", &args, member).await;
     }
 
+    pub(super) async fn strategy_research(
+        &self,
+        strategy: &Value,
+        detail: &Value,
+        query: &Value,
+        wrong: &Value,
+        expected: &Value,
+    ) {
+        self.other
+            .reject("inspect_strategy", strategy, "DENIED")
+            .await;
+        self.reader
+            .check("inspect_strategy", strategy, detail)
+            .await;
+        let tool = "compare_strategy_research";
+        self.restricted.reject(tool, query, "DENIED").await;
+        self.other.reject(tool, query, "DENIED").await;
+        self.reader.reject(tool, wrong, "MISMATCH").await;
+        self.reader.check(tool, query, expected).await;
+    }
+
     pub(super) async fn prepare_backtest(&self, prep: &Value, start: &Value) {
         self.writer.check("prepare_backtest", prep, start).await;
         self.reader.check("read_preparation", prep, start).await;

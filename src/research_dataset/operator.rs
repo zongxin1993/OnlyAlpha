@@ -47,7 +47,7 @@ async fn resolve(input: DatasetInput<'_>, id: Option<&str>) -> Result<Materializ
         warmup_rows: input.warmup_rows,
         forecast_bars: input.forecast_bars,
     };
-    window.validate_scope(input.scope)?;
+    window.validate_scopes(&[input.scope])?;
     let mut reader = AuthoritySession::connect(&postgres).await?;
     let source = verify_sealed_source(
         &mut reader,
@@ -67,9 +67,10 @@ async fn resolve(input: DatasetInput<'_>, id: Option<&str>) -> Result<Materializ
     };
     RuntimeGenerations::open(&root, postgres.semantic_store()).map_err(|_| Error::Unavailable)?;
     let store = DatasetStore::open(&root)?;
+    let sources = std::slice::from_ref(&source);
     match (id, observed_at.as_deref()) {
-        (Some(id), None) => store.load_exact(id, window, &source).await,
-        (None, Some(at)) => store.materialize(window, &source, at).await,
+        (Some(id), None) => store.load_exact(id, window, sources).await,
+        (None, Some(at)) => store.materialize(window, sources, at).await,
         _ => Err(Error::Corrupt),
     }
 }

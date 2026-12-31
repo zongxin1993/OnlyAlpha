@@ -42,7 +42,24 @@ fn value(amount: &str) -> Metric<OnlyDecimal> {
 fn assert_unavailable(report: &TradeStatisticsReport, reason: UnavailableReason) {
     assert_eq!(report.win_rate, Metric::Unavailable(reason));
     assert_eq!(report.profit_factor, Metric::Unavailable(reason));
+    assert_eq!(report.payoff_ratio, Metric::Unavailable(reason));
     assert_eq!(report.expectancy, Metric::Unavailable(reason));
+}
+
+#[test]
+fn payoff_compares_mean_winners_and_losers_after_fees_without_rounding_the_groups() {
+    let mut first = sample("a", 0, 10, Some("0.00000000000000000005"));
+    first.charges = Some("0.00000000000000000001".parse().unwrap());
+    let samples = [
+        first,
+        sample("b", 11, 12, Some("0.00000000000000000002")),
+        sample("c", 13, 14, Some("-0.00000000000000000004")),
+        sample("d", 15, 16, Some("0")),
+    ];
+    let report = analyze_closed_trades(&samples, &settings()).unwrap();
+    assert_eq!(report.win_rate, value("0.5"));
+    assert_eq!(report.profit_factor, value("1.5"));
+    assert_eq!(report.payoff_ratio, value("0.75"));
 }
 
 #[test]
@@ -137,6 +154,10 @@ fn distinguishes_empty_unprofitable_and_zero_loss_samples() {
         assert_eq!(report.win_rate, value(expected_rate));
         assert_eq!(report.expectancy, value(expectancy));
         assert_eq!(report.profit_factor, factor);
+        assert_eq!(
+            report.payoff_ratio,
+            Metric::Unavailable(UnavailableReason::InsufficientSample)
+        );
     }
 }
 

@@ -30,6 +30,11 @@ impl MemoryReservation {
         self.manager.usage().limit_bytes
     }
 
+    /// 与当前预留共用同一额度，临时工作区随使用者独立归还。
+    pub(crate) fn reserve_workspace(&self, bytes: usize) -> Result<Self, MemoryError> {
+        self.manager.try_reserve(MemoryCharge::workspace(bytes))
+    }
+
     pub(crate) fn retain_history(
         &mut self,
         bytes: usize,

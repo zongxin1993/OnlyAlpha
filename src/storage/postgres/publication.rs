@@ -21,7 +21,12 @@ use tokio_postgres::{Transaction, error::SqlState};
 mod blocks;
 mod readback;
 mod status;
-pub(crate) use status::snapshot;
+#[cfg(test)]
+pub(crate) use status::history::assert_research_history;
+pub(crate) use status::{
+    history::{history, research_history, validate_history_query, validate_research_history_query},
+    research_publication_visible, snapshot,
+};
 mod sql;
 use attempt::tables;
 use readback::Scope;
@@ -128,6 +133,11 @@ pub(crate) struct Inventory {
 }
 
 impl Inventory {
+    #[cfg(test)]
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     pub(crate) fn storage_bytes(
         &self,
         largest: usize,

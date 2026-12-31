@@ -204,6 +204,7 @@ pub fn calculation_value(value: &Decimal) -> Result<String, Error> {
 
 pub(super) struct Sample {
     pub pairs: Vec<(i128, i128)>,
+    pub pair_times: Vec<i64>,
     pub diagnostics: Diagnostics,
     pub interior_gap: Option<Interval>,
     pub input_digest: String,
@@ -231,6 +232,7 @@ impl Sample {
         hash.update(b"onlyalpha.research.time-series-input.v1\0");
         hash.update((rows.len() as u64).to_be_bytes());
         let mut pairs = Vec::with_capacity(rows.len());
+        let mut pair_times = Vec::with_capacity(rows.len());
         let mut previous = None;
         let mut interior_gap = None;
         for (index, row) in rows.iter().enumerate() {
@@ -266,12 +268,14 @@ impl Sample {
                     }
                 }
                 previous = Some((index, slot));
+                pair_times.push(row.timestamp_ns);
                 pairs.push((x, y));
             }
         }
         diagnostics.complete_pairs = pairs.len();
         Ok(Self {
             pairs,
+            pair_times,
             diagnostics,
             interior_gap,
             input_digest: finish_digest(hash),

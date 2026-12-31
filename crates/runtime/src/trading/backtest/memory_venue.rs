@@ -1,6 +1,8 @@
 //! 冻结行情与内存虚拟券商的有限回测装配。
 use super::{
-    Error, Inputs, MarketInput, boundary, err, perpetual_reference::PerpetualReferences,
+    Error, Inputs, MarketInput, MinuteReplay, boundary, err,
+    inputs::{MinuteView, SharedMinuteCursor},
+    perpetual_reference::PerpetualReferences,
     virtual_input_fingerprint,
 };
 use crate::{
@@ -27,19 +29,56 @@ pub struct VenueFingerprints<'a> {
     pub inputs: &'a str,
 }
 
+enum VenueBars<'a> {
+    Full(&'a [MarketInput]),
+    Minute(SharedMinuteCursor<'a>),
+}
+
+impl VenueBars<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Full(rows) => rows.len(),
+            Self::Minute(bars) => bars.replay.len(),
+        }
+    }
+
+    fn with_slice<T>(
+        &self,
+        offset: usize,
+        width: usize,
+        consume: impl FnOnce(&[MarketInput]) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        match self {
+            Self::Full(rows) => consume(
+                rows.get(offset..)
+                    .and_then(|tail| tail.get(..width))
+                    .ok_or_else(|| err("VENUE_BAR_MISSING"))?,
+            ),
+            Self::Minute(bars) if width == 1 => {
+                bars.with_row(offset, |input| consume(std::slice::from_ref(input)))
+            }
+            Self::Minute(_) => Err(err("VENUE_BAR_MISSING")),
+        }
+    }
+}
+
+struct VenueMarket<'a> {
+    records: VenueBars<'a>,
+    snapshot: String,
+    panel_content: String,
+    spot_market: Option<std::sync::Arc<crate::trading::spot_owner::SpotMarketCut>>,
+}
+
 pub struct MemoryBacktestVenue<'a> {
     scope: Scope,
     actor: MemoryVirtualActor,
-    records: &'a [MarketInput],
+    market: VenueMarket<'a>,
     cursor: usize,
     configuration: String,
-    snapshot: String,
-    panel_content: String,
     input_fingerprint: String,
     terminal_at: i64,
     closed: bool,
     cash_spot: bool,
-    spot_market: Option<std::sync::Arc<crate::trading::spot_owner::SpotMarketCut>>,
     references: Option<PerpetualReferences>,
     application_order: Option<FiniteApplicationOrder>,
     deferred: BTreeMap<String, (u64, String)>,
@@ -107,19 +146,10 @@ impl<'a> MemoryBacktestVenue<'a> {
         {
             return Err(err("VENUE_TERMINAL_TIME"));
         }
-        let (scope, actor) = open_actor(config, artifact, venue_config, expected.source)?;
-        Ok(Self {
-            scope,
-            actor,
-            records,
-            cursor: 0,
-            configuration: configuration.fingerprint().into(),
+        let market = VenueMarket {
+            records: VenueBars::Full(records),
             snapshot: panel.snapshot().into(),
             panel_content: panel.content_digest().into(),
-            input_fingerprint: expected.inputs.into(),
-            terminal_at,
-            closed: false,
-            cash_spot: config["schema_version"] == 4,
             spot_market: (config["schema_version"] == 4).then(|| {
                 std::sync::Arc::new(crate::trading::spot_owner::SpotMarketCut::new(
                     panel.snapshot(),
@@ -128,6 +158,72 @@ impl<'a> MemoryBacktestVenue<'a> {
                     inputs,
                 ))
             }),
+        };
+        Self::assemble(
+            configuration,
+            artifact,
+            venue_config,
+            terminal_at,
+            expected,
+            market,
+        )
+    }
+
+    pub(super) fn paged(
+        configuration: &RunConfiguration,
+        artifact: &str,
+        venue_config: &Value,
+        bars: SharedMinuteCursor<'a>,
+        terminal_at: i64,
+        expected: VenueFingerprints<'_>,
+    ) -> Result<Self, Error> {
+        let config = configuration.record();
+        let view = MinuteView::Paged(bars.replay);
+        if config["schema_version"] != 3
+            || config["runtime_kind"] != "BACKTEST"
+            || view.venue_pin(terminal_at) != expected.inputs
+        {
+            return Err(err("VENUE_INPUT_BINDING"));
+        }
+        if view.bounds().2 > terminal_at {
+            return Err(err("VENUE_TERMINAL_TIME"));
+        }
+        let market = VenueMarket {
+            snapshot: bars.replay.snapshot().into(),
+            panel_content: bars.replay.content_digest().into(),
+            records: VenueBars::Minute(bars),
+            spot_market: None,
+        };
+        Self::assemble(
+            configuration,
+            artifact,
+            venue_config,
+            terminal_at,
+            expected,
+            market,
+        )
+    }
+
+    fn assemble(
+        configuration: &RunConfiguration,
+        artifact: &str,
+        venue_config: &Value,
+        terminal_at: i64,
+        expected: VenueFingerprints<'_>,
+        market: VenueMarket<'a>,
+    ) -> Result<Self, Error> {
+        let config = configuration.record();
+        let (scope, actor) = open_actor(config, artifact, venue_config, expected.source)?;
+        Ok(Self {
+            scope,
+            actor,
+            market,
+            cursor: 0,
+            configuration: configuration.fingerprint().into(),
+            input_fingerprint: expected.inputs.into(),
+            terminal_at,
+            closed: false,
+            cash_spot: config["schema_version"] == 4,
             references: None,
             application_order: None,
             deferred: BTreeMap::new(),
@@ -147,6 +243,17 @@ impl<'a> MemoryBacktestVenue<'a> {
 
     pub(super) fn bind_perpetual_references(&mut self, references: PerpetualReferences) {
         self.references = Some(references);
+    }
+
+    /// 仅预读冻结分钟参考页。调用方在作用域中先释放场所，再等待线程退出。
+    pub(super) fn prefetch_references<'scope, 'env: 'scope>(
+        &mut self,
+        scope: &'scope std::thread::Scope<'scope, 'env>,
+    ) -> Result<Option<std::thread::ScopedJoinHandle<'scope, ()>>, Error> {
+        match &mut self.references {
+            Some(references) => references.prefetch(scope),
+            None => Ok(None),
+        }
     }
 
     fn can_defer_observations(&self) -> bool {
@@ -178,9 +285,8 @@ impl<'a> MemoryBacktestVenue<'a> {
             .ok_or_else(|| err("VENUE_APPLICATION_ORDER_PREFIX"))?;
         let position = self.actor.source_sequence();
         for event in new_events {
-            let input = event.input();
-            let identity = input["input_id"]
-                .as_str()
+            let identity = event
+                .input_id()
                 .ok_or_else(|| err("VENUE_APPLICATION_ORDER_INPUT"))?;
             boundary(order.push(position, identity, event.input_fingerprint()))?;
         }
@@ -188,11 +294,11 @@ impl<'a> MemoryBacktestVenue<'a> {
     }
 
     pub(super) fn open(&mut self, opening: &super::OpeningInput) -> Result<(), Error> {
+        let VenueBars::Full(records) = &self.market.records else {
+            return Err(err("VENUE_OPEN_RELATION"));
+        };
         if self.closed
-            || self
-                .records
-                .get(self.cursor)
-                .map(|row| row.opening().identity())
+            || records.get(self.cursor).map(|row| row.opening().identity())
                 != Some(opening.identity())
         {
             return Err(err("VENUE_OPEN_RELATION"));
@@ -241,7 +347,10 @@ impl<'a> MemoryBacktestVenue<'a> {
         {
             return Err(err("VENUE_INPUT_BINDING"));
         }
-        session.spot_replay_checkpoint_with_market(self.actor.broker(), self.spot_market.as_deref())
+        session.spot_replay_checkpoint_with_market(
+            self.actor.broker(),
+            self.market.spot_market.as_deref(),
+        )
     }
 }
 
@@ -282,8 +391,8 @@ impl<O: FiniteEconomicOwner> BacktestVenue<O> for MemoryBacktestVenue<'_> {
         if self.cursor != 0
             || self.closed
             || self.configuration != configuration.fingerprint()
-            || self.snapshot != panel.snapshot()
-            || self.panel_content != panel.content_digest()
+            || self.market.snapshot != panel.snapshot()
+            || self.market.panel_content != panel.content_digest()
         {
             return Err(err("VENUE_INPUT_BINDING"));
         }
@@ -344,7 +453,7 @@ impl<O: FiniteEconomicOwner> VenueFacts<O> for MemoryBacktestVenue<'_> {
 
 impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
     fn close_market_prefix(&mut self, owner: &mut O, market: &MarketBar) -> Result<(), Error> {
-        if let Some(cut) = &self.spot_market {
+        if let Some(cut) = &self.market.spot_market {
             let index = self
                 .cursor
                 .checked_sub(1)
@@ -355,26 +464,28 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
     }
 
     fn prepare_market(&mut self, market: &MarketBar) -> Result<(), Error> {
-        let (row, _) = self.records[self.cursor..]
-            .split_at_checked(market.instruments().len())
-            .ok_or_else(|| err("VENUE_BAR_MISSING"))?;
-        for (input, id) in row.iter().zip(market.instruments()) {
-            if input.bar().instrument_id() != id
-                || &input.visible_ns() != market.timestamp().unix_nanos()
-            {
-                return Err(err("VENUE_BAR_RELATION"));
-            }
-        }
-        for (sequence, input) in ((self.cursor as u64 + 1)..).zip(row) {
-            boundary(self.actor.on_bar(sequence, input.bar()))?;
-        }
-        if let Some(references) = &mut self.references {
-            for input in row {
-                references.observe_economic_clock(boundary(u64::try_from(input.event_ns()))?);
-            }
-        }
-        self.cursor += row.len();
-        Ok(())
+        self.market
+            .records
+            .with_slice(self.cursor, market.instruments().len(), |row| {
+                for (input, id) in row.iter().zip(market.instruments()) {
+                    if input.bar().instrument_id() != id
+                        || &input.visible_ns() != market.timestamp().unix_nanos()
+                    {
+                        return Err(err("VENUE_BAR_RELATION"));
+                    }
+                }
+                for (sequence, input) in ((self.cursor as u64 + 1)..).zip(row) {
+                    boundary(self.actor.on_bar(sequence, input.bar()))?;
+                }
+                if let Some(references) = &mut self.references {
+                    for input in row {
+                        references
+                            .observe_economic_clock(boundary(u64::try_from(input.event_ns()))?);
+                    }
+                }
+                self.cursor += row.len();
+                Ok(())
+            })
     }
 
     fn prepare_market_with_owner(
@@ -386,9 +497,9 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
             let at = boundary(u64::try_from(market.timestamp().unix_nanos()))?;
             if references.next_frame() == Some((at, true))
                 && self
+                    .market
                     .records
-                    .get(self.cursor)
-                    .is_some_and(|input| input.event_ns() < at.into())
+                    .with_slice(self.cursor, 1, |row| Ok(row[0].event_ns() < at.into()))?
             {
                 boundary(self.actor.advance(boundary(i64::try_from(at))?))?;
                 references.observe_economic_clock(at);
@@ -434,7 +545,7 @@ impl<O: FiniteEconomicOwner> VirtualVenue<O> for MemoryBacktestVenue<'_> {
     }
 
     fn finish_market_input(&mut self) -> Result<(), Error> {
-        if self.cursor != self.records.len() {
+        if self.cursor != self.market.records.len() {
             return Err(err("VENUE_UNCONSUMED_BARS"));
         }
         if !self.closed {

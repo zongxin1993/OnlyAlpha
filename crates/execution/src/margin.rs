@@ -18,7 +18,46 @@ fn declaration(input: &Value) -> Result<&Value, Error> {
     Ok(value)
 }
 impl Components {
+    // 仅未发布的分钟工作态以完整检查点摘要关联类型化原件。导出和收尾都要展开原件。
+    pub(crate) fn margin_record(&self, owner: &onlyalpha_margin::Manager) -> Value {
+        if self.minute_marks.is_some() && crate::components::paged_margin(&self.config) {
+            json!({"checkpoint_sha256":owner.checkpoint_digest()})
+        } else {
+            owner.checkpoint()
+        }
+    }
+
+    pub(crate) fn matches_margin(&self, saved: &Value, owner: &onlyalpha_margin::Manager) -> bool {
+        saved == &self.meta["margin_authority"]
+            && owner.matches_context(&margin_config(&self.config), 512)
+            && (saved.get("checkpoint_sha256").is_none() || *saved == self.margin_record(owner))
+    }
+
+    pub(crate) fn expanded_margin(&self) -> Result<Option<Value>, Error> {
+        let authority = &self.meta["margin_authority"];
+        if self.working_margin.as_ref().is_some_and(|(saved, _)| {
+            saved.get("checkpoint_sha256").is_some() && saved != authority
+        }) {
+            return Err(err("EXECUTION_MARGIN_VERSION"));
+        }
+        if authority.get("checkpoint_sha256").is_none() {
+            return Ok(None);
+        }
+        let owner = self.margin_owner()?;
+        let record = owner.checkpoint();
+        if authority["checkpoint_sha256"] != onlyalpha_margin::digest(&record) {
+            return Err(err("EXECUTION_MARGIN_VERSION"));
+        }
+        Ok(Some(record))
+    }
     pub(crate) fn margin_owner(&self) -> Result<onlyalpha_margin::Manager, Error> {
+        if let Some((saved, owner)) = &self.working_margin
+            && self.matches_margin(saved, owner)
+        {
+            return Ok(owner.clone());
+        }
+        #[cfg(test)]
+        crate::components::MARGIN_RESTORES.with(|count| count.set(count.get() + 1));
         let mut owner = boundary(onlyalpha_margin::Manager::new(
             margin_config(&self.config),
             512,
@@ -28,6 +67,13 @@ impl Components {
             &onlyalpha_margin::digest(&self.meta["margin_authority"]),
         ))?;
         Ok(owner)
+    }
+    fn install_margin(&mut self, owner: &onlyalpha_margin::Manager) {
+        let record = self.margin_record(owner);
+        if self.working_margin.is_some() || record.get("checkpoint_sha256").is_some() {
+            self.working_margin = Some((record.clone(), owner.clone()));
+        }
+        Arc::make_mut(&mut self.meta)["margin_authority"] = record;
     }
     fn margin_trade(&self, trade: &str) -> Result<Value, Error> {
         if let Some(cash) = &self.cash_owners {
@@ -82,7 +128,7 @@ impl Components {
         }
         let effect = boundary(owner.apply(command))?;
         self.project_margin(input, &effect)?;
-        Arc::make_mut(&mut self.meta)["margin_authority"] = owner.checkpoint();
+        self.install_margin(owner);
         Ok(())
     }
     pub(crate) fn margin_command_id(input: &Value, effect: &onlyalpha_margin::Effect) -> String {
@@ -217,7 +263,7 @@ impl Components {
             for effect in &effects {
                 self.project_margin(input, effect)?;
             }
-            Arc::make_mut(&mut self.meta)["margin_authority"] = owner.checkpoint();
+            self.install_margin(&owner);
         }
         Ok(())
     }
@@ -298,13 +344,9 @@ impl Components {
         state: &Value,
         closing: &Value,
     ) -> Result<bool, Error> {
-        let cp = owner.checkpoint();
-        let records = cp["records"]
-            .as_array()
-            .ok_or_else(|| err("EXECUTION_MARGIN_HISTORY"))?;
         let mut found = false;
         let mut matches = true;
-        for record in records {
+        for record in owner.records() {
             let command = &record["command"];
             if command["reservation"] != state["id"] {
                 continue;

@@ -5,7 +5,7 @@ use onlyalpha_strategy::{
     callback::{
         InstrumentStrategy, NativeInstrumentEntry, NativeInstrumentRegistry, StrategyParameter,
     },
-    definition::{CALLBACK_WIT_VERSION, StrategyDefinition},
+    definition::{CALLBACK_WIT_VERSION, StrategyDefinition, StrategyInputBinding},
 };
 use std::{collections::BTreeMap, sync::OnceLock};
 use tokio_postgres::Transaction;
@@ -27,31 +27,77 @@ use crate::{
     },
 };
 
+mod history;
 mod manual;
 mod minute;
+mod weighted;
+#[cfg(test)]
+pub(crate) use minute::official_signals;
+pub(crate) use weighted::{blend_value, blend_weights};
+pub(super) use weighted::{bound_aliases, verify_blend_instrument};
 #[path = "../../examples/strategy/minute_round_trip.rs"]
 mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
+#[path = "../../examples/strategy/weighted_spot_strategy.rs"]
+mod weighted_spot_strategy;
+#[path = "../../examples/strategy/weighted_usdm_strategy.rs"]
+mod weighted_usdm_strategy;
 pub(crate) use manual::{ManualStrategy, historical_strategy, manual_strategy};
 pub(crate) use minute::{minute_callback, minute_factors};
 
+use history::original_revision;
 use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
 pub(crate) const SPOT_MINUTE_ENTRY: &str = minute_round_trip::SpotRoundTrip::ENTRY_POINT;
 pub(crate) const USDM_MINUTE_ENTRY: &str = minute_round_trip::UsdmDayLong::ENTRY_POINT;
+pub(crate) const SPOT_BLEND_ENTRY: &str = weighted_spot_strategy::WeightedSpotStrategy::ENTRY_POINT;
+pub(crate) const USDM_BLEND_ENTRY: &str = weighted_usdm_strategy::WeightedUsdmStrategy::ENTRY_POINT;
+
+pub(super) fn is_blend(entry: &str) -> bool {
+    matches!(entry, SPOT_BLEND_ENTRY | USDM_BLEND_ENTRY)
+}
 const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
 const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
 const LIMIT: usize = 256 * 1024;
 type Result<T> = std::result::Result<T, Error>;
 
+pub(super) fn market_input(
+    entry: &str,
+    market: &str,
+    instrument: &str,
+) -> Result<StrategyInputBinding> {
+    use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+    use onlyalpha_domain::market::OnlyBarSemantic;
+    use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
+    let profile = match (entry, market) {
+        (MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY, "SPOT")
+            if crate::market_source::spot_pair(instrument) =>
+        {
+            MINUTE_SPOT_PROFILE
+        }
+        (USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY, "USDM")
+            if instrument == crate::integration::USDM_INSTRUMENT =>
+        {
+            MINUTE_USDM_PROFILE
+        }
+        _ => return Err(Error::Conflict),
+    };
+    single_instrument_input_binding(
+        &instrument.parse().map_err(|_| Error::Corrupt)?,
+        &OnlyBarSemantic::fixed_duration(1.into(), None).map_err(|_| Error::Corrupt)?,
+        &crate::worker::minute::calculation::calendar(profile).map_err(|_| Error::Corrupt)?,
+    )
+    .map_err(|_| Error::Corrupt)
+}
+
 struct NativeCallback {
     registry: &'static NativeInstrumentRegistry,
     installed: Value,
 }
 
-fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
+pub(super) fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
     match entry {
         MOVING_AVERAGE_ENTRY => Ok(MovingAverageStrategy::FACTORS),
         SPOT_MINUTE_ENTRY => Ok(minute_round_trip::SpotRoundTrip::FACTORS),
@@ -68,10 +114,12 @@ pub(crate) fn registry_for_executable(
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
     // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
-    static ENTRIES: [NativeInstrumentEntry; 3] = [
+    static ENTRIES: [NativeInstrumentEntry; 5] = [
         NativeInstrumentEntry::of::<MovingAverageStrategy>(),
         NativeInstrumentEntry::of::<minute_round_trip::SpotRoundTrip>(),
         NativeInstrumentEntry::of::<minute_round_trip::UsdmDayLong>(),
+        NativeInstrumentEntry::of::<weighted_spot_strategy::WeightedSpotStrategy>(),
+        NativeInstrumentEntry::of::<weighted_usdm_strategy::WeightedUsdmStrategy>(),
     ];
     let (pinned, registry) = REGISTRY
         .get_or_init(|| {
@@ -120,8 +168,47 @@ pub(super) fn describe_callback() -> Result<Value> {
     describe_entry(MOVING_AVERAGE_ENTRY)
 }
 
-pub(super) fn describe_entry(entry: &str) -> Result<Value> {
-    callback_factors(entry)?;
+// 操作员只提供市场和标的。输入指纹与正式分钟策略共用 Runtime 的单标的绑定。
+fn callback_query(body: &Value) -> Result<(&str, Option<Value>)> {
+    if body.get("entry_point").is_none() {
+        exact_fields(body, &[])?;
+        return Ok((MOVING_AVERAGE_ENTRY, None));
+    }
+    let entry = text(&body["entry_point"])?;
+    if body.get("market").is_none() && body.get("instrument_id").is_none() {
+        exact_fields(body, &["entry_point"])?;
+        return Ok((entry, None));
+    }
+    exact_fields(body, &["entry_point", "market", "instrument_id"])?;
+    let input = market_input(entry, text(&body["market"])?, text(&body["instrument_id"])?)
+        .map_err(|error| match error {
+            Error::Conflict => Error::Invalid,
+            other => other,
+        })?;
+    Ok((
+        entry,
+        Some(json!({
+            "universe_sha256":input.universe_sha256,
+            "bar_semantic_sha256":input.bar_semantic_sha256,
+            "calendar_version":input.calendar_version,
+            "visibility_policy_sha256":input.visibility_policy_sha256,
+        })),
+    ))
+}
+
+pub(super) fn describe_for_operator(body: &Value) -> Result<Value> {
+    let (entry, input) = callback_query(body)?;
+    let mut descriptor = describe_entry(entry)?;
+    if let Some(input) = input {
+        descriptor["input_binding"] = input;
+    }
+    Ok(descriptor)
+}
+
+fn describe_entry(entry: &str) -> Result<Value> {
+    if !is_blend(entry) {
+        callback_factors(entry)?;
+    }
     let native = native_callback()?;
     let manifest = native
         .registry
@@ -130,7 +217,7 @@ pub(super) fn describe_entry(entry: &str) -> Result<Value> {
     callback_descriptor(&native.installed, entry, &manifest)
 }
 
-fn factor_error(error: FactorConfirmationError) -> Error {
+pub(super) fn factor_error(error: FactorConfirmationError) -> Error {
     match error {
         FactorConfirmationError::Denied => Error::Denied,
         FactorConfirmationError::MissingEvidence => Error::MissingEvidence,
@@ -172,25 +259,86 @@ async fn verify_callback(
     Ok(())
 }
 
+// 目录和执行都重建原定义。只有执行路径装载回调、检查当前工件并查验 READY。
+pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition> {
+    let entry = text(&callback["entry_point"])?;
+    let aliases = bound_aliases(entry, &callback["factor_publications"])?;
+    let definition =
+        StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
+    if definition.schedule() != onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose
+        || definition.factors().len() != aliases.len()
+        || aliases
+            .iter()
+            .any(|&alias| !definition.factors().contains_key(alias))
+    {
+        return Err(Error::Invalid);
+    }
+    if is_blend(entry) {
+        text(&callback["blend_id"])?;
+        pin(&callback["blend_revision_fingerprint"])?;
+        pin(&callback["configuration_fingerprint"])?;
+        blend_weights(&definition, entry)?;
+    } else if entry == MOVING_AVERAGE_ENTRY {
+        minute::mean_parameters(&definition, definition.params().len() != 1)?;
+    } else {
+        minute::signals(entry, &definition)?;
+    }
+    Ok(definition)
+}
+
+pub(super) fn publication_commands(entry: &str, source: &Value) -> Result<(CommandId, CommandId)> {
+    exact_fields(
+        source,
+        &[
+            "factor_id",
+            "confirmation_command_id",
+            "publication_command_id",
+            "parameters",
+        ],
+    )?;
+    if !is_blend(entry) && entry != MOVING_AVERAGE_ENTRY {
+        exact_fields(&source["parameters"], &[])?;
+    }
+    Ok((
+        command(&source["confirmation_command_id"])?,
+        command(&source["publication_command_id"])?,
+    ))
+}
+
+pub(super) fn verify_factor_expression(
+    entry: &str,
+    minute_mean: bool,
+    expr: &onlyalpha_calculation::factor_expr::FactorExpr,
+    effective: &str,
+    bound_asset: bool,
+) -> Result<()> {
+    // 分钟组合和分钟双均线冻结原资产。其余入口无法仅从表达式文本重开资产绑定。
+    if is_blend(entry) {
+        weighted::nodes(expr)?;
+        return Ok(());
+    }
+    if bound_asset && !minute_mean {
+        return Err(Error::Conflict);
+    }
+    if entry != MOVING_AVERAGE_ENTRY {
+        return minute::validate_close(expr, effective);
+    }
+    if !crate::factor_build::is_close_mean(expr)
+        || (!minute_mean && expr.minimum_observations() > 4)
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
 async fn verify_published_factors(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     callback: &Value,
     descriptor: &Value,
     loaded: Option<&NativeInstrumentRegistry>,
-) -> Result<BTreeMap<String, VerifiedFactor>> {
-    exact_fields(
-        callback,
-        &[
-            "schema_version",
-            "interface_version",
-            "entry_point",
-            "executable_sha256",
-            "catalog_generation_fingerprint",
-            "definition",
-            "factor_publications",
-        ],
-    )?;
+) -> Result<(BTreeMap<String, VerifiedFactor>, Option<Value>)> {
+    weighted::validate_fields(callback)?;
     for field in [
         "schema_version",
         "interface_version",
@@ -203,17 +351,10 @@ async fn verify_published_factors(
         }
     }
     let entry = text(&callback["entry_point"])?;
-    let aliases = callback_factors(entry)?;
-    let definition =
-        StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
+    let definition = callback_definition(callback)?;
+    let blend = weighted::linked(tx, subject, callback, &definition).await?;
     let factors = definition.factors().clone();
-    let params = definition.params();
-    let minute_mean = entry == MOVING_AVERAGE_ENTRY && params.len() == 3;
-    if entry == MOVING_AVERAGE_ENTRY {
-        minute::mean_parameters(&definition, params.len() != 1)?;
-    } else {
-        minute::signals(entry, &definition)?;
-    }
+    let minute_mean = entry == MOVING_AVERAGE_ENTRY && definition.params().len() == 3;
     if let Some(registry) = loaded {
         registry
             .load(entry, definition)
@@ -221,7 +362,6 @@ async fn verify_published_factors(
     }
     let image = pin(&descriptor["executable_sha256"])?;
     let publications = &callback["factor_publications"];
-    exact_fields(publications, aliases)?;
     if loaded.is_some() && executable_fingerprint().map_err(build_error)? != image {
         return Err(Error::Conflict);
     }
@@ -232,26 +372,10 @@ async fn verify_published_factors(
     let mut records = BTreeMap::new();
     for (alias, binding) in factors {
         let source = &publications[&alias];
-        exact_fields(
-            source,
-            &[
-                "factor_id",
-                "confirmation_command_id",
-                "publication_command_id",
-                "parameters",
-            ],
-        )?;
-        if entry != MOVING_AVERAGE_ENTRY {
-            exact_fields(&source["parameters"], &[])?;
-        }
-        let published = load_confirmed_publication(
-            tx,
-            subject,
-            &command(&source["confirmation_command_id"])?,
-            &command(&source["publication_command_id"])?,
-        )
-        .await
-        .map_err(factor_error)?;
+        let (confirmation, publication) = publication_commands(entry, source)?;
+        let published = load_confirmed_publication(tx, subject, &confirmation, &publication)
+            .await
+            .map_err(factor_error)?;
         if source["factor_id"] != published.factor_id()
             || binding.revision != published.revision_fingerprint()
         {
@@ -269,17 +393,32 @@ async fn verify_published_factors(
             &published,
             &plan,
             &source["parameters"],
-            minute_mean,
+            minute_mean || is_blend(entry),
         )?;
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
         }
-        if entry != MOVING_AVERAGE_ENTRY {
-            minute::validate_close(&plan)?;
-        } else if !crate::factor_build::is_close_mean(plan.expression())
-            || (!minute_mean && plan.expression().minimum_observations() > 4)
+        if !is_blend(entry)
+            && entry != MOVING_AVERAGE_ENTRY
+            && (!plan.requests_default || plan.request.payload != "{}")
         {
             return Err(Error::Conflict);
+        }
+        verify_factor_expression(
+            entry,
+            minute_mean,
+            plan.expression(),
+            &plan.parameters.payload,
+            plan.bound_asset,
+        )?;
+        if let Some(config) = &blend {
+            config.check(
+                &alias,
+                source,
+                &binding.revision,
+                &plan.parameters.fingerprint,
+                plan.expression().fingerprint(),
+            )?;
         }
         records.insert(alias.clone(), record);
         plans.insert(alias, plan);
@@ -298,7 +437,7 @@ async fn verify_published_factors(
     {
         return Err(Error::Conflict);
     }
-    read_ready_factors(&settings, plans)
+    let verified = read_ready_factors(&settings, plans)
         .await
         .map_err(build_error)?
         .into_iter()
@@ -316,7 +455,8 @@ async fn verify_published_factors(
                 },
             ))
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    Ok((verified, blend.map(|config| config.evidence)))
 }
 
 /// 由已核对的发布原件生成执行输入，按 Worker 的装载规则核对同一绑定。
@@ -330,8 +470,7 @@ fn factor_record(
     let mut record = json!({"revision":published.revision_fingerprint(),
         "expression":plan.expression().canonical()});
     if minute_mean && plan.bound_asset {
-        record["asset"] = json!({"name":published.asset_name(),"source":published.source_text(),
-            "parameters":parameters});
+        record["asset"] = super::frozen_asset(published, parameters);
     }
     let frozen = minute::frozen_factor(alias, &record)?;
     if frozen.revision != plan.binding().revision_fingerprint()
@@ -347,7 +486,7 @@ fn command(value: &Value) -> Result<CommandId> {
     CommandId::parse(text(value)?)
 }
 
-pub(super) fn strategy_id(value: &Value) -> Result<&str> {
+pub(crate) fn strategy_id(value: &Value) -> Result<&str> {
     let id = text(value)?;
     let name = id.strip_prefix("private.strategy.").ok_or(Error::Invalid)?;
     if !name.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -427,22 +566,37 @@ fn decode(raw: &str) -> Result<Value> {
     parse_record(raw.as_bytes(), LIMIT).map_err(|_| Error::Corrupt)
 }
 
-// Project the independently joined original command, outcome and receipt.
+// 原命令、结果和回执在单笔查回与整条保存历史中使用同一组证据。
+const OUTCOME_SELECT: &str = "SELECT o.strategy_id,o.fingerprint,o.payload::text,o.schema_version,
+        a.command_fingerprint,a.schema_version,r.outcome_id,r.schema_version,r.outcome_kind,
+        r.accepted_at=(o.payload->>'accepted_at')::timestamptz,a.command_kind,o.command_id::text
+        FROM public.private_strategy_authoring_outcome o
+        LEFT JOIN public.product_command_admission a USING(command_id)
+        LEFT JOIN public.product_command_receipt r USING(command_id,command_kind,command_fingerprint)
+        WHERE o.owner=$1";
+
 async fn read_outcome(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     kind: &str,
     id: &CommandId,
 ) -> Result<Option<Value>> {
-    let row = tx.query_opt("SELECT o.strategy_id,o.fingerprint,o.payload::text,o.schema_version,
-        a.command_fingerprint,a.schema_version,r.outcome_id,r.schema_version,r.outcome_kind,
-        r.accepted_at=(o.payload->>'accepted_at')::timestamptz,a.command_kind
-        FROM public.private_strategy_authoring_outcome o
-        LEFT JOIN public.product_command_admission a USING(command_id)
-        LEFT JOIN public.product_command_receipt r USING(command_id,command_kind,command_fingerprint)
-        WHERE o.owner=$1 AND o.command_id=$2::text::uuid", &[&subject.id(), &id.as_str()])
-        .await.map_err(|_| Error::Unavailable)?;
-    let Some(row) = row else { return Ok(None) };
+    let sql = format!("{OUTCOME_SELECT} AND o.command_id=$2::text::uuid");
+    tx.query_opt(&sql, &[&subject.id(), &id.as_str()])
+        .await
+        .map_err(|_| Error::Unavailable)?
+        .map(|row| checked_outcome(subject, kind, &row))
+        .transpose()
+}
+
+fn checked_outcome(
+    subject: &AuthenticatedSubject,
+    kind: &str,
+    row: &tokio_postgres::Row,
+) -> Result<Value> {
+    if row.get::<_, Option<i16>>(5).is_none() || row.get::<_, Option<i16>>(7).is_none() {
+        return Err(Error::MissingEvidence);
+    }
     let record = decode(row.get(2))?;
     let request = &record["input"];
     validate_request(kind, request).map_err(|_| Error::Corrupt)?;
@@ -463,7 +617,7 @@ async fn read_outcome(
         || record["contract"] != "ONLYALPHA_PRIVATE_CALLBACK_AUTHORING_OUTCOME_V2"
         || record["owner"] != subject.id()
         || record["kind"] != kind
-        || request["command_id"] != id.as_str()
+        || request["command_id"] != row.get::<_, &str>(11)
         || request["strategy_id"] != row.get::<_, &str>(0)
         || row.get::<_, i32>(3) != 1
         || row.get::<_, Option<i16>>(5) != Some(1)
@@ -477,7 +631,7 @@ async fn read_outcome(
     {
         return Err(Error::Corrupt);
     }
-    Ok(Some(record))
+    Ok(record)
 }
 
 async fn finish(
@@ -510,7 +664,15 @@ async fn original_draft(
 ) -> Result<(Value, String)> {
     let original = read_outcome(tx, subject, SAVE, save)
         .await?
-        .ok_or(Error::Denied)?;
+        .ok_or(Error::MissingEvidence)?;
+    saved_draft(subject, id, &original)
+}
+
+fn saved_draft(
+    subject: &AuthenticatedSubject,
+    id: &str,
+    original: &Value,
+) -> Result<(Value, String)> {
     let draft = draft(subject, &original["input"]);
     let digest = canonical(&draft)?.1;
     if draft["strategy_id"] != id
@@ -521,19 +683,29 @@ async fn original_draft(
     Ok((draft, digest))
 }
 
-async fn original_revision(
+// 只重建指定的一版。父链由 history 逐版重开，不能用指针或草稿代替原发布。
+async fn read_revision(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     id: &str,
     hash: &str,
 ) -> Result<Value> {
-    // The owning publication, rather than a caller-supplied ID, selects the command.
-    let row = tx.query_opt("SELECT v.payload::text,v.definition_fingerprint,v.parent_revision_fingerprint,v.schema_version,
-            o.command_id::text FROM public.private_strategy_revision v JOIN public.private_strategy_authoring_outcome o
+    let rows = tx.query("SELECT v.payload::text,v.definition_fingerprint,v.parent_revision_fingerprint,v.schema_version,
+            o.command_id::text FROM public.private_strategy_revision v LEFT JOIN public.private_strategy_authoring_outcome o
             ON o.strategy_id=v.strategy_id AND o.owner=$1 AND o.payload->'result'->>'revision_fingerprint'=v.revision_fingerprint
-            WHERE v.strategy_id=$2 AND v.revision_fingerprint=$3", &[&subject.id(), &id, &hash])
-        .await.map_err(|_| Error::Unavailable)?.ok_or(Error::Denied)?;
-    let original = read_outcome(tx, subject, PUBLISH, &CommandId::parse(row.get(4))?)
+            WHERE v.strategy_id=$2 AND v.revision_fingerprint=$3 AND v.payload->>'owner'=$1 LIMIT 2",
+            &[&subject.id(), &id, &hash])
+        .await.map_err(|_| Error::Unavailable)?;
+    let row = match rows.as_slice() {
+        [] => return Err(Error::Denied),
+        [row] => row,
+        _ => return Err(Error::Corrupt),
+    };
+    let command_id = row
+        .get::<_, Option<&str>>(4)
+        .ok_or(Error::MissingEvidence)?;
+    let publish = CommandId::parse(command_id).map_err(|_| Error::Corrupt)?;
+    let original = read_outcome(tx, subject, PUBLISH, &publish)
         .await?
         .ok_or(Error::MissingEvidence)?;
     let req = &original["input"];
@@ -549,11 +721,25 @@ async fn original_revision(
         || row.get::<_, &str>(1) != def.fingerprint()
         || row.get::<_, Option<&str>>(2) != expected["parent_revision_fingerprint"].as_str()
         || row.get::<_, i32>(3) != 1
-        || canonical(&expected)?.1 != hash
     {
         return Err(Error::Corrupt);
     }
+    weighted::reopen(tx, subject, &expected["callback"]).await?;
     Ok(expected)
+}
+
+pub(super) async fn strategy_revision(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    origin: &Value,
+) -> Result<Value> {
+    original_revision(
+        authority.sql(),
+        subject,
+        strategy_id(&origin["strategy_id"])?,
+        pin(&origin["strategy_revision_fingerprint"])?,
+    )
+    .await
 }
 
 pub(super) async fn verify_strategy_origin(
@@ -562,13 +748,7 @@ pub(super) async fn verify_strategy_origin(
     origin: &Value,
     verify_native: bool,
 ) -> Result<Value> {
-    let mut revision = original_revision(
-        authority.sql(),
-        subject,
-        strategy_id(&origin["strategy_id"])?,
-        pin(&origin["strategy_revision_fingerprint"])?,
-    )
-    .await?;
+    let mut revision = strategy_revision(authority, subject, origin).await?;
     if verify_native {
         verify_callback(authority.sql(), subject, &revision["callback"]).await?;
     }
@@ -582,6 +762,9 @@ impl AdmissionService {
         operation: &str,
         request: &Value,
     ) -> Result<Value> {
+        if operation == "observe_private_strategy_draft" {
+            return history::observe_draft(&self.settings, subject, request).await;
+        }
         let save = operation == "save_private_strategy_draft";
         let kind = if save { SAVE } else { PUBLISH };
         validate_request(kind, request)?;
@@ -646,7 +829,11 @@ async fn write_strategy(
             return Err(Error::Conflict);
         }
         let callback = if save {
-            original_draft(tx, subject, id, original_command).await?.0
+            let (draft, _) = original_draft(tx, subject, id, original_command).await?;
+            if let Some(base) = draft["base_revision_fingerprint"].as_str() {
+                original_revision(tx, subject, id, base).await?;
+            }
+            draft
         } else {
             original_revision(
                 tx,
@@ -665,36 +852,11 @@ async fn write_strategy(
     }
     tx.query_one("SELECT pg_advisory_xact_lock(hashtextextended('onlyalpha.private-strategy:' || $1::text,0))", &[&id])
                 .await.map_err(|_| Error::Unavailable)?;
-    let state = tx.query_opt("SELECT a.current_revision_fingerprint,a.schema_version,d.payload::text,
-                d.base_revision_fingerprint,d.schema_version FROM public.private_strategy_asset a
-                LEFT JOIN public.private_strategy_draft d USING(strategy_id) WHERE a.strategy_id=$1",
-                &[&id]).await.map_err(|_| Error::Unavailable)?;
-    let current: Option<String> = state.as_ref().and_then(|row| row.get(0));
-    let prior = if let Some(row) = &state {
-        let raw: Option<&str> = row.get(2);
-        let stored = decode(raw.ok_or(Error::MissingEvidence)?)?;
-        if stored["owner"] != subject.id() {
-            return Err(Error::Denied);
-        }
-        let save_id = command(&stored["save_command_id"])?;
-        let (original, digest) = original_draft(tx, subject, id, &save_id).await?;
-        if stored != original
-            || row.get::<_, i32>(1) != 1
-            || row.get::<_, Option<i32>>(4) != Some(1)
-            || row.get::<_, Option<&str>>(3) != stored["base_revision_fingerprint"].as_str()
-        {
-            return Err(Error::Corrupt);
-        }
-        if let Some(hash) = &current {
-            original_revision(tx, subject, id, hash).await?;
-        }
-        Some((stored, digest))
-    } else {
-        None
-    };
+    let state = history::authoring_state(tx, subject, id).await?;
+    let current = state.as_ref().and_then(|s| s.current.as_deref());
     if save {
         if request["expected_revision_fingerprint"] != json!(current)
-            || request["expected_draft_fingerprint"] != json!(prior.as_ref().map(|(_, hash)| hash))
+            || request["expected_draft_fingerprint"] != json!(state.as_ref().map(|s| &s.digest))
         {
             return Err(Error::Conflict);
         }
@@ -717,15 +879,16 @@ async fn write_strategy(
         )
         .await
     } else {
-        let (draft, digest) = prior.ok_or(Error::Denied)?;
+        let state = state.as_ref().ok_or(Error::Denied)?;
+        let draft = &state.draft;
         if request["save_command_id"] != draft["save_command_id"]
-            || request["draft_fingerprint"] != digest
+            || request["draft_fingerprint"] != state.digest
             || draft["base_revision_fingerprint"] != json!(current)
         {
             return Err(Error::Conflict);
         }
         verify_callback(tx, subject, &draft["callback"]).await?;
-        let record = revision(&draft, &digest);
+        let record = revision(draft, &state.digest);
         let (payload, hash) = canonical(&record)?;
         let definition = StrategyDefinition::from_record(&record["callback"]["definition"])
             .map_err(|_| Error::Corrupt)?;
@@ -744,5 +907,57 @@ async fn write_strategy(
         )
         .await?;
         Ok(publication(record, &result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn minute_callback_description_requires_the_complete_market_and_instrument() {
+        let spot = "BTCUSDT.BINANCE";
+        let usdm = crate::integration::USDM_INSTRUMENT;
+        assert_eq!(
+            callback_query(&json!({})).unwrap(),
+            (MOVING_AVERAGE_ENTRY, None)
+        );
+        let input = |entry: &str, market: &str, instrument: &str| {
+            let query = json!({"entry_point":entry,"market":market,"instrument_id":instrument});
+            let (actual, binding) = callback_query(&query).unwrap();
+            assert_eq!(actual, entry);
+            binding.unwrap()
+        };
+        let btc = input(MOVING_AVERAGE_ENTRY, "SPOT", spot);
+        let perp = input(USDM_BLEND_ENTRY, "USDM", usdm);
+        assert_eq!(input(SPOT_MINUTE_ENTRY, "SPOT", spot), btc);
+        assert_eq!(input(SPOT_BLEND_ENTRY, "SPOT", spot), btc);
+        assert_eq!(input(USDM_MINUTE_ENTRY, "USDM", usdm), perp);
+        assert_ne!(btc["calendar_version"], perp["calendar_version"]);
+        assert_ne!(btc["universe_sha256"], perp["universe_sha256"]);
+        let eth = input(SPOT_BLEND_ENTRY, "SPOT", "ETHUSDT.BINANCE");
+        assert_ne!(btc["universe_sha256"], eth["universe_sha256"]);
+        for field in [
+            "calendar_version",
+            "bar_semantic_sha256",
+            "visibility_policy_sha256",
+        ] {
+            assert_eq!(btc[field], eth[field]);
+        }
+        let query = json!({"entry_point":USDM_BLEND_ENTRY});
+        assert_eq!(callback_query(&query).unwrap(), (USDM_BLEND_ENTRY, None));
+        for invalid in [
+            json!({"market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"market":"SPOT"}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"instrument_id":spot}),
+            json!({"entry_point":MOVING_AVERAGE_ENTRY,"market":"USDM","instrument_id":usdm}),
+            json!({"entry_point":SPOT_MINUTE_ENTRY,"market":"SPOT","instrument_id":usdm}),
+            json!({"entry_point":USDM_MINUTE_ENTRY,"market":"USDM","instrument_id":spot}),
+            json!({"entry_point":USDM_BLEND_ENTRY,"market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":"unknown","market":"SPOT","instrument_id":spot}),
+            json!({"entry_point":SPOT_BLEND_ENTRY,"market":"SPOT","instrument_id":spot,"input_binding":btc}),
+        ] {
+            assert_eq!(describe_for_operator(&invalid), Err(Error::Invalid));
+        }
     }
 }

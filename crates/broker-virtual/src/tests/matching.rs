@@ -473,6 +473,18 @@ fn finite_source_records_each_open_and_close_once_even_after_redelivery() {
         bar.open().to_record()
     ]);
     let close = json!(["BAR", 1, bar.to_record()]);
+    assert_eq!(
+        trace[1].fingerprint(),
+        digest(&json!([
+            "SIMULATION_SOURCE_STEP_V1",
+            trace[0].fingerprint(),
+            2,
+            close,
+            0,
+            "",
+            null
+        ]))
+    );
     let expected = [open, close, trace[0].record(), trace[1].record()]
         .iter()
         .map(onlyalpha_json::compact_len)
@@ -582,35 +594,39 @@ fn next_open_requires_a_backtest_and_an_exclusive_execution_price_and_fill_polic
 }
 
 #[test]
-fn frozen_cash_expiry_is_bound_to_drain_and_never_fills_an_order() {
+fn frozen_minute_expiry_is_bound_to_drain_and_never_fills_an_order() {
     let first = bar(30, "10.00");
     let at =
         i64::try_from(OnlyTimestamp::from_datetime(*first.ts_event()).to_unix_nanos()).unwrap() + 1;
-    let expiry = json!({"matching":{"type":"NEXT_BAR_CASH_SPOT","expire_at_ns":at}});
-    for kind in ["NEXT_BAR", "NEXT_BAR_LINEAR_PERPETUAL"] {
-        let mut wrong = expiry.clone();
-        wrong["matching"]["type"] = json!(kind);
+    for wrong in [
+        json!({"matching":{"type":"NEXT_BAR","expire_at_ns":at}}),
+        json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL","expire_at_ns":at,"maximum_fill_quantity":"1"}}),
+        json!({"matching":{"type":"NEXT_BAR_LINEAR_PERPETUAL","expire_at_ns":at},"latency":{"fill_ns":1}}),
+    ] {
         assert!(VirtualBroker::new(scope("BACKTEST"), &"b".repeat(64), cash(), &wrong).is_err());
     }
-    let mut command = limit_open("unfilled", "LONG", &first, "1").record();
-    command["request"]["time_in_force"] = json!("GTC");
-    let command = BrokerCommand::decode(&command).unwrap();
-    let mut v = venue(&expiry);
-    assert_ne!(
-        v.source_binding(),
-        venue(&json!({"matching":{"type":"NEXT_BAR_CASH_SPOT"}})).source_binding()
-    );
-    v.on_bar(1, &first).unwrap();
-    assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
-    v.advance(at - 1).unwrap();
-    assert_eq!(v.state.facts.len(), 1);
-    assert!(v.apply_bound_input(&json!(["DRAIN", at - 1])).is_err());
-    v.apply_bound_input(&json!(["DRAIN", at])).unwrap();
-    let expired = v.state.facts[1].record();
-    assert_eq!(expired["kind"], "EXPIRED");
-    assert_eq!(expired["ts_event"], at);
-    assert_eq!(expired["payload"]["filled"], "0");
-    assert_eq!(v.state.trade_count, 0);
+    for kind in ["NEXT_BAR_CASH_SPOT", "NEXT_BAR_LINEAR_PERPETUAL"] {
+        let expiry = json!({"matching":{"type":kind,"expire_at_ns":at}});
+        let mut command = limit_open("unfilled", "LONG", &first, "1").record();
+        command["request"]["time_in_force"] = json!("GTC");
+        let command = BrokerCommand::decode(&command).unwrap();
+        let mut v = venue(&expiry);
+        assert_ne!(
+            v.source_binding(),
+            venue(&json!({"matching":{"type":kind}})).source_binding()
+        );
+        v.on_bar(1, &first).unwrap();
+        assert_eq!(v.dispatch(&command).unwrap(), DispatchResult::Received);
+        v.advance(at - 1).unwrap();
+        assert_eq!(v.state.facts.len(), 1);
+        assert!(v.apply_bound_input(&json!(["DRAIN", at - 1])).is_err());
+        v.apply_bound_input(&json!(["DRAIN", at])).unwrap();
+        let expired = v.state.facts[1].record();
+        assert_eq!(expired["kind"], "EXPIRED");
+        assert_eq!(expired["ts_event"], at);
+        assert_eq!(expired["payload"]["filled"], "0");
+        assert_eq!(v.state.trade_count, 0);
+    }
 }
 
 #[test]

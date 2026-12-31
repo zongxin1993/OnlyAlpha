@@ -32,6 +32,22 @@ pub(super) struct ResearchFixture {
     pub(super) day: Option<research_day::SealedDay>,
 }
 
+// 单日和短样本用例的独立预期只有一个原修订，不能静默忽略清单后续段。
+pub(super) fn single_source(request: &Value) -> &Value {
+    let [source] = request["sources"].as_array().unwrap().as_slice() else {
+        panic!("本例要求研究清单恰有一份行情修订");
+    };
+    source
+}
+
+pub(super) fn research_pins(request: &Value) -> impl Iterator<Item = &str> {
+    let sources = request["sources"].as_array().unwrap();
+    assert!(!sources.is_empty());
+    sources
+        .iter()
+        .map(|source| source["source_revision_fingerprint"].as_str().unwrap())
+}
+
 impl ResearchFixture {
     pub(super) async fn new() -> Self {
         Self::for_artifact(
@@ -78,8 +94,8 @@ impl ResearchFixture {
         .await;
         first.day = Some(spot);
         let mut request = first.request.clone();
-        request["source_scope"] = usdm.scope().clone();
-        request["source_revision_fingerprint"] = usdm.revision().clone();
+        request["sources"] = json!([{"source_revision_fingerprint":usdm.revision(),
+            "source_scope":usdm.scope()}]);
         let second = Self {
             binary: first.binary.clone(),
             request,
@@ -142,8 +158,7 @@ impl ResearchFixture {
             "expected_block_length":5, "replicates":4096, "confidence_bps":9500,
             "seed":"a4".repeat(32)
         });
-        request["source_revision_fingerprint"] = revision.clone();
-        request["source_scope"] = scope.clone();
+        request["sources"] = json!([{"source_revision_fingerprint":revision,"source_scope":scope}]);
         request["runtime_generation_fingerprint"] = json!(generation);
         Self {
             binary,
@@ -153,8 +168,8 @@ impl ResearchFixture {
         }
     }
 
-    pub(super) fn source_revision(&self) -> &Value {
-        &self.request["source_revision_fingerprint"]
+    pub(super) fn source_revisions(&self) -> impl Iterator<Item = &str> {
+        research_pins(&self.request)
     }
 
     pub(super) fn operator(&self) -> Operator {
@@ -900,7 +915,7 @@ pub(super) async fn rechecks_original_decision() {
         .expect("无法查回本次原 Run");
     assert_eq!(observed["state"], "ACCEPTED");
     let mut wrong_scope = request.clone();
-    wrong_scope["source_scope"]["start_ns"] = json!(SOURCE_START + 60_000_000_000);
+    wrong_scope["sources"][0]["source_scope"]["start_ns"] = json!(SOURCE_START + 60_000_000_000);
     let mismatch = reader
         .call("observe_research_novelty", &wrong_scope)
         .await

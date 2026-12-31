@@ -1,9 +1,11 @@
 //! 单标的时序关联与配对平稳自助法（ADR 0147）。
 mod binding;
 mod bootstrap;
+mod descriptive;
 
 use crate::{Decimal, Error, error, view::decimal_text};
 pub use binding::calculation_value;
+pub use descriptive::Descriptive;
 use serde_json::{Value, json};
 
 pub const METHOD: &str = "ONLYALPHA_TIME_SERIES_ASSOCIATION_V1";
@@ -155,16 +157,25 @@ impl Report {
     }
 }
 
-impl Estimate {
-    fn record(&self) -> Value {
-        let decimal = |q12: i64| decimal_text(&Decimal::new(q12.into(), 12));
-        let point = match self.point {
+fn decimal(q12: i64) -> String {
+    decimal_text(&Decimal::new(q12.into(), 12))
+}
+
+impl Point {
+    fn record(self) -> Value {
+        match self {
             Point::EstimateQ12(value) => json!({"status":"VALID","decimal_value":decimal(value)}),
             Point::InsufficientPairs => json!({"status":"INSUFFICIENT_PAIRS"}),
             Point::ZeroVarianceFeature => json!({"status":"ZERO_VARIANCE_FEATURE"}),
             Point::ZeroVarianceTarget => json!({"status":"ZERO_VARIANCE_TARGET"}),
             Point::ZeroVarianceBoth => json!({"status":"ZERO_VARIANCE_BOTH"}),
-        };
+        }
+    }
+}
+
+impl Estimate {
+    fn record(&self) -> Value {
+        let point = self.point.record();
         let interval = match self.interval {
             Interval::Bounds {
                 lower_q12,

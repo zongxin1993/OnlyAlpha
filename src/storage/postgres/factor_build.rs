@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 
+use onlyalpha_json::Value;
 use tokio_postgres::{Row, Transaction, types::FromSql};
 
 use crate::{
     factor_build::{BuildError, FactorParameter, PreparedBuild, ReadyFactorBinding, SOURCE_LIMIT},
     factor_confirmation::PublishedFactor,
+    publication::Error as PublicationError,
     storage::{AuthoritySession, PostgresSettings},
 };
 
@@ -239,6 +241,57 @@ async fn publish(tx: &Transaction<'_>, build: &PreparedBuild) -> Result<BuildOut
     )?;
     verify_ready(tx, build, context).await?;
     Ok(BuildOutcome::Ready)
+}
+
+/// 只接收已由发布读取端完整复核的研究绑定。原证书不可变，不按当前构建环境找替代品。
+pub(crate) async fn research_parameters(
+    settings: &PostgresSettings,
+    binding: &Value,
+) -> Result<String, PublicationError> {
+    let [factor] = binding["factor_bindings"]
+        .as_array()
+        .ok_or(PublicationError::Integrity)?
+        .as_slice()
+    else {
+        return Err(PublicationError::Integrity);
+    };
+    let certificate = factor["certificate"]
+        .as_str()
+        .filter(|pin| onlyalpha_wasm_host::is_valid_sha256_hex(pin))
+        .ok_or(PublicationError::Integrity)?;
+    if binding["kind"] != "RESEARCH"
+        || binding["authoring_generation"]["ready"]["certificate_fingerprint"] != certificate
+    {
+        return Err(PublicationError::Integrity);
+    }
+    AuthoritySession::connect_reader(settings)
+        .await?
+        .snapshot(async |authority| {
+            let row = authority
+                .sql()
+                .query_opt(
+                    "SELECT revision_fingerprint, program_fingerprint, source_sha256,
+                            parameters_fingerprint, payload, parameters_payload
+                     FROM public.factor_parameter_certificate WHERE certificate_fingerprint=$1",
+                    &[&certificate],
+                )
+                .await
+                .map_err(super::publication::Error::from)?
+                .ok_or(PublicationError::MissingEvidence)?;
+            let field = |i: usize| {
+                row.try_get::<_, &str>(i)
+                    .map_err(|_| PublicationError::Integrity)
+            };
+            crate::factor_build::certificate_parameters(
+                factor,
+                &binding["authoring_generation"],
+                [field(0)?, field(1)?, field(2)?, field(3)?],
+                field(4)?,
+                field(5)?,
+            )
+            .ok_or(PublicationError::Integrity)
+        })
+        .await
 }
 
 pub(crate) async fn read_ready_factor(

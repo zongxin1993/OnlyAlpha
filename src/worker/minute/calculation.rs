@@ -22,8 +22,8 @@ use onlyalpha_runtime::{
     RunBinding, RunConfiguration,
     trading::{
         backtest::{
-            MemoryBacktestVenue, PerpetualBacktestRequest, SingleInstrumentReplay, Source,
-            SpotLimitPolicy,
+            MemoryBacktestVenue, MinuteReplay, PerpetualBacktestRequest, SingleInstrumentReplay,
+            Source, SpotLimitPolicy,
         },
         callback::FrozenFactor,
     },
@@ -36,7 +36,11 @@ use onlyalpha_strategy::{
 mod curve;
 mod execution;
 mod model;
+#[cfg(test)]
+pub(crate) mod official_history;
 mod retained;
+#[cfg(test)]
+pub(crate) mod slices;
 #[cfg(test)]
 mod timing;
 pub(crate) use model::{calendar, cash_text, run_model};
@@ -96,12 +100,16 @@ pub(crate) fn probe_model(
     model::assemble(profile, instrument, start_ns, end_ns, true)
 }
 
-pub(super) fn compute_verified(input: &Value, replay: SingleInstrumentReplay) -> Result<Value> {
-    execute(
-        input,
+pub(super) fn compute_verified(
+    mut input: Value,
+    replay: Box<dyn MinuteReplay + '_>,
+) -> Result<(Value, Value)> {
+    let references = input["references"].take();
+    execute_with_sources(
+        &input,
         false,
         1440,
-        Some(replay),
+        Some((replay, references)),
         #[cfg(test)]
         None,
     )
@@ -137,13 +145,31 @@ pub(crate) fn compute_timed(input: &Value, timer: &mut Timing) -> Result<Value> 
     execute(input, false, 1440, None, Some(timer))
 }
 
-fn execute(
-    input: &Value,
+fn execute<'a>(
+    input: &'a Value,
     probe: bool,
     rows: usize,
-    prepared: Option<SingleInstrumentReplay>,
+    prepared: Option<(Box<dyn MinuteReplay + 'a>, Value)>,
     #[cfg(test)] timer: Option<&mut Timing>,
 ) -> Result<Value> {
+    execute_with_sources(
+        input,
+        probe,
+        rows,
+        prepared,
+        #[cfg(test)]
+        timer,
+    )
+    .map(|(result, _)| result)
+}
+
+fn execute_with_sources<'a>(
+    input: &'a Value,
+    probe: bool,
+    rows: usize,
+    prepared: Option<(Box<dyn MinuteReplay + 'a>, Value)>,
+    #[cfg(test)] timer: Option<&mut Timing>,
+) -> Result<(Value, Value)> {
     let rows = std::num::NonZeroUsize::new(rows).ok_or("MINUTE_SEGMENT_SIZE")?;
     let artifact = checked(executable_fingerprint())?;
     require(text(input, "artifact")? == artifact, "MINUTE_ARTIFACT")?;
@@ -157,11 +183,11 @@ fn execute(
         artifact,
         &run.definition.to_record(),
         &factors,
-        &run.replay,
+        run.replay.as_ref(),
         &run.calendar,
     ))?;
     execution::run(
-        &run,
+        run,
         &strategy,
         rows,
         #[cfg(test)]
@@ -182,7 +208,7 @@ struct Run<'a> {
     probe: bool,
     model: &'a Value,
     instrument: OnlyInstrument,
-    replay: SingleInstrumentReplay,
+    replay: Box<dyn MinuteReplay + 'a>,
     factors: Vec<FrozenFactor>,
     calendar: OnlyTradingCalendar,
     definition: StrategyDefinition,
@@ -194,14 +220,22 @@ struct Run<'a> {
 }
 
 pub(super) fn strategy(
-    replay: &SingleInstrumentReplay,
+    replay: &dyn MinuteReplay,
     calendar: &OnlyTradingCalendar,
     model: &Value,
     manifest: &str,
     factors: &[FrozenFactor],
 ) -> Result<StrategyDefinition> {
     let mut params = std::collections::BTreeMap::new();
-    if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
+    if let Some(weights) = model.get("weights_q18") {
+        for factor in factors {
+            let name = factor.expression.name();
+            params.insert(
+                format!("weight_q18_{name}"),
+                StrategyParameter::Integer(number(weights, name)?),
+            );
+        }
+    } else if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
         for key in ["open_at_ns", "close_at_ns"] {
             params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
         }
@@ -245,7 +279,7 @@ impl<'a> Run<'a> {
         input: &'a Value,
         probe: bool,
         manifest: &str,
-        prepared: Option<SingleInstrumentReplay>,
+        prepared: Option<(Box<dyn MinuteReplay + 'a>, Value)>,
     ) -> Result<Self> {
         let profile = text(input, "profile")?;
         let spot = profile == SPOT;
@@ -271,22 +305,13 @@ impl<'a> Run<'a> {
         let count = checked(usize::try_from((end - start) / MINUTE))?;
         let instrument = checked(OnlyInstrument::from_record(&m["instrument"]))?;
         let spec = instrument.specification();
-        let replay = if let Some(replay) = prepared {
+        let (replay, references) = if let Some((replay, references)) = prepared {
+            require(!probe && replay.len() == count, "MINUTE_GRID")?;
             require(
-                !probe && replay.inputs().records().len() == count,
-                "MINUTE_GRID",
+                replay.matches_minute_grid(spec.instrument_id(), start, end),
+                "MINUTE_BAR",
             )?;
-            for (i, record) in replay.inputs().records().iter().enumerate() {
-                let bar = record.bar();
-                require(
-                    bar.instrument_id() == spec.instrument_id()
-                        && bar.ts_init() == bar.ts_event()
-                        && OnlyTimestamp::from_datetime(*bar.ts_event())
-                            == timestamp(start + (i as i64 + 1) * MINUTE),
-                    "MINUTE_BAR",
-                )?;
-            }
-            replay
+            (replay, references)
         } else {
             let closes = array(input, "close")?;
             let raw = array(input, "bars")?;
@@ -332,12 +357,15 @@ impl<'a> Run<'a> {
                 )?;
                 source
             };
-            checked(SingleInstrumentReplay::new_for_window(
-                source,
-                bars,
-                &timestamp(start),
-                &timestamp(end),
-            ))?
+            (
+                Box::new(checked(SingleInstrumentReplay::new_for_window(
+                    source,
+                    bars,
+                    &timestamp(start),
+                    &timestamp(end),
+                ))?) as Box<dyn MinuteReplay + 'a>,
+                input["references"].clone(),
+            )
         };
         let calendar = calendar(profile)?;
         let factors = checked(crate::admission::minute_factors(
@@ -345,7 +373,7 @@ impl<'a> Run<'a> {
             &factor_records(input, probe),
             count,
         ))?;
-        let definition = strategy(&replay, &calendar, m, manifest, &factors)?;
+        let definition = strategy(replay.as_ref(), &calendar, m, manifest, &factors)?;
         let artifact = text(input, "artifact")?;
         let (runtime, generation) = if probe {
             ("minute-execution-probe", artifact)
@@ -377,10 +405,10 @@ impl<'a> Run<'a> {
         ))?;
         let venue_source = venue.source_binding().clone();
         let venue_pin = digest(&venue_source);
-        let terminal_at = end + if spot { 1 } else { 1_000 };
+        let terminal_at = model::terminal_at(spot, end);
         let rules = checked(OnlyStaticLimitRules::from_record(&m["limit_rules"]))?;
         let (configuration, binding, policy) = if spot {
-            require(input["references"] == json!({}), "MINUTE_SPOT_REFERENCES")?;
+            require(references == json!({}), "MINUTE_SPOT_REFERENCES")?;
             let base = spec.base_currency().as_ref().ok_or("MINUTE_SPOT_BASE")?;
             let balances = [
                 cash.clone(),
@@ -407,8 +435,8 @@ impl<'a> Run<'a> {
                 price("sell_limit")?,
             ))?;
             let pin = MemoryBacktestVenue::input_fingerprint(
-                replay.panel(),
-                replay.inputs(),
+                checked(replay.flat())?.panel(),
+                checked(replay.flat())?.inputs(),
                 terminal_at,
             );
             let mut config = configuration.record().clone();
@@ -425,9 +453,17 @@ impl<'a> Run<'a> {
             (configuration, binding, Some(policy))
         } else {
             let rev = definition.fingerprint();
-            let pin = PerpetualBacktestRequest::input_fingerprint(&replay, terminal_at, &[]);
-            let configuration =
-                usdm_configuration(input, scope.record(), rev, &venue_pin, &rules, &pin)?;
+            let pin =
+                PerpetualBacktestRequest::input_fingerprint(replay.as_ref(), terminal_at, &[]);
+            let configuration = usdm_configuration(
+                input,
+                references,
+                scope.record(),
+                rev,
+                &venue_pin,
+                &rules,
+                &pin,
+            )?;
             let callback = checked(NativeInstrumentRegistry::execution_fingerprint(rev))?;
             let binding = checked(RunBinding::for_callback(
                 &configuration,
@@ -459,6 +495,7 @@ impl<'a> Run<'a> {
 
 fn usdm_configuration(
     input: &Value,
+    references: Value,
     mut config: Value,
     revision: &str,
     venue: &str,
@@ -469,9 +506,7 @@ fn usdm_configuration(
     let policy = &model["policy"];
     let start = number(input, "start_ns")?;
     let end = number(input, "end_ns")?;
-    let references = &input["references"];
-    let version = text(&references["MARK"][0]["facts"][0], "data_version")?;
-    let cut = curve::reference_rows(references, start, end, version)?;
+    let (cut, version, digest) = curve::reference_rows(references, start, end)?;
     let instrument = &policy["instrument_id"];
     let currency = &model["instrument"]["settlement_currency"];
     config["schema_version"] = json!(3);
@@ -492,8 +527,60 @@ fn usdm_configuration(
         "funding_schedule":policy["funding_schedule"],"fee_catalog":model["fee_catalog"],
         "funding_replay":{"sample_start_ns":start,"sample_end_ns":end,"rule_segments":[{"start_ns":start,"end_ns":end,"schedule":policy["funding_schedule"]}]},
         "limit_rules":rules.to_record(),"limit_rules_fingerprint":rules.content_fingerprint(),
-        "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":onlyalpha_domain::execution_history::record_digest(&cut)
+        "source":SOURCE,"data_version":version,"execution_source_binding":venue,"source_cut_sha256":digest
     });
     config["perpetual"]["source_rows"] = cut;
     checked(RunConfiguration::from_record(config))
+}
+
+// 经济原件归 economic_result。执行链保留从实际应用序列独立算出的页目录。
+// 参考原件归冻结输入。配置的全量摘要仍基于完整原文，目录只改变留存方式。
+const USDM_INPUTS: &str = "economic_result.facts.input";
+
+// 完整原件始终归经济结果。曲线与回调只要普通报价的应用时刻，
+// 逐页核对后仅保留该时刻及所有影响资金、订单和持仓的非报价输入。
+fn usdm_input_index(result: &Value, probe: bool) -> Result<(Vec<Value>, Value)> {
+    use onlyalpha_domain::execution_history::{
+        ECONOMIC_PAGE_ROWS, economic_page_rows, page_reference,
+    };
+    let count = array(&result["manifest"], "inputs")?.len();
+    let mut rows = checked(economic_page_rows(&result["facts"], count))?;
+    let mut inputs = Vec::with_capacity(count);
+    let mut directory = page_reference(USDM_INPUTS, &[]);
+    directory["count"] = json!(count);
+    while inputs.len() < count {
+        let mut page = Vec::with_capacity(ECONOMIC_PAGE_ROWS);
+        for row in rows.by_ref().take(ECONOMIC_PAGE_ROWS) {
+            page.push(checked(row)?["input"].take());
+        }
+        require(!page.is_empty(), "MINUTE_RETAINED_COUNT")?;
+        let mut entry =
+            page_reference(USDM_INPUTS, &page.iter().collect::<Vec<_>>())["pages"][0].take();
+        entry["first"] = json!(inputs.len());
+        directory["pages"].as_array_mut().unwrap().push(entry);
+        for input in page {
+            if !probe && matches!(input["op"].as_str(), Some("MARK" | "INDEX")) {
+                inputs.push(json!(number(&input, "time")?));
+            } else {
+                inputs.push(input);
+            }
+        }
+    }
+    Ok((inputs, directory))
+}
+const USDM_REFERENCES: &str = "input.minute.references.MARK+INDEX+FUNDING";
+
+fn retained_configuration(configuration: RunConfiguration, paged: bool) -> Result<(Value, Value)> {
+    let mut record = configuration.into_record();
+    let mut source = json!({});
+    if paged {
+        let directory = checked(
+            onlyalpha_domain::execution_history::verified_page_reference(
+                USDM_REFERENCES,
+                &record["perpetual"]["source_rows"],
+            ),
+        )?;
+        source = std::mem::replace(&mut record["perpetual"]["source_rows"], directory);
+    }
+    Ok((record, source))
 }

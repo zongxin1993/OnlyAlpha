@@ -83,13 +83,20 @@ impl Contract {
         };
         // 分段来源的 oneOf 分支还要展开 parts 中的 RevisionCut。
         inline(&mut schema, schemas, 16)?;
+        // MCP 工具入参需要根对象类型。带标签的枚举仍逐个分支限制字段。
+        if schema.get("oneOf").is_some() {
+            schema["type"] = json!("object");
+        }
         let Value::Object(schema) = schema else {
             return None;
         };
         Some(
             Tool::new(self.name, description, schema).with_annotations(
                 ToolAnnotations::new()
-                    .read_only(Operation::parse(self.op, false).is_ok())
+                    .read_only(
+                        Operation::parse(self.op, false).is_ok()
+                            || matches!(self.op, "observe_factor_proposal" | "read_factor_bases"),
+                    )
                     .open_world(false),
             ),
         )
@@ -124,6 +131,40 @@ fn inline(schema: &mut Value, schemas: &Value, depth: u8) -> Option<()> {
 fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
     use routes::*;
     [
+        (stage_factor_proposal::CONTRACT,"仅限提案服务凭据。按原模型事件登记一份因子提案，不确认、不发布。结果未知时按原命令查回。"),
+        (observe_factor_proposal::CONTRACT,"按登记命令查询当前授权下提交的原提案指纹。"),
+        (read_factor_bases::CONTRACT,"读取本服务与会话的因子编辑基线。创建或修改前保留全部四项基线。"),
+        (read_market_bars::CONTRACT,"按目录用途和单段修订查看已封存的 K 线。按开盘时间升序返回 UTC 纳秒、精确价量与事实 ID。首次 cursor 传 null，每页 1 至 128 根。"),
+        (discover_runtime::CONTRACT,"核对当前激活且可用的研究代际或回测代际与已签发清单。此查询不授予行情或执行权限。"),
+        (list_research_blends::CONTRACT,"按组合 ID 分页查看本人当前可见的各组合最新修订。首次 cursor 传 null。"),
+        (
+            inspect_factor::CONTRACT,
+            "查询本人已发布的精确因子版本及参数声明，预检有效参数、图指纹、预热行数及认证用例覆盖。传空 parameters 可查默认值。另用 validate_factor 核实 READY。",
+        ),
+        (
+            list_market_data::CONTRACT,
+            "按 RESEARCH 或 BACKTEST 用途分页列出当前获准的已封存行情。首次 cursor 传 null。",
+        ),
+        (
+            list_factors::CONTRACT,
+            "分页列出本人已发布的因子修订及原命令 ID。首次 cursor 传 null，使用前另行校验证书。",
+        ),
+        (
+            list_strategies::CONTRACT,
+            "分页列出本人已发布的策略修订、入口和绑定因子。首次 cursor 传 null。",
+        ),
+        (
+            inspect_strategy::CONTRACT,
+            "查询本人已发布的精确策略版本和每个因子别名绑定的有效参数、图指纹及预热行数。",
+        ),
+        (
+            compare_strategy_research::CONTRACT,
+            "按策略的每个因子别名传入研究 Run 和固定发布指纹，核对因子版本、有效参数和计算图是否一致。",
+        ),
+        (
+            compare_strategy_blend::CONTRACT,
+            "传入本人已发布的策略版本、research_blend 的配置指纹及原成员清单，核对策略绑定和权重。仅返回差异或匹配的衔接信息，回测仍须独立准入。",
+        ),
         (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
         (
             prepare_research::CONTRACT,
@@ -146,6 +187,34 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             "按固定发布读取 research_report、statistics、calculation_values 或 causal_evidence。",
         ),
         (
+            research_analysis::CONTRACT,
+            "查询本人固定研究发布的五档远期收益、相邻分钟信号自相关和跨档比例。样本外沿用开发段边界。",
+        ),
+        (
+            research_correlations::CONTRACT,
+            "逐对核对本人 2 至 8 个不同研究 Run 的信号相关性，分开发段和样本外段返回 Pearson、Spearman、配对数及不可比原因。",
+        ),
+        (
+            research_decay::CONTRACT,
+            "传入本人 2 至 8 份不同预测周期的固定研究发布。相同因子、参数、信号、行情与分段下，按周期查看远期收益、五档收益及相关系数相对最短周期的变化。",
+        ),
+        (
+            research_blend::CONTRACT,
+            "对照本人 2 至 8 份固定研究发布及其加权组合。各成员的别名和 Run 分别唯一，权重用非零十进制文本，绝对值之和为 1。返回分段分析和配置指纹。",
+        ),
+        (save_research_blend::CONTRACT,"按组合父修订和原配置指纹保存本人组合的不可变版本。回执未知时凭原命令查回。"),
+        (observe_research_blend::CONTRACT,"凭原保存命令 ID 核对组合修订，不重新保存。"),
+        (inspect_research_blend::CONTRACT,"查看本人组合的指定修订及权重和成员发布。"),
+        (research_blend_history::CONTRACT,"按组合 ID 倒序查看本人组合的修订历史。首次 cursor 传 null。"),
+        (
+            compare_research::CONTRACT,
+            "对照本人两份固定研究发布的版本、有效参数、计算图及分段结果。不可比时保留差异原因。",
+        ),
+        (
+            research_history::CONTRACT,
+            "按因子、修订、标的、状态与观察窗口筛选本人获授权的研究历史。首次 cursor 传 null，续页保留原条件和页长。",
+        ),
+        (
             prepare_backtest::CONTRACT,
             "为 Binance 现货或线性永续回测创建准备。",
         ),
@@ -163,6 +232,46 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (
             statistics::CONTRACT,
             "按固定发布读取现货或线性永续回测统计。",
+        ),
+        (
+            backtest_details::CONTRACT,
+            "按 Run 和发布指纹查回测统计、执行模型、策略修订、参数及绑定因子。",
+        ),
+        (
+            backtest_trades::CONTRACT,
+            "按固定发布分页读取回测成交和分币种费用。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            backtest_curve::CONTRACT,
+            "按固定发布分页读取收盘净值、高水位和回撤。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            compare_backtests::CONTRACT,
+            "比较两份固定回测发布的输入、策略参数和因子绑定。仅输入相同时提供右侧减左侧的结果差额。",
+        ),
+        (
+            backtest_history::CONTRACT,
+            "查询本人的回测历史，可按策略、版本、市场、状态及样本窗口筛选。未使用的条件和首次 cursor 显式传 null。",
+        ),
+        (
+            backtest_analysis::CONTRACT,
+            "分析固定回测发布的闭仓周期、胜率、盈亏与未平仓头寸。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            backtest_comparison::CONTRACT,
+            "对比 2 至 8 个不同 Run 的资金曲线和收盘风险。按请求顺序对齐收盘时间，未覆盖时刻为 null。首次 cursor 传 null。",
+        ),
+        (
+            backtest_positions::CONTRACT,
+            "按固定回测发布分页读取每笔成交前后的持仓、变动量与所属周期。首次 cursor 传 null。",
+        ),
+        (
+            backtest_daily::CONTRACT,
+            "按固定回测发布查看完整窗口及 UTC 逐日收益、持有基准和超额收益，保留不完整日与不可用项。首次 cursor 传 null。",
+        ),
+        (
+            backtest_research::CONTRACT,
+            "按因子别名传入研究发布，与固定回测核对绑定和样本，分页查看因子值、策略决策及关联成交。首次 cursor 传 null。",
         ),
     ]
     .into_iter()

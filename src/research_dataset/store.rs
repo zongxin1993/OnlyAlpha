@@ -71,13 +71,13 @@ impl DatasetStore {
     pub(crate) async fn materialize(
         &self,
         window: DatasetWindow,
-        source: &VerifiedDatasetSource,
+        sources: &[VerifiedDatasetSource],
         created_at: &str,
     ) -> Result<MaterializedDataset> {
         let created_at = created_at
             .parse::<OnlyUtcDateTime>()
             .map_err(|_| Error::Invalid)?;
-        let candidate = Candidate::from_source(window, source)?;
+        let candidate = Candidate::from_sources(window, sources)?;
         let id = candidate.materialization_id()?;
         let lock = self.write_lock().await?;
         let snapshot_prefix = prefix(&self.root, &candidate.snapshot, true)?;
@@ -113,16 +113,15 @@ impl DatasetStore {
         })
     }
 
-    /// Open the original lineage only. The Source owner re-proves the exact
-    /// retained Revision independently before passing it to Dataset storage.
+    /// 来源持有者逐一复核全部原修订后，按原顺序重开唯一物化身份。
     pub(crate) async fn load_exact(
         &self,
         id: &str,
         window: DatasetWindow,
-        source: &VerifiedDatasetSource,
+        sources: &[VerifiedDatasetSource],
     ) -> Result<MaterializedDataset> {
         let requested = lineage_digest(id)?;
-        let candidate = Candidate::from_source(window, source)?;
+        let candidate = Candidate::from_sources(window, sources)?;
         if candidate.materialization_id()? != id {
             return Err(Error::SourceMismatch);
         }
@@ -341,22 +340,32 @@ fn check_file(
 }
 
 #[cfg(test)]
+pub(super) fn temporary_root() -> std::path::PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let path = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(stage_name().unwrap());
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&path)
+        .unwrap();
+    path
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
         fs,
-        os::unix::fs::DirBuilderExt,
         pin::pin,
         task::{Context, Waker},
     };
 
     #[test]
     fn unconfirmed_reopen_keeps_the_original_materialization() {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(stage_name().unwrap());
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let path = temporary_root();
         let root = ProtectedDirectory::open_root(&path).unwrap();
         let original = root.create_dir("data").unwrap();
         let id = format!("dataset-materialization:{}", "a".repeat(64));
@@ -375,11 +384,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_reopen_waits_for_publication_but_foreign_file_lock_stays_busy() {
-        let path = std::env::temp_dir()
-            .canonicalize()
-            .unwrap()
-            .join(stage_name().unwrap());
-        fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+        let path = temporary_root();
         let open = || DatasetStore {
             root: ProtectedDirectory::open_root(&path).unwrap(),
         };

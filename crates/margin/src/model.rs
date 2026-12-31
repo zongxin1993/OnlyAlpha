@@ -133,8 +133,25 @@ pub(crate) fn scope(v: &Value) -> Result<(), Error> {
 }
 
 pub(crate) fn bounded(v: &Value, bytes: usize) -> Result<(), Error> {
-    let mut pending = vec![(v, 0u8)];
-    let mut nodes = 0usize;
+    bounded_with_prefix(v, bytes, 0, 0)
+}
+
+// 已核验的记录内容按其原节点和字节数计入。数组自身在空数组位置计一次。
+pub(crate) fn bounded_with_prefix(
+    v: &Value,
+    bytes: usize,
+    record_nodes: usize,
+    record_bytes: usize,
+) -> Result<(), Error> {
+    checked_nodes(v, 0, record_nodes)?;
+    if onlyalpha_json::compact_len(v) + record_bytes > bytes {
+        return Err(err("MARGIN_SIZE_BOUND"));
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_nodes(v: &Value, depth: u8, mut nodes: usize) -> Result<usize, Error> {
+    let mut pending = vec![(v, depth)];
     while let Some((v, depth)) = pending.pop() {
         nodes += 1;
         if depth > 48 || nodes > 2000000 {
@@ -156,10 +173,7 @@ pub(crate) fn bounded(v: &Value, bytes: usize) -> Result<(), Error> {
             _ => {}
         }
     }
-    if onlyalpha_json::compact_len(v) > bytes {
-        return Err(err("MARGIN_SIZE_BOUND"));
-    }
-    Ok(())
+    Ok(nodes)
 }
 
 pub(crate) fn units(q: &Value, precision: u8) -> Result<u64, Error> {
@@ -172,4 +186,33 @@ pub(crate) fn units(q: &Value, precision: u8) -> Result<u64, Error> {
         return Err(err("MARGIN_QUANTITY_PRECISION"));
     }
     external(whole.to_plain_string().parse::<u64>())
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_budget_counts_record_depth_nodes_and_separators() {
+    let empty = json!({"records":[]});
+    let row = json!({"value":"交易"});
+    let original = json!({"records":[row,row]});
+    let nodes = checked_nodes(&row, 2, 0).unwrap() * 2;
+    let bytes = onlyalpha_json::compact_len(&row) * 2 + 1;
+    let total = onlyalpha_json::compact_len(&original);
+    assert_eq!(
+        checked_nodes(&empty, 0, nodes),
+        checked_nodes(&original, 0, 0)
+    );
+    for limit in [total - 1, total] {
+        assert_eq!(
+            bounded_with_prefix(&empty, limit, nodes, bytes),
+            bounded(&original, limit)
+        );
+    }
+    assert_eq!(checked_nodes(&empty, 0, 1_999_998).unwrap(), 2_000_000);
+    assert!(checked_nodes(&empty, 0, 1_999_999).is_err());
+    let mut nested = Value::Null;
+    for _ in 0..46 {
+        nested = Value::Array(vec![nested]);
+    }
+    assert!(checked_nodes(&nested, 2, 0).is_ok());
+    assert!(checked_nodes(&Value::Array(vec![nested]), 2, 0).is_err());
 }

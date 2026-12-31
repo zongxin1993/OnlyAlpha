@@ -17,6 +17,8 @@ pub(crate) struct CachedCheckpoint {
     pub(crate) bytes: Vec<u8>,
     pub(crate) fingerprint: String,
     pub(crate) record: Arc<Value>,
+    // 只保存从这份不可变日志重放成功的账户成交关系，绝不缓存标记或估值结果。
+    pub(crate) valuation_trades: OnceLock<Value>,
 }
 #[derive(Clone, Debug)]
 pub struct Manager {

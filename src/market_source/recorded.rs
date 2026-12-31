@@ -22,7 +22,7 @@ fn field<'a>(record: &'a Value, name: &str) -> Result<&'a str> {
         .ok_or(Error::Invalid)
 }
 
-fn proof(error: SourceProofError) -> Error {
+pub(super) fn proof(error: SourceProofError) -> Error {
     match error {
         SourceProofError::MissingEvidence => Error::MissingEvidence,
         SourceProofError::Mismatch => Error::Corrupt,
@@ -415,7 +415,13 @@ impl RecordedSelection {
         spot_namespace: Option<&str>,
         minute: bool,
     ) -> Result<RecordedBars> {
+        use crate::worker::minute::market_memory::{BAR_WINDOW, reserve, slots_and_text};
         let mut pages = minute.then(crate::worker::minute::pages::Builder::default);
+        // USD-M 先分日读成交柱，随后才载入参考序列。物理校验、日窗口和封页暂存同时存在。
+        let mut market = (minute && spot_namespace.is_none())
+            .then(|| reserve(super::MAX_PHYSICAL_BYTES + 2 * BAR_WINDOW, 0))
+            .transpose()
+            .map_err(|_| Error::InputBudgetExceeded)?;
         let mut simulation = Value::Null;
         let clickhouse = ClickHouseSettings::from_env().map_err(Error::Configuration)?;
         let mut bars = Vec::new();
@@ -433,6 +439,17 @@ impl RecordedSelection {
                 .start_index
                 .checked_add(selected.count)
                 .ok_or(Error::Corrupt)?;
+            let _extra = market
+                .as_ref()
+                .map(|pool| {
+                    let windows = selected.count.div_ceil(1440).saturating_sub(1);
+                    let bytes = windows
+                        .checked_mul(BAR_WINDOW)
+                        .ok_or(Error::InputBudgetExceeded)?;
+                    pool.reserve_workspace(bytes)
+                        .map_err(|_| Error::InputBudgetExceeded)
+                })
+                .transpose()?;
             let frozen = super::read_catalog(cut, &clickhouse, Some(selected.start_index..end))
                 .await
                 .map_err(proof)?;
@@ -454,8 +471,24 @@ impl RecordedSelection {
                 .map_err(|_| Error::InputBudgetExceeded)?;
             if let Some(pages) = &mut pages {
                 // 跨修订共用同一个分页器。旧修订的类型化柱随消费释放。
+                let first = pages.sealed_pages().len();
                 for bar in frozen.bars {
                     pages.push(bar.to_record());
+                }
+                if let Some(pool) = &mut market {
+                    let bytes = pages.sealed_pages()[first..]
+                        .iter()
+                        .map(slots_and_text)
+                        .chain(
+                            frozen
+                                .fact_ids
+                                .iter()
+                                .map(|id| id.capacity() + size_of::<String>()),
+                        )
+                        .try_fold(0usize, usize::checked_add)
+                        .ok_or(Error::InputBudgetExceeded)?;
+                    pool.grow_candidate(bytes)
+                        .map_err(|_| Error::InputBudgetExceeded)?;
                 }
             } else {
                 bars.try_reserve(selected.count)

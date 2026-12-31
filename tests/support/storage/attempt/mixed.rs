@@ -163,7 +163,7 @@ impl Job {
             assert_eq!(original["specification"], spec);
             assert_eq!(
                 original["frozen_binding"]["market"]["source_revision"],
-                request["source_revision_fingerprint"]
+                crate::research_novelty::single_source(request)["source_revision_fingerprint"]
             );
             expected_input(original, request).await
         };
@@ -226,9 +226,10 @@ impl Job {
 // 在 Worker 启动之前从绑定的物化结果独立重开每一根价格，防止只对上标识却错发内容。
 async fn expected_input(frozen: &Value, request: &Value) -> Value {
     let spec = &frozen["specification"];
+    let source = crate::research_novelty::single_source(request);
     let input = DatasetInput {
-        scope: &request["source_scope"],
-        source_revision_fingerprint: request["source_revision_fingerprint"].as_str().unwrap(),
+        scope: &source["source_scope"],
+        source_revision_fingerprint: source["source_revision_fingerprint"].as_str().unwrap(),
         observations_start_ns: request["observations_start_ns"].as_i64().unwrap(),
         observations_end_ns: request["observations_end_ns"].as_i64().unwrap(),
         warmup_rows: frozen["warmup_rows"].as_u64().unwrap().try_into().unwrap(),

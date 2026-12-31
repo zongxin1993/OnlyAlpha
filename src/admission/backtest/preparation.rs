@@ -218,7 +218,7 @@ pub(super) fn selection(input: &Value, body: &Value) -> Result<Value> {
     Ok(source)
 }
 
-pub(super) fn check_selection(input: &Value, source: &Value) -> Result<()> {
+pub(crate) fn check_selection(input: &Value, source: &Value) -> Result<()> {
     let mut expected = input["source"].clone();
     if input["schema_version"] == 2 {
         expected["kind"] = "RECORDED_REVISION".into();
@@ -448,15 +448,11 @@ impl Material {
                 &service.writer,
                 source,
                 memory,
+                &bars,
             )
             .await?;
             dataset["reference_seals"] = data.seals;
-            Value::Object(
-                data.series
-                    .into_iter()
-                    .map(|(key, rows)| (key.to_owned(), Value::Array(rows)))
-                    .collect(),
-            )
+            data.pages
         } else {
             json!({})
         };
@@ -492,7 +488,11 @@ impl Material {
         }
         let image = pin(&callback["executable_sha256"])?.to_owned();
         let (request, objects) = tokio::task::spawn_blocking(move || {
-            request["binding"] = spot::prepare(&request, objects.clone(), &image)?;
+            request["binding"] =
+                spot::prepare(&request, objects.clone(), &image).map_err(|e| match e {
+                    crate::runtime_generation::Error::Limit => Error::InputBudgetExceeded,
+                    other => Error::from(other),
+                })?;
             Ok::<_, Error>((request, objects))
         })
         .await

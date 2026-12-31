@@ -36,6 +36,100 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 研究按原准备 ID 查回冻结状态，按创建命令 ID 查回原回执。观察窗为 UTC 纳秒左闭右开。报告请求固定 Run、发布指纹和成员名，`content` 保留该成员经核验的原始 JSON 文本。现货和 USD-M 线性永续回测统计按同一发布的尝试和完整账务复核，金额以定点字符串交付。可空字段显式传 null。提交与恢复步骤见[回测客户端](../cli.md#回测客户端)。
 
+### 私有因子操作
+
+下表各路径均使用 POST，位于 `/v1/factors/`。所有者使用独立的 `factor_owner` HTTP 凭据。提案服务使用 `factor_proposer`，可单独启用 MCP。普通 `observe`、`operate` 凭据无权调用。配置见[本机 HTTP](../cli.md#本机-http-与契约导出)。正文不能指定调用者、所有者或明文令牌。
+
+| 路径 | 凭据 | 操作与查回 |
+| --- | --- | --- |
+| `grants`、`grants/revoke` | 所有者 | 授予指定服务有期限和额度的提案权，或按授权 ID 撤销 |
+| `grants/lookup` | 所有者 | 传原命令 ID 和对应的 `action`（`GRANT` 或 `REVOKE`），查回授权指纹及当前撤销状态 |
+| `proposals/bases` | 提案服务 | MCP `read_factor_bases`，按 `session_id` 读因子 ID 与四项编辑基线 |
+| `proposals` | 提案服务 | MCP `stage_factor_proposal`，传原事件、候选和四项基线，返回登记命令与提案指纹 |
+| `proposals/lookup` | 提案服务 | MCP `observe_factor_proposal`，按本授权的登记命令查回原指纹 |
+| `proposals/review` | 所有者 | 按原登记命令复核原文、规范表达式、输入、事件与基线 |
+| `confirmations`、`confirmations/lookup` | 所有者 | 按提案指纹确认草稿。查回只传原确认命令 ID |
+| `publications`、`publications/lookup` | 所有者 | 发布须绑定原确认命令、因子 ID 和提案、草稿、展示指纹。查回同时传原发布和原确认命令 ID |
+
+部署方在业务报文外安全分发 `oa-proposal-v1.<授权 UUID v4>.<32 个随机字节的小写十六进制>`。部署配置与授权请求中的摘要均取完整令牌文本的 SHA-256。所有者在授权请求中指定 `service_subject`、`credential_sha256`、`proposal_limit`（1 至 100）和未来的 `expires_at_unix_ms`（十进制字符串）。服务只能使用与其服务名和摘要一致的有效授权。提案登记与撤销按授权串行，基线和提案查回在交付前重新检查当前授权。撤销或到期阻止服务后续使用，已登记的提案仍可由本人复核。
+
+每次写入使用独立的 `command_id`。响应丢失时按原命令查回，拒绝或缺证不能推断写入失败。确认和发布是两次人工决定，均不构建、执行研究或授予交易资格。基线和续版规则见[私有因子](../private-factor-authoring.md#在已发布因子上继续修订)。
+
+### 研究发布的只读分析
+
+HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含本人研究的 `run_id` 和 `publication_fingerprint`。每一份都须核对当前来源授权、同一成功尝试及全部四件原件，交付前再次查证。失权、缺证、读取失败或指纹不符时整次失败，不能省略某项后继续对照。
+
+| HTTP POST | MCP 工具 | 请求和结果 |
+| --- | --- | --- |
+| `/v1/research/analysis` | `research_analysis` | 直接传单项引用。`TIME_SERIES_SIGNAL_ANALYSIS_V1` 返回 `publication`、开发段确定的 `boundaries` 和分段的 `samples` |
+| `/v1/research/correlations` | `research_correlations` | `runs` 包含 2 至 8 项，Run 不重复。`TIME_SERIES_FACTOR_CORRELATIONS_V1` 按请求顺序返回 `publications`，在 `pairs` 中每两项对照一次，最多 28 对 |
+| `/v1/research/decay` | `research_decay` | `runs` 含 2 至 8 份不同周期的研究。`TIME_SERIES_HORIZON_DECAY_V1` 返回最短周期的 `baseline_run_id` 和按周期升序的 `horizons` |
+| `/v1/research/compare` | `compare_research` | `left`、`right` 各一个引用，Run 不重复。`TIME_SERIES_RESEARCH_COMPARISON_V1` 返回两份报告、有效参数、差异项与可比性 |
+
+发布摘要标明因子、修订、参数与计算图指纹、标的、原行情窗口、预热行数及标签跨度。每对用 `left_run_id` 和 `right_run_id` 标识。标的、原窗口或有序来源修订与逐段范围不同，`input_differences` 依次列出适用的 `instrument_id`、`window`、`sources`，该对 `samples` 为空。可比时差异清单为空，按[单标的研究分析](../research.md#单标的研究分析)返回两段结果。时间、计数与精确数值为十进制字符串。分析不返回原始信号、标签或凭据，不产生新发布或准入资格。
+
+多周期对照重复周期时拒绝请求，信号、定义或样本不匹配时返回冲突。版本对照保留两份完整摘要。两侧有效参数以规范 JSON 字符串交付，`changed_parameters` 列出变化、增加或删除的参数名。`definition_differences` 标明因子、修订、参数和图的变化。输入条件不一致时 `comparable=false`，`input_differences` 列出原因。两种查询的分段统计、可空值与 `change` 口径见[多周期与版本对照](../research.md#多周期与版本对照)。
+
+### 组合查询与衔接
+
+沿用研究发布逐项授权与原件复核。两项只读查询都需要 `components`，其中包含 2 至 8 个不同 Run 的引用。每项在 `run_id` 和 `publication_fingerprint` 外增加以下字段。
+
+- `alias` 在本组合中唯一，区分大小写。首字符为 ASCII 字母或下划线，后续还可用数字，总长最多 32 个字符。
+- `weight` 为规范十进制字符串，最多 18 位小数。正数省略正号，禁止尾零、指数与零权重。全部绝对值之和必须精确等于 1。
+
+`POST /v1/research/blend` 或 MCP `research_blend` 返回 `method=TIME_SERIES_FACTOR_BLEND_V1`、`configuration_fingerprint`、组合报告 `combination` 和按别名升序排列的 `components`。每项含别名、权重、发布摘要 `publication` 及同样本分析 `analysis`。指纹为有序数组 `[method, entries]` 的规范 JSON 字节的 SHA-256，`entries` 为返回的成员逐项去除 `analysis`。仅改变请求顺序不改变指纹。标的、窗口、有序来源或预测周期不同或分段无交集时返回冲突。数值含义见[多因子组合与同样本对照](../research.md#多因子组合与同样本对照)。
+
+`POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend` 还需 `configuration_fingerprint`、`strategy_id` 和 `strategy_revision_fingerprint`。原配置与复算指纹不同则返回冲突。核对本人策略原修订后，`differences` 列出适用的 `market`（市场或标的不符）、`entry_point`（定时入口）、`configuration`（与策略冻结的组合不同）、`aliases`（别名集合不同）、`weights`（方向或数值不同）、`bindings`（因子、参数或图不符）。入口与别名一致时，`comparisons` 列出逐项核对结果。仅全部匹配时 `all_matched=true`，`handoff` 含原策略 ID、修订指纹和按别名固定的研究引用 `research`，否则为 null。检查不授予回测来源权限，不提交准备或执行命令，不替代回测后的逐分钟联合复核。
+
+### 保存与查询组合版本
+
+下表各接口均使用 POST，路径相对于 `/v1/research/blends/`。只处理当前主体的组合。保存前以原研究复算组合，读取时按当前凭据逐项复核原来源和发布。任一项缺证或无权访问，整次拒绝。
+
+| 路径 | MCP 工具 | 权限 | 请求字段 |
+| --- | --- | --- | --- |
+| `save` | `save_research_blend` | `operate` | `command_id`、`blend_id`、`expected_revision_fingerprint`、`configuration_fingerprint`、原请求的 `components` |
+| `observe` | `observe_research_blend` | `observe` | 原保存的 `command_id` |
+| `inspect` | `inspect_research_blend` | `observe` | `blend_id`、`revision_fingerprint` |
+| `history` | `research_blend_history` | `observe` | `blend_id`、`limit`、`cursor` |
+
+组合 ID 形如 `private.blend.trend_1`，总长不超过 512 字节。前缀后的首字符为小写英文字母，各段由小写英文字母和数字组成，可用点、下划线或短横线分隔。首版父指纹显式传 null，续存时传当前最新修订指纹。原命令与原意图可重复查证，父版过时或同命令意图变化时拒绝。回执未知时先查原命令。
+
+前三项返回同一版本结构，含命令、组合 ID、修订与父修订指纹、原配置指纹、市场、标的和按别名排序的权重与研究发布摘要。历史按父链从新到旧返回 `items`，每页 1 至 32 项。首次 `cursor` 为 null，后续传回 `next_cursor`。游标绑定空间、主体、来源权限、组合 ID、页长、最新修订和末项，版本追加或可见范围变化后从首页重新查询。
+
+### 研究历史
+
+`POST /v1/research/history` 与 MCP `research_history` 只列本人当前获准的时序研究。逐项核验原命令、冻结绑定、来源和当前尝试，返回 Run 快照及已有发布指纹，不读取报告成员。只保留输入且没有完整统计计划的旧回执仍按原命令查证。各项还含因子 ID、修订和有效参数指纹、标的、去预热后的观察窗、预测周期及入队时间。
+
+按入队时间降序、Run ID 降序分页。每页 1 至 32 项。因子、修订、标的、状态采用精确筛选，UTC 纳秒窗口与观察窗按左闭右开区间相交。未筛选的字段显式传 null。游标绑定主体、空间、查询类型、过滤条件、页长和全部可见匹配项。匹配集或尝试发生变化时旧游标失效。[请求示例](../cli.md#查找研究历史和比较结果)。
+
+### 目录授权
+
+[只读目录](../cli.md#查询授权目录)由 HTTP v1 与 MCP 共用。每页按当前认证身份重新核验，部署管道没有这项查询权限。游标绑定存储空间、主体、操作、用途、页长、可见修订集合及上一页末项。可见集合改变或锚点消失后，原游标返回 `CONFLICT`，不续接旧页。空页只表示该范围内没有可列出的修订。授权核验、封存复核或发布复核失败时不得把错误转成空页。
+
+- `RESEARCH` 只列当前凭据 `research_sources` 指定且已封存的 Bar 修订。同一主体的其他凭据不会扩大此范围。范围保留冻结的 Bar 构造身份和十进制 UTC 纳秒。
+- `BACKTEST` 只列当前主体按原接入、修订、来源、环境和标的获准使用的录制分钟行情。按最新授权决定筛选，并在返回前重新核验原采集和封存。USD-M 永续同时要求成交柱、标记价、指数价和资金费四个来源均获授权并已封存。现货短段可组合，整体窗口仍在准备时校验。
+- `POST /v1/market-data/bars` 和 MCP `read_market_bars` 按[目录所选用途与修订](../cli.md#分页查看封存行情)读取已收盘的 K 线。游标绑定语义库、主体、用途、原目录项、页长和偏移量。取数前和返回前核对该修订的当前权限，回测永续包含三类参考授权。每页复核整份封存与物理事实，页外缺柱、重复或错位也拒绝。只返回所选页的业务字段和事实 ID，不开放原始报文或安装文档。
+- 因子与策略只列当前主体发布的不可变修订。逐项核对原发布记录及策略引用的因子，保留同一因子版本在不同别名上的绑定。目录不返回草稿、源码、安装配置或行情原件。列出修订不代表已取得 READY 证书、当前安装可用或获准启动任务。后续请求仍需独立通过原准入检查。
+- `POST /v1/catalog/blends` 与 MCP `list_research_blends` 仅接受 `limit` 和 `cursor`。按组合 ID 升序列每个组合的最新修订。逐成员核对原研究受理、冻结输入、发布和当前来源权限，再按原版本查询规则复核本页。最新修订有成员失权时隐藏整个组合，不退回旧版。完整版本链仍使用 `research_blend_history`。
+
+### 运行环境发现
+
+`POST /v1/catalog/runtime` 与 MCP `discover_runtime` 仅返回 `runtime_generation_fingerprint` 和 `release_manifest_fingerprint`。按当前安装和激活记录复核可用代际。`purpose=RESEARCH` 只接受用途，清单字段为 null。`purpose=BACKTEST` 必须同时指定 `market` 与 `profile`，现货可选下一开盘或分钟模型，USD-M 仅支持永续分钟模型。指定代际和模型必须恰有一份可核验的已签发清单。映像不匹配、排空、缺证或多份候选时拒绝交付。发现不保留执行资源，后续准备仍复查当时的代际、清单和业务准入。
+
+### 因子详情与研究范围
+
+`POST /v1/factors/inspect` 与 MCP `inspect_factor` 属于只读操作。按当前主体、因子 ID 和精确修订重开原确认发布，返回目录项、父修订及[参数预检](../cli.md#预检因子参数)。参数声明和有效参数以精确 JSON 文本交付。`certification_supported` 复用当前构建器的认证用例选择规则。READY 状态由 `validate_factor` 独立查证。不返回源码、表达式或草稿，不构建程序，不确认或发布版本。
+
+研究准备、按原请求查回、签发查重和受理共用 `Research`。行情由非空的 `sources` 数组指定，每项只含原修订指纹和精确范围。禁止在顶层传旧版单段字段。访问请求、回执和 Run 时按凭据逐段核对研究授权，取消也检查全部原修订。跨日观察、参数预热和抽样限制见[连续多段研究](../research-factor-input-preparation.md#连续多段研究)。
+
+### 策略详情与研究对照
+
+`POST /v1/strategies/inspect` 与 MCP `inspect_strategy` 按本人 `strategy_id` 和 `strategy_revision_fingerprint` 查指定发布。核对原保存、发布和父修订链，按别名重新绑定原因子。返回父修订指纹（首版为 null）、入口、定义指纹和 `factors`。每项列出别名、因子 ID 与修订、精确有效参数 JSON 文本、参数指纹、计算图指纹、表达式摘要和预热行数。相同修订在不同别名上分别计算。权重组合策略还返回 `blend`，含 `blend_id`、`blend_revision_fingerprint`、`configuration_fingerprint` 和按别名列出的十进制字符串 `weights`。
+
+`POST /v1/strategies/compare-research` 与 MCP `compare_strategy_research` 在相同策略选择上增加 `research` 数组。每个别名恰好对应一个 `alias`、`run_id`、`publication_fingerprint` 组成的对象，顺序不限。按当前主体和凭据核对每份研究的全部行情来源、指定 Run 的成功发布、原冻结绑定和完整成员。缺项、重复别名、无权访问、错发布或缺证时整次拒绝，不交付部分结论。
+
+对证据完整的请求，返回原策略 ID、修订和 `comparisons`。每项回显别名与研究引用，`same_factor` 比较原因子发布身份（含修订及确认、发布命令），`same_parameters` 比较有效参数指纹，`same_graph` 比较计算图指纹。仅全部别名的三项均为真时 `all_matched` 为真。两个接口均使用 `observe` 权限。匹配范围不含研究市场、时间窗、样本表现或策略交易规则。[手工准备](../manual-backtest-strategy-validation.md#策略与因子)仍需独立授权和验证。
+
 ## 双市场分钟回测和研究
 
 读取分钟回测的 `causal_evidence` 成员时，按[分钟因果证据 V2](../backtest_result.md#分钟回测结果与持有基准)解码 `body.input.bars` 和 `body.evidence.observations`。页内行的顺序和身份与原始时间轴一一对应。HTTP 和 MCP 的结果成员名称、授权和发布边界保持不变。
@@ -50,7 +144,7 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 调用 `POST /v1/factors/validate` 核对精确参数的 READY 证书时，响应中的 `factor_revision_fingerprint` 和 `expression_sha256` 对应策略输入的修订和表达式绑定。对同一 SMA 修订，分别传入 `{"period":{"integer":"5"}}` 和 `{"period":{"integer":"20"}}` 作为 `parameters`，使用各自返回的绑定摘要。只读查询不会构建或发布因子。
 
-分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略或[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
+分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略、[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)或[分钟权重组合](../manual-backtest-strategy-validation.md#分钟权重组合)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
 
 准备时明确选择市场和 profile，按[原准备](../manual-backtest-strategy-validation.md#双市场分钟模型)核对标的、策略修订、行情、规则、模拟配置、发布清单和 Runtime Generation。现货有两种撮合语义，不能仅凭市场或标的猜测 profile。未接入的能力明确拒绝，禁止退回下一开盘模型。
 
@@ -65,6 +159,39 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt、发布指纹、冻结版本、市场、标的、样本范围和报告币种。按已确认成交逐笔计数，单独核对期初和期末现金、权益、净收益、最大回撤及分币种费用。现金余额不能替代权益，闭仓周期数不能替代成交笔数。收益和回撤沿用[账户与执行口径](../adr/0156-financial-performance-analytics.md)。金融数值按所属精度传十进制字符串。
 
 现货的资金费和保证金明确标为不适用。永续的资金费按完整结算槽、截点仓位和入账事实核对，保证金来自原账户与风险记录。已证零保留为零，缺少适用项的必要证据须报告缺证，不能用零、空值或不适用补齐。[持有基准](../backtest_result.md#分钟回测结果与持有基准)单列为分析估算，不能计入策略的成交、账户或账本。客户端不得用行情或本地账户快照自行补算。
+
+### 回测详情、成交、资金曲线与版本对比
+
+以下各项是 HTTP v1 与 MCP 共用的 `observe` 查询。每次读取都核对当前主体与原来源授权。历史列表返回作业状态和已有发布引用；读取发布内容还要核对原发布和获胜尝试，并独立复核四份成员。发布引用由 `run_id` 和 `publication_fingerprint` 组成。查询不提交作业，不返回原始证据、策略源码或安装文档。原统计与 CLI 用法不变。
+
+| HTTP POST | MCP | 请求与结果 |
+| --- | --- | --- |
+| `/v1/backtests/history` | `backtest_history` | 传筛选条件与分页字段。逐项返回本人有权查看的 Run 状态、排队时间、冻结策略版本、市场、执行模型、标的和样本窗口 |
+| `/v1/backtests/details` | `backtest_details` | 传发布引用。返回原统计、执行模型、运行代际指纹、冻结策略修订、父修订、定义指纹、入口、交易参数，以及各别名绑定的因子修订、有效参数和摘要 |
+| `/v1/backtests/trades` | `backtest_trades` | 发布引用加分页字段。按原记账顺序返回每笔成交，含执行序号与事务、成交和订单 ID、方向、数量、价格、流动性角色、成交时间、入账时间及分币种手续费 |
+| `/v1/backtests/curve` | `backtest_curve` | 发布引用加分页字段。按收盘时间返回权益、历史最高权益、回撤、账户序号和对应的执行前缀 |
+| `/v1/backtests/compare` | `compare_backtests` | `left`、`right` 各传一个发布引用。两侧均通过核验后返回两份详情、策略版本是否相同、交易参数和因子绑定的变化，以及输入差异和可比时的结果差额 |
+| `/v1/backtests/analysis` | `backtest_analysis` | 发布引用加分页字段。返回原统计、全部闭仓周期的交易分析、未平仓信息和当页闭仓明细 |
+| `/v1/backtests/positions` | `backtest_positions` | 发布引用加分页字段。按实际入账顺序返回成交、变动前后数量、带符号变动量和持仓周期序号 |
+| `/v1/backtests/daily` | `backtest_daily` | 发布引用加分页字段。返回原统计、基准类型、全窗汇总和按 UTC 交易日分页的收益与基准对照 |
+| `/v1/backtests/research` | `backtest_research` | 发布引用加分页字段及 `research` 数组。逐别名核对研究和回测，列出样本统计及当页逐柱信号、订单和成交 |
+| `/v1/backtests/comparison` | `backtest_comparison` | `runs` 按顺序传入 2 至 8 个不同 Run 的发布引用，加分页字段。返回各策略详情、完整窗口风险指标和当页逐时刻收盘曲线 |
+
+历史查询的 `limit` 为 1 至 32。显式传入 `strategy_id`、`strategy_revision_fingerprint`、`market`、`state`、`start_ns` 和 `end_ns`，未筛选的字段填 null。各条件同时生效。市场取 `BINANCE_SPOT` 或 `BINANCE_USDM`，状态取 `QUEUED`、`RUNNING`、`CANCEL_REQUESTED`、`COMPLETED`、`FAILED` 或 `CANCELLED`。时间按非负 UTC 纳秒字符串传入，单端可空。筛选与指定左闭右开区间相交的样本，按排队时间、Run ID 依次降序返回。首次 `cursor` 为 null，后续只传回上页的 `next_cursor`。主体、筛选、页长或匹配的可见记录发生变化时，旧游标冲突，应从首页重新查询。历史查询不删除、不重跑，未取得发布指纹时仍可查看当前状态。
+
+结果分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一有序发布引用、查询和页长返回的 `next_cursor`。当 `next_cursor` 为 null 时已读完。游标不授予权限。成交和资金曲线响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。无成交返回空数组。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。
+
+持仓和逐日报告都带原 `statistics`。持仓从第一轮开始编号，部分平仓沿用原编号。逐日报告的 `summary` 始终覆盖原样本，`items` 只列当页各日。首尾非完整交易日标记 `partial_day`。估值缺失时，相关日的基准权益及依赖它的收益率和超额收益返回 null。详见[持仓与日收益](../backtest_result.md#查询成交和收盘权益)。
+
+联合查询的 `research` 与[策略详情与研究对照](#策略详情与研究对照)使用同样的发布引用清单。每个冻结别名必须恰好对应一项，每份研究和回测均须通过本人权限与发布复核。任一引用失权、未发布或缺证均不返回部分结果。`comparisons` 按别名列出因子版本、有效参数、计算图、标的、原始窗口和逐段行情修订的核对结果，并区分开发样本及样本外统计。相关系数不可用时保留原状态，数值为 null。
+
+`all_matched` 表示上述六项对所有别名都一致。每行以回测收盘时刻为准。仅匹配的别名按同一时刻对照研究特征和回测值，分别返回 `research_value`、`backtest_value`、`same_value`。两侧均为空时不作数值判断，只有一侧为空时标为不等。未匹配的别名保留回测值，研究值和比较结果为 null。订单和成交只按回测原件关联，不按时间相近推断归因。该查询不返回研究标签，不评价因子贡献，也不改变回测准入。
+
+交易分析按闭仓顺序分页，`closed_count` 是全部已闭仓周期数。`statistics` 和汇总数值在每页保持一致。多策略对比的 `series` 和每行 `points` 均按请求顺序排列，每项 `input_differences` 相对首个 Run。任一项输入有差异时 `same_inputs` 为 false。`total` 是收盘时间并集的大小，窗口外留 null。两种查询的 `offset` 均从零起算。任一引用不可读时整次请求失败。统计口径见[回测结果](../backtest_result.md#查询成交和收盘权益)。
+
+对照使用相同的市场、标的、币种、起止时间、柱数、行情修订、原始数据集、执行模型、运行代际、发布清单及初始现金和权益作为可比条件。分钟数据集还绑定原市场规则和永续参考行情。策略修订、交易参数和因子绑定是待比较项。变化的参数名及因子别名按名称排序，包含增加、移除和修改。不同 Run 或发布指纹本身不影响可比性。
+
+任一条件不同，`same_inputs` 为 false，`input_differences` 列出变化项（`dataset` 指原始数据集），`differences` 为 null。输入一致时按右侧减左侧返回期末权益、净收益、最大回撤、成交笔数、分币种费用和永续资金费的精确差额。现货资金费差额为 null。原件缺失、授权失效或身份不符时不返回单侧结果。对比不排名、不调参、不启动新回测。
 
 ## 编解码与一致性
 

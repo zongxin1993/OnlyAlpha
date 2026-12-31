@@ -127,19 +127,10 @@ fn verify_research_snapshot(market: &Value, spec: &Value) -> Result<()> {
     let expected = &spec["dataset_snapshot_fingerprint"];
     let manifest = &market["manifest"];
     let lineage = &market["lineage"];
-    let revision = crate::admission::research_source_revision(manifest, lineage)
-        .map_err(|_| Error::Integrity)?;
-    let seal = &manifest["provenance"][0]["source_metadata"]["sealed_input"]["evidence"]["seal"];
-    let seal_hash = seal["seal_id"]
-        .as_str()
-        .and_then(|id| id.strip_prefix("seal:"))
-        .filter(|value| onlyalpha_wasm_host::is_valid_sha256_hex(value))
-        .ok_or(Error::Integrity)?;
+    crate::admission::verify_research_market(market).map_err(|_| Error::Integrity)?;
     valid(
         market["dataset_snapshot"] == *expected
             && lineage["dataset_snapshot_fingerprint"] == *expected
-            && market["source_revision"] == revision
-            && market["seals"] == json!([seal_hash])
             && market["rows"] == manifest["row_count"]
             && market["content"] == manifest["content_fingerprint"],
     )?;
@@ -702,15 +693,16 @@ mod tests {
             let id = format!("market-data-revision:{revision}");
             let evidence = &mut changed["manifest"]["provenance"][0]["source_metadata"]["sealed_input"]
                 ["evidence"];
-            evidence["revision"] = json!({"revision_id":id,"fingerprint":revision});
+            evidence["revision"]["revision_id"] = json!(id);
+            evidence["revision"]["fingerprint"] = json!(revision);
             evidence["seal"] = json!({"revision_id":id,"revision_fingerprint":revision,"seal_id":format!("seal:{seal}")});
             changed["source_revision"] = json!(revision);
             changed["seals"] = json!([seal]);
-            changed["lineage"]["market_data_revision_bindings"][0] =
-                json!({"revision_id":id,"revision_fingerprint":revision});
+            let binding = &mut changed["lineage"]["market_data_revision_bindings"][0];
+            binding["revision_id"] = json!(id);
+            binding["revision_fingerprint"] = json!(revision);
             changed["manifest"]["construction_fingerprint"] = json!(construction(&revision, &seal));
-            crate::admission::research_source_revision(&changed["manifest"], &changed["lineage"])
-                .unwrap();
+            crate::admission::verify_research_market(&changed).unwrap();
             assert!(matches!(
                 verify_research_snapshot(&changed, &spec),
                 Err(Error::Integrity)

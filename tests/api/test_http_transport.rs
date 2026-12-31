@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 19);
+    assert_eq!(paths.len(), 60);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -94,6 +94,1323 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         "/v1/backtests/{run_id}/publications/{fingerprint}/statistics",
     ] {
         assert!(paths.contains_key(path), "{path}");
+    }
+    for (path, operation, input, output) in [
+        (
+            "/v1/market-data/bars",
+            "read_market_bars",
+            "MarketBarsQuery",
+            "MarketBarsPage",
+        ),
+        (
+            "/v1/factors/grants",
+            "grant_factor_proposals",
+            "FactorGrantRequest",
+            "FactorGrantReceipt",
+        ),
+        (
+            "/v1/factors/grants/revoke",
+            "revoke_factor_grant",
+            "FactorRevocation",
+            "FactorRevocationReceipt",
+        ),
+        (
+            "/v1/factors/grants/lookup",
+            "observe_factor_grant",
+            "FactorGrantLookup",
+            "FactorGrantState",
+        ),
+        (
+            "/v1/factors/proposals",
+            "stage_factor_proposal",
+            "StageProposal",
+            "ProposalReceipt",
+        ),
+        (
+            "/v1/factors/proposals/lookup",
+            "observe_factor_proposal",
+            "FactorCommand",
+            "ProposalReceipt",
+        ),
+        (
+            "/v1/factors/proposals/bases",
+            "read_factor_bases",
+            "EditSession",
+            "FactorEditBases",
+        ),
+        (
+            "/v1/factors/proposals/review",
+            "review_factor_proposal",
+            "FactorCommand",
+            "FactorProposalReview",
+        ),
+        (
+            "/v1/factors/confirmations",
+            "confirm_factor_proposal",
+            "ConfirmProposal",
+            "FactorConfirmation",
+        ),
+        (
+            "/v1/factors/confirmations/lookup",
+            "observe_factor_confirmation",
+            "FactorCommand",
+            "FactorConfirmation",
+        ),
+        (
+            "/v1/factors/publications",
+            "publish_factor",
+            "PublishFactor",
+            "FactorPublication",
+        ),
+        (
+            "/v1/factors/publications/lookup",
+            "observe_factor_publication",
+            "FactorPublicationLookup",
+            "FactorPublication",
+        ),
+        (
+            "/v1/catalog/runtime",
+            "discover_runtime",
+            "RuntimeQuery",
+            "RuntimeIdentity",
+        ),
+        (
+            "/v1/catalog/blends",
+            "list_research_blends",
+            "DirectoryQuery",
+            "ResearchBlendHistory",
+        ),
+        (
+            "/v1/catalog/market-data",
+            "list_market_data",
+            "MarketDirectoryQuery",
+            "MarketDirectory",
+        ),
+        (
+            "/v1/catalog/factors",
+            "list_factors",
+            "DirectoryQuery",
+            "FactorDirectory",
+        ),
+        (
+            "/v1/catalog/strategies",
+            "list_strategies",
+            "DirectoryQuery",
+            "StrategyDirectory",
+        ),
+        (
+            "/v1/factors/inspect",
+            "inspect_factor",
+            "InspectFactor",
+            "FactorInspection",
+        ),
+        (
+            "/v1/strategies/inspect",
+            "inspect_strategy",
+            "InspectStrategy",
+            "StrategyInspection",
+        ),
+        (
+            "/v1/strategies/compare-research",
+            "compare_strategy_research",
+            "CompareStrategyResearch",
+            "StrategyResearchComparison",
+        ),
+        (
+            "/v1/strategies/compare-blend",
+            "compare_strategy_blend",
+            "CompareStrategyBlend",
+            "StrategyBlendComparison",
+        ),
+        (
+            "/v1/research/preparations",
+            "prepare_research",
+            "Research",
+            "ResearchPrepared",
+        ),
+        (
+            "/v1/research/novelty",
+            "issue_novelty",
+            "Research",
+            "Novelty",
+        ),
+        (
+            "/v1/research/novelty/lookup",
+            "observe_novelty",
+            "Research",
+            "Novelty",
+        ),
+        ("/v1/research", "admit_research", "Research", "Receipt"),
+        (
+            "/v1/research/analysis",
+            "research_analysis",
+            "StudyPublication",
+            "ResearchAnalysis",
+        ),
+        (
+            "/v1/research/correlations",
+            "research_correlations",
+            "ResearchCorrelationsQuery",
+            "ResearchCorrelations",
+        ),
+        (
+            "/v1/research/decay",
+            "research_decay",
+            "ResearchDecayQuery",
+            "ResearchDecay",
+        ),
+        (
+            "/v1/research/blend",
+            "research_blend",
+            "ResearchBlendQuery",
+            "ResearchBlend",
+        ),
+        (
+            "/v1/research/blends/save",
+            "save_research_blend",
+            "SaveResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/observe",
+            "observe_research_blend",
+            "ObserveResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/inspect",
+            "inspect_research_blend",
+            "InspectResearchBlend",
+            "ResearchBlendRevision",
+        ),
+        (
+            "/v1/research/blends/history",
+            "research_blend_history",
+            "ResearchBlendHistoryQuery",
+            "ResearchBlendHistory",
+        ),
+        (
+            "/v1/research/compare",
+            "compare_research",
+            "CompareResearch",
+            "ResearchComparison",
+        ),
+        (
+            "/v1/research/history",
+            "research_history",
+            "ResearchHistoryQuery",
+            "ResearchHistory",
+        ),
+        (
+            "/v1/backtests/details",
+            "backtest_details",
+            "BacktestPublication",
+            "BacktestDetails",
+        ),
+        (
+            "/v1/backtests/trades",
+            "backtest_trades",
+            "BacktestTradesQuery",
+            "BacktestTrades",
+        ),
+        (
+            "/v1/backtests/curve",
+            "backtest_curve",
+            "BacktestCurveQuery",
+            "BacktestCurve",
+        ),
+        (
+            "/v1/backtests/compare",
+            "compare_backtests",
+            "CompareBacktests",
+            "BacktestComparison",
+        ),
+        (
+            "/v1/backtests/history",
+            "backtest_history",
+            "BacktestHistoryQuery",
+            "BacktestHistory",
+        ),
+        (
+            "/v1/backtests/analysis",
+            "backtest_analysis",
+            "BacktestAnalysisQuery",
+            "BacktestAnalysis",
+        ),
+        (
+            "/v1/backtests/comparison",
+            "backtest_comparison",
+            "BacktestComparisonQuery",
+            "BacktestComparisonPage",
+        ),
+        (
+            "/v1/backtests/positions",
+            "backtest_positions",
+            "BacktestPositionsQuery",
+            "BacktestPositions",
+        ),
+        (
+            "/v1/backtests/daily",
+            "backtest_daily",
+            "BacktestDailyQuery",
+            "BacktestDaily",
+        ),
+        (
+            "/v1/backtests/research",
+            "backtest_research",
+            "BacktestResearchQuery",
+            "BacktestResearch",
+        ),
+    ] {
+        let post = &paths[path]["post"];
+        assert_eq!(post["operationId"], operation);
+        assert_eq!(post["requestBody"]["required"], true);
+        assert_eq!(
+            post["requestBody"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{input}")
+        );
+        assert_eq!(
+            post["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            format!("#/components/schemas/{output}")
+        );
+    }
+    let fields = |name: &str, expected: &[&str]| {
+        let schema = &schemas[name];
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(schema["additionalProperties"], false, "{name}");
+        assert_eq!(
+            schema["properties"].as_object().unwrap().len(),
+            expected.len() + usize::from(name == "StrategyInspection"),
+            "{name}"
+        );
+        assert_eq!(required.len(), expected.len(), "{name}");
+        for &field in expected {
+            assert!(schema["properties"][field].is_object(), "{name}.{field}");
+            assert!(required.iter().any(|v| v == field), "{name}.{field}");
+        }
+    };
+    fields("DirectoryQuery", &["limit", "cursor"]);
+    fields("MarketDirectoryQuery", &["limit", "cursor", "purpose"]);
+    fields(
+        "MarketBarsQuery",
+        &["purpose", "revision_fingerprint", "limit", "cursor"],
+    );
+    fields(
+        "MarketBarsPage",
+        &[
+            "purpose",
+            "revision_fingerprint",
+            "instrument_id",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "MarketBar",
+        &[
+            "fact_id", "open_ns", "close_ns", "open", "high", "low", "close", "volume",
+        ],
+    );
+    assert_eq!(
+        schemas["MarketDirectoryQuery"]["properties"]["purpose"]["$ref"],
+        "#/components/schemas/MarketPurpose"
+    );
+    let choices = schemas["MarketPurpose"]["enum"].as_array().unwrap();
+    assert_eq!(choices.len(), 2);
+    for purpose in ["RESEARCH", "BACKTEST"] {
+        assert!(choices.iter().any(|v| v == purpose));
+    }
+    for name in ["MarketDirectory", "FactorDirectory", "StrategyDirectory"] {
+        fields(name, &["items", "next_cursor"]);
+    }
+    fields(
+        "InspectFactor",
+        &["factor_id", "factor_revision_fingerprint", "parameters"],
+    );
+    fields(
+        "FactorInspection",
+        &[
+            "factor",
+            "parent_revision_fingerprint",
+            "parameter_declarations_json",
+            "effective_parameters_json",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "warmup_rows",
+            "certification_supported",
+        ],
+    );
+    assert_eq!(
+        schemas["FactorInspection"]["properties"]["factor"]["$ref"],
+        "#/components/schemas/FactorDirectoryItem"
+    );
+    fields(
+        "InspectStrategy",
+        &["strategy_id", "strategy_revision_fingerprint"],
+    );
+    fields(
+        "StrategyInspection",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "parent_revision_fingerprint",
+            "entry_point",
+            "definition_fingerprint",
+            "factors",
+        ],
+    );
+    fields(
+        "StrategyFactorBinding",
+        &[
+            "alias",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "effective_parameters_json",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "expression_sha256",
+            "warmup_rows",
+        ],
+    );
+    fields(
+        "CompareStrategyResearch",
+        &["strategy_id", "strategy_revision_fingerprint", "research"],
+    );
+    fields(
+        "ResearchPublication",
+        &["alias", "run_id", "publication_fingerprint"],
+    );
+    fields("StudyPublication", &["run_id", "publication_fingerprint"]);
+    fields("ResearchCorrelationsQuery", &["runs"]);
+    fields("ResearchDecayQuery", &["runs"]);
+    assert_eq!(
+        schemas["StrategyInspection"]["properties"]["blend"]["$ref"],
+        "#/components/schemas/StrategyBlendBinding"
+    );
+    fields(
+        "StrategyBlendBinding",
+        &[
+            "blend_id",
+            "blend_revision_fingerprint",
+            "configuration_fingerprint",
+            "weights",
+        ],
+    );
+    fields(
+        "SaveResearchBlend",
+        &[
+            "command_id",
+            "blend_id",
+            "expected_revision_fingerprint",
+            "components",
+            "configuration_fingerprint",
+        ],
+    );
+    fields("ObserveResearchBlend", &["command_id"]);
+    fields(
+        "InspectResearchBlend",
+        &["blend_id", "revision_fingerprint"],
+    );
+    fields(
+        "ResearchBlendHistoryQuery",
+        &["blend_id", "limit", "cursor"],
+    );
+    fields("ResearchBlendHistory", &["items", "next_cursor"]);
+    fields(
+        "ResearchBlendRevision",
+        &[
+            "command_id",
+            "blend_id",
+            "revision_fingerprint",
+            "parent_revision_fingerprint",
+            "configuration_fingerprint",
+            "components",
+            "market",
+            "instrument_id",
+        ],
+    );
+    fields("SavedBlendComponent", &["alias", "weight", "publication"]);
+    fields("ResearchBlendQuery", &["components"]);
+    fields(
+        "CompareStrategyBlend",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "configuration_fingerprint",
+            "components",
+        ],
+    );
+    fields(
+        "BlendComponent",
+        &["alias", "weight", "run_id", "publication_fingerprint"],
+    );
+    let component = &schemas["BlendComponent"]["properties"];
+    assert_eq!(
+        component["alias"]["pattern"],
+        "^[a-zA-Z_][a-zA-Z0-9_]{0,31}$"
+    );
+    assert_eq!(component["weight"]["type"], "string");
+    assert_eq!(component["weight"]["pattern"], "^-?0[.][0-9]{0,17}[1-9]$");
+    fields(
+        "ResearchBlend",
+        &[
+            "method",
+            "configuration_fingerprint",
+            "combination",
+            "components",
+        ],
+    );
+    fields("BlendSeries", &["boundaries", "samples"]);
+    fields(
+        "BlendComponentAnalysis",
+        &["alias", "weight", "publication", "analysis"],
+    );
+    fields(
+        "StrategyBlendComparison",
+        &[
+            "configuration_fingerprint",
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "entry_point",
+            "all_matched",
+            "differences",
+            "comparisons",
+            "handoff",
+        ],
+    );
+    fields(
+        "BlendHandoff",
+        &["strategy_id", "strategy_revision_fingerprint", "research"],
+    );
+    fields("CompareResearch", &["left", "right"]);
+    fields(
+        "StudyInfo",
+        &[
+            "run_id",
+            "publication_fingerprint",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "graph_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "warmup_rows",
+            "horizon_bars",
+        ],
+    );
+    fields(
+        "ResearchAnalysis",
+        &["method", "publication", "boundaries", "samples"],
+    );
+    let mut sample_fields = vec![
+        "role",
+        "start_ns",
+        "end_ns",
+        "signal_count",
+        "missing_signals",
+        "boundary_exclusions",
+        "missing_targets",
+        "adjacent_pairs",
+        "transitions",
+        "autocorrelation",
+        "transition_rate",
+        "spread",
+        "buckets",
+    ];
+    fields("SignalSample", &sample_fields);
+    sample_fields.extend(["complete_pairs", "mean_return", "pearson", "spearman"]);
+    fields("BlendSample", &sample_fields);
+    fields(
+        "SignalBucket",
+        &["level", "signal_count", "complete_pairs", "mean_return"],
+    );
+    fields("PointView", &["status", "decimal_value"]);
+    fields("ResearchCorrelations", &["method", "publications", "pairs"]);
+    fields(
+        "StudyCorrelationPair",
+        &[
+            "left_run_id",
+            "right_run_id",
+            "input_differences",
+            "samples",
+        ],
+    );
+    fields(
+        "StudyCorrelationSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "common_rows",
+            "complete_pairs",
+            "pearson",
+            "spearman",
+        ],
+    );
+    fields("ResearchDecay", &["method", "baseline_run_id", "horizons"]);
+    fields(
+        "ResearchComparison",
+        &[
+            "method",
+            "left",
+            "right",
+            "left_effective_parameters_json",
+            "right_effective_parameters_json",
+            "changed_parameters",
+            "definition_differences",
+            "input_differences",
+            "comparable",
+        ],
+    );
+    fields(
+        "StudyOutcome",
+        &[
+            "publication",
+            "confidence_bps",
+            "expected_block_length",
+            "replicates",
+            "boundaries",
+            "samples",
+        ],
+    );
+    fields(
+        "OutcomeSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "complete_pairs",
+            "boundary_exclusions",
+            "mean_return",
+            "spread",
+            "buckets",
+            "pearson",
+            "spearman",
+            "change",
+        ],
+    );
+    fields(
+        "OutcomeChange",
+        &["pearson", "spearman", "mean_return", "spread"],
+    );
+    fields("StudyEstimate", &["point", "interval"]);
+    fields(
+        "StudyInterval",
+        &["status", "lower", "upper", "undefined_replicates"],
+    );
+    for (name, field, target) in [
+        ("CompareResearch", "left", "StudyPublication"),
+        ("CompareResearch", "right", "StudyPublication"),
+        ("ResearchComparison", "left", "StudyOutcome"),
+        ("ResearchComparison", "right", "StudyOutcome"),
+        ("StudyOutcome", "publication", "StudyInfo"),
+        ("OutcomeSample", "pearson", "StudyEstimate"),
+        ("OutcomeSample", "spearman", "StudyEstimate"),
+        ("StudyEstimate", "point", "PointView"),
+        ("StudyEstimate", "interval", "StudyInterval"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["$ref"],
+            format!("#/components/schemas/{target}")
+        );
+    }
+    for name in ["ResearchAnalysis", "StudyOutcome", "BlendSeries"] {
+        let boundaries = &schemas[name]["properties"]["boundaries"];
+        assert_eq!(boundaries["items"]["type"], "string");
+        assert_eq!(boundaries["maxItems"], 4);
+    }
+    for (name, field, min, max) in [
+        ("ResearchAnalysis", "samples", 2, 2),
+        ("SignalSample", "buckets", 5, 5),
+        ("BlendSeries", "samples", 2, 2),
+        ("BlendSample", "buckets", 5, 5),
+        ("ResearchCorrelations", "pairs", 1, 28),
+        ("StudyOutcome", "samples", 2, 2),
+        ("OutcomeSample", "buckets", 5, 5),
+    ] {
+        let items = &schemas[name]["properties"][field];
+        assert_eq!(items["minItems"], min);
+        assert_eq!(items["maxItems"], max);
+    }
+    fields(
+        "StrategyResearchComparison",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "all_matched",
+            "comparisons",
+        ],
+    );
+    fields(
+        "StrategyFactorComparison",
+        &[
+            "alias",
+            "run_id",
+            "publication_fingerprint",
+            "same_factor",
+            "same_parameters",
+            "same_graph",
+        ],
+    );
+    for (name, key, item) in [
+        ("StrategyInspection", "factors", "StrategyFactorBinding"),
+        ("CompareStrategyResearch", "research", "ResearchPublication"),
+        (
+            "StrategyResearchComparison",
+            "comparisons",
+            "StrategyFactorComparison",
+        ),
+    ] {
+        let array = &schemas[name]["properties"][key];
+        assert_eq!(array["type"], "array");
+        assert_eq!(
+            array["items"]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    let research = &schemas["CompareStrategyResearch"]["properties"]["research"];
+    assert_eq!(research["minItems"], 1);
+    assert_eq!(research["maxItems"], 8);
+    fields(
+        "Research",
+        &[
+            "command_id",
+            "preparation_command_id",
+            "factor_confirmation_command_id",
+            "factor_publication_command_id",
+            "parameters",
+            "sources",
+            "observations_start_ns",
+            "observations_end_ns",
+            "forecast_bars",
+            "sampling",
+            "runtime_generation_fingerprint",
+        ],
+    );
+    fields(
+        "ResearchSource",
+        &["source_revision_fingerprint", "source_scope"],
+    );
+    let sources = &schemas["Research"]["properties"]["sources"];
+    assert_eq!(sources["type"], "array");
+    assert_eq!(sources["minItems"], 1);
+    assert_eq!(
+        sources["items"]["$ref"],
+        "#/components/schemas/ResearchSource"
+    );
+    assert_eq!(
+        schemas["ResearchSource"]["properties"]["source_scope"]["$ref"],
+        "#/components/schemas/SourceScope"
+    );
+    for name in ["InspectFactor", "Research"] {
+        assert_eq!(
+            schemas[name]["properties"]["parameters"],
+            schemas["Factor"]["properties"]["parameters"]
+        );
+    }
+    fields(
+        "BacktestPublication",
+        &["run_id", "publication_fingerprint"],
+    );
+    fields("CompareBacktests", &["left", "right"]);
+    fields(
+        "BacktestDetails",
+        &[
+            "statistics",
+            "profile",
+            "runtime_generation_fingerprint",
+            "strategy",
+            "strategy_parameters",
+        ],
+    );
+    let detail = &schemas["BacktestDetails"]["properties"];
+    assert_eq!(
+        detail["statistics"]["$ref"],
+        "#/components/schemas/Statistics"
+    );
+    assert_eq!(
+        detail["strategy"]["$ref"],
+        "#/components/schemas/StrategyInspection"
+    );
+    assert_eq!(
+        detail["strategy_parameters"],
+        schemas["Factor"]["properties"]["parameters"]
+    );
+    for side in ["left", "right"] {
+        assert_eq!(
+            schemas["CompareBacktests"]["properties"][side]["$ref"],
+            "#/components/schemas/BacktestPublication"
+        );
+        assert_eq!(
+            schemas["BacktestComparison"]["properties"][side]["$ref"],
+            "#/components/schemas/BacktestDetails"
+        );
+    }
+    for (query, page, row) in [
+        ("BacktestTradesQuery", "BacktestTrades", "BacktestTrade"),
+        ("BacktestCurveQuery", "BacktestCurve", "BacktestCurvePoint"),
+    ] {
+        fields(
+            query,
+            &["run_id", "publication_fingerprint", "limit", "cursor"],
+        );
+        let props = &schemas[query]["properties"];
+        assert_eq!(props["limit"]["minimum"], 1);
+        assert_eq!(props["limit"]["maximum"], 128);
+        assert_eq!(props["cursor"]["pattern"], "^[1-9][0-9]*[.][0-9a-f]{64}$");
+        assert_eq!(props["cursor"]["type"], json!(["string", "null"]));
+        fields(
+            page,
+            &[
+                "run_id",
+                "publication_fingerprint",
+                "attempt_id",
+                "market",
+                "instrument_id",
+                "currency",
+                "total",
+                "offset",
+                "next_cursor",
+                "items",
+            ],
+        );
+        let props = &schemas[page]["properties"];
+        assert_eq!(
+            props["items"]["items"]["$ref"],
+            format!("#/components/schemas/{row}")
+        );
+        for field in ["total", "offset"] {
+            assert_eq!(props[field]["type"], "string");
+        }
+    }
+    fields(
+        "BacktestTrade",
+        &[
+            "sequence",
+            "transaction",
+            "trade_id",
+            "order_id",
+            "side",
+            "quantity",
+            "price",
+            "liquidity_side",
+            "event_ns",
+            "applied_ns",
+            "fees",
+        ],
+    );
+    fields(
+        "BacktestCurvePoint",
+        &[
+            "timestamp_ns",
+            "account_sequence",
+            "execution_prefix",
+            "nav",
+            "high_water_mark",
+            "drawdown",
+        ],
+    );
+    fields(
+        "BacktestComparison",
+        &[
+            "left",
+            "right",
+            "same_inputs",
+            "input_differences",
+            "same_strategy_revision",
+            "changed_strategy_parameters",
+            "changed_factor_bindings",
+            "differences",
+        ],
+    );
+    fields(
+        "BacktestDifferences",
+        &[
+            "final_equity",
+            "net_pnl",
+            "maximum_drawdown",
+            "trade_count",
+            "fees",
+            "funding",
+        ],
+    );
+    fields(
+        "BacktestHistoryQuery",
+        &[
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "market",
+            "state",
+            "start_ns",
+            "end_ns",
+            "limit",
+            "cursor",
+        ],
+    );
+    fields(
+        "ResearchHistoryQuery",
+        &[
+            "factor_id",
+            "factor_revision_fingerprint",
+            "instrument_id",
+            "state",
+            "start_ns",
+            "end_ns",
+            "limit",
+            "cursor",
+        ],
+    );
+    fields("ResearchHistory", &["items", "next_cursor"]);
+    fields(
+        "ResearchHistoryItem",
+        &[
+            "run",
+            "factor_id",
+            "factor_revision_fingerprint",
+            "parameters_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "horizon_bars",
+            "queued_at",
+        ],
+    );
+    for name in ["ResearchHistoryQuery", "BacktestHistoryQuery"] {
+        let filters = &schemas[name]["properties"];
+        assert_eq!(filters["limit"]["minimum"], 1);
+        assert_eq!(filters["limit"]["maximum"], 32);
+        assert_eq!(
+            filters["cursor"]["pattern"],
+            "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+        );
+        assert_eq!(
+            filters["state"]["pattern"],
+            "^(QUEUED|RUNNING|CANCEL_REQUESTED|COMPLETED|FAILED|CANCELLED)$"
+        );
+    }
+    let filters = &schemas["BacktestHistoryQuery"]["properties"];
+    assert_eq!(
+        schemas["ResearchHistoryItem"]["properties"]["run"]["$ref"],
+        "#/components/schemas/Run"
+    );
+    fields("BacktestHistory", &["items", "next_cursor"]);
+    fields(
+        "BacktestHistoryItem",
+        &[
+            "run",
+            "strategy_id",
+            "strategy_revision_fingerprint",
+            "market",
+            "profile",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "queued_at",
+        ],
+    );
+    assert_eq!(
+        schemas["BacktestHistoryItem"]["properties"]["run"]["$ref"],
+        "#/components/schemas/Run"
+    );
+    for name in [
+        "BacktestAnalysisQuery",
+        "BacktestPositionsQuery",
+        "BacktestDailyQuery",
+    ] {
+        fields(
+            name,
+            &["run_id", "publication_fingerprint", "limit", "cursor"],
+        );
+    }
+    fields(
+        "BacktestAnalysis",
+        &[
+            "statistics",
+            "offset",
+            "next_cursor",
+            "closed_count",
+            "winning",
+            "losing",
+            "break_even",
+            "win_rate",
+            "profit_factor",
+            "payoff_ratio",
+            "expectancy",
+            "gross_pnl",
+            "net_pnl",
+            "fees",
+            "open_position",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestCycle",
+        &[
+            "cycle",
+            "opened_ns",
+            "closed_ns",
+            "holding_ns",
+            "quantity",
+            "gross_pnl",
+            "fees",
+            "net_pnl",
+            "fill_count",
+        ],
+    );
+    fields("BacktestOpenPosition", &["opened_ns", "quantity", "fees"]);
+    assert_eq!(
+        schemas["BacktestAnalysis"]["properties"]["statistics"]["$ref"],
+        "#/components/schemas/Statistics"
+    );
+    fields("BacktestComparisonQuery", &["runs", "limit", "cursor"]);
+    fields(
+        "BacktestComparisonPage",
+        &[
+            "same_inputs",
+            "series",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestSeries",
+        &[
+            "details",
+            "input_differences",
+            "total_return",
+            "lowest_close_nav",
+            "worst_close_drawdown",
+            "underwater_closes",
+            "longest_underwater_closes",
+        ],
+    );
+    fields("BacktestComparisonRow", &["timestamp_ns", "points"]);
+    assert_eq!(
+        schemas["BacktestSeries"]["properties"]["details"]["$ref"],
+        "#/components/schemas/BacktestDetails"
+    );
+    fields(
+        "BacktestPositions",
+        &["statistics", "offset", "total", "next_cursor", "items"],
+    );
+    fields(
+        "BacktestPositionChange",
+        &[
+            "trade",
+            "before_quantity",
+            "after_quantity",
+            "change",
+            "cycle",
+        ],
+    );
+    fields(
+        "BacktestDaily",
+        &[
+            "statistics",
+            "benchmark_kind",
+            "summary",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestPeriod",
+        &[
+            "start_ns",
+            "end_ns",
+            "bar_count",
+            "partial_day",
+            "initial_equity",
+            "final_equity",
+            "net_pnl",
+            "return_rate",
+            "benchmark_initial_equity",
+            "benchmark_final_equity",
+            "benchmark_return",
+            "excess_return",
+        ],
+    );
+    fields(
+        "BacktestResearchQuery",
+        &[
+            "run_id",
+            "publication_fingerprint",
+            "research",
+            "limit",
+            "cursor",
+        ],
+    );
+    fields(
+        "BacktestResearch",
+        &[
+            "details",
+            "all_matched",
+            "comparisons",
+            "offset",
+            "total",
+            "next_cursor",
+            "items",
+        ],
+    );
+    fields(
+        "BacktestResearchComparison",
+        &[
+            "alias",
+            "run_id",
+            "publication_fingerprint",
+            "instrument_id",
+            "start_ns",
+            "end_ns",
+            "warmup_rows",
+            "horizon_bars",
+            "same_factor",
+            "same_parameters",
+            "same_graph",
+            "same_instrument",
+            "same_window",
+            "same_sources",
+            "samples",
+        ],
+    );
+    fields(
+        "BacktestResearchSample",
+        &[
+            "role",
+            "start_ns",
+            "end_ns",
+            "complete_pairs",
+            "pearson_status",
+            "pearson",
+            "spearman_status",
+            "spearman",
+        ],
+    );
+    fields(
+        "BacktestSignal",
+        &[
+            "timestamp_ns",
+            "reason",
+            "target_quantity",
+            "action",
+            "order_id",
+            "order_status",
+            "trades",
+            "factors",
+        ],
+    );
+    fields(
+        "BacktestFactorPoint",
+        &["alias", "backtest_value", "research_value", "same_value"],
+    );
+    for (name, field, item) in [
+        ("ResearchAnalysis", "publication", "StudyInfo"),
+        ("SignalSample", "autocorrelation", "PointView"),
+        ("ResearchBlend", "combination", "BlendSeries"),
+        ("BlendComponentAnalysis", "publication", "StudyInfo"),
+        ("BlendComponentAnalysis", "analysis", "BlendSeries"),
+        ("BlendSample", "autocorrelation", "PointView"),
+        ("BlendSample", "pearson", "PointView"),
+        ("BlendSample", "spearman", "PointView"),
+        ("StudyCorrelationSample", "pearson", "PointView"),
+        ("StudyCorrelationSample", "spearman", "PointView"),
+        ("BacktestPositions", "statistics", "Statistics"),
+        ("BacktestPositionChange", "trade", "BacktestTrade"),
+        ("BacktestDaily", "statistics", "Statistics"),
+        ("BacktestDaily", "summary", "BacktestPeriod"),
+        ("BacktestResearch", "details", "BacktestDetails"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    let research = &schemas["BacktestResearchQuery"]["properties"]["research"];
+    assert_eq!(research["minItems"], 1);
+    assert_eq!(research["maxItems"], 8);
+    assert_eq!(
+        schemas["BacktestFactorPoint"]["properties"]["same_value"]["type"],
+        json!(["boolean", "null"])
+    );
+    for query in [
+        "BacktestAnalysisQuery",
+        "BacktestComparisonQuery",
+        "BacktestPositionsQuery",
+        "BacktestDailyQuery",
+        "BacktestResearchQuery",
+    ] {
+        let properties = &schemas[query]["properties"];
+        assert_eq!(properties["limit"]["minimum"], 1);
+        assert_eq!(properties["limit"]["maximum"], 128);
+        assert_eq!(
+            properties["cursor"]["pattern"],
+            "^[1-9][0-9]*[.][0-9a-f]{64}$"
+        );
+        assert_eq!(properties["cursor"]["type"], json!(["string", "null"]));
+    }
+    for (name, field, item) in [
+        ("ResearchAnalysis", "samples", "SignalSample"),
+        ("SignalSample", "buckets", "SignalBucket"),
+        ("BlendSample", "buckets", "SignalBucket"),
+        ("BlendSeries", "samples", "BlendSample"),
+        ("ResearchBlend", "components", "BlendComponentAnalysis"),
+        ("ResearchBlendQuery", "components", "BlendComponent"),
+        ("CompareStrategyBlend", "components", "BlendComponent"),
+        (
+            "StrategyBlendComparison",
+            "comparisons",
+            "StrategyFactorComparison",
+        ),
+        ("BlendHandoff", "research", "ResearchPublication"),
+        ("ResearchCorrelationsQuery", "runs", "StudyPublication"),
+        ("ResearchCorrelations", "publications", "StudyInfo"),
+        ("ResearchCorrelations", "pairs", "StudyCorrelationPair"),
+        ("StudyCorrelationPair", "samples", "StudyCorrelationSample"),
+        ("ResearchDecayQuery", "runs", "StudyPublication"),
+        ("ResearchDecay", "horizons", "StudyOutcome"),
+        ("StudyOutcome", "samples", "OutcomeSample"),
+        ("OutcomeSample", "buckets", "SignalBucket"),
+        ("ResearchHistory", "items", "ResearchHistoryItem"),
+        ("BacktestHistory", "items", "BacktestHistoryItem"),
+        ("BacktestAnalysis", "items", "BacktestCycle"),
+        ("BacktestComparisonQuery", "runs", "BacktestPublication"),
+        ("BacktestComparisonPage", "series", "BacktestSeries"),
+        ("BacktestComparisonPage", "items", "BacktestComparisonRow"),
+        ("BacktestPositions", "items", "BacktestPositionChange"),
+        ("BacktestDaily", "items", "BacktestPeriod"),
+        ("BacktestResearchQuery", "research", "ResearchPublication"),
+        (
+            "BacktestResearch",
+            "comparisons",
+            "BacktestResearchComparison",
+        ),
+        ("BacktestResearch", "items", "BacktestSignal"),
+        (
+            "BacktestResearchComparison",
+            "samples",
+            "BacktestResearchSample",
+        ),
+        ("BacktestSignal", "trades", "BacktestTrade"),
+        ("BacktestSignal", "factors", "BacktestFactorPoint"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["items"]["$ref"],
+            format!("#/components/schemas/{item}")
+        );
+    }
+    for (name, field) in [
+        ("ResearchCorrelationsQuery", "runs"),
+        ("ResearchCorrelations", "publications"),
+        ("ResearchDecayQuery", "runs"),
+        ("ResearchDecay", "horizons"),
+        ("ResearchBlendQuery", "components"),
+        ("SaveResearchBlend", "components"),
+        ("ResearchBlendRevision", "components"),
+        ("CompareStrategyBlend", "components"),
+        ("ResearchBlend", "components"),
+        ("BacktestComparisonQuery", "runs"),
+        ("BacktestComparisonPage", "series"),
+        ("BacktestComparisonRow", "points"),
+    ] {
+        let members = &schemas[name]["properties"][field];
+        assert_eq!(members["minItems"], 2);
+        assert_eq!(members["maxItems"], 8);
+    }
+    for (nullable, name) in [
+        (&filters["market"], "Market"),
+        (
+            &schemas["StrategyBlendComparison"]["properties"]["handoff"],
+            "BlendHandoff",
+        ),
+        (
+            &schemas["OutcomeSample"]["properties"]["change"],
+            "OutcomeChange",
+        ),
+        (
+            &schemas["BacktestAnalysis"]["properties"]["open_position"],
+            "BacktestOpenPosition",
+        ),
+        (
+            &schemas["BacktestComparisonRow"]["properties"]["points"]["items"],
+            "BacktestCurvePoint",
+        ),
+    ] {
+        let choices = nullable["oneOf"].as_array().unwrap();
+        assert_eq!(choices.len(), 2);
+        let expected = format!("#/components/schemas/{name}");
+        assert!(choices.iter().any(|c| c["$ref"] == expected));
+        assert!(choices.iter().any(|c| c["type"] == "null"));
+    }
+    for (name, field) in [
+        ("SignalBucket", "mean_return"),
+        ("PointView", "decimal_value"),
+        ("SignalSample", "transition_rate"),
+        ("SignalSample", "spread"),
+        ("BlendSample", "mean_return"),
+        ("BlendSample", "transition_rate"),
+        ("BlendSample", "spread"),
+        ("StudyCorrelationSample", "start_ns"),
+        ("StudyCorrelationSample", "end_ns"),
+        ("StudyInterval", "lower"),
+        ("StudyInterval", "upper"),
+        ("StudyInterval", "undefined_replicates"),
+        ("OutcomeChange", "pearson"),
+        ("OutcomeChange", "spearman"),
+        ("OutcomeChange", "mean_return"),
+        ("OutcomeChange", "spread"),
+        ("OutcomeSample", "mean_return"),
+        ("OutcomeSample", "spread"),
+        ("ResearchHistoryQuery", "factor_id"),
+        ("ResearchHistoryQuery", "factor_revision_fingerprint"),
+        ("ResearchHistoryQuery", "instrument_id"),
+        ("ResearchHistoryQuery", "state"),
+        ("ResearchHistoryQuery", "start_ns"),
+        ("ResearchHistoryQuery", "end_ns"),
+        ("ResearchHistoryQuery", "cursor"),
+        ("BacktestCurvePoint", "drawdown"),
+        ("BacktestDifferences", "funding"),
+        ("BacktestHistoryQuery", "strategy_id"),
+        ("BacktestHistoryQuery", "strategy_revision_fingerprint"),
+        ("BacktestHistoryQuery", "state"),
+        ("BacktestHistoryQuery", "start_ns"),
+        ("BacktestHistoryQuery", "end_ns"),
+        ("BacktestHistoryQuery", "cursor"),
+        ("BacktestAnalysis", "win_rate"),
+        ("BacktestAnalysis", "profit_factor"),
+        ("BacktestAnalysis", "payoff_ratio"),
+        ("BacktestAnalysis", "expectancy"),
+        ("BacktestSeries", "total_return"),
+        ("BacktestSeries", "worst_close_drawdown"),
+        ("BacktestPeriod", "return_rate"),
+        ("BacktestPeriod", "benchmark_initial_equity"),
+        ("BacktestPeriod", "benchmark_final_equity"),
+        ("BacktestPeriod", "benchmark_return"),
+        ("BacktestPeriod", "excess_return"),
+        ("BacktestResearchSample", "pearson"),
+        ("BacktestResearchSample", "spearman"),
+        ("BacktestSignal", "target_quantity"),
+        ("BacktestSignal", "action"),
+        ("BacktestSignal", "order_id"),
+        ("BacktestSignal", "order_status"),
+        ("BacktestFactorPoint", "backtest_value"),
+        ("BacktestFactorPoint", "research_value"),
+    ] {
+        assert_eq!(
+            schemas[name]["properties"][field]["type"],
+            json!(["string", "null"])
+        );
+    }
+    for name in ["BacktestTrade", "BacktestDifferences"] {
+        assert_eq!(
+            schemas[name]["properties"]["fees"],
+            schemas["Statistics"]["properties"]["fees"]
+        );
     }
 }
 
@@ -182,25 +1499,7 @@ async fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots()
         json!({"state":"ACCEPTED","receipt":{"command_id":ID,"run_id":PREP,"specification_fingerprint":"a".repeat(64),"accepted_at":"2026-12-25T00:00:00.000000Z"}}),
         "MISMATCH",
     );
-    let status = json!({"state":"COMPLETED","run_id":ID,"kind":"BACKTEST","revision":"2",
-        "terminal":true,"cancel_requested":false,"attempt_number":"1","attempt_id":PREP,
-        "attempt_state":"SUCCEEDED","publication_fingerprint":"a".repeat(64)});
-    for (key, value) in [
-        ("attempt_state", json!("FAILED")),
-        ("cancel_requested", json!(true)),
-    ] {
-        let mut invalid = status.clone();
-        invalid[key] = value;
-        one_reply("--run-id", ID, invalid, "MISMATCH");
-    }
-    one_reply(
-        "--run-id",
-        ID,
-        json!({"state":"CANCEL_REQUESTED","run_id":ID,"kind":"BACKTEST",
-        "revision":"2","terminal":false,"cancel_requested":true,"attempt_number":"1","attempt_id":PREP,
-        "attempt_state":"ACTIVE","publication_fingerprint":null}),
-        "CANCEL_REQUESTED",
-    );
+    check_backtest_snapshots(|body, code| one_reply("--run-id", ID, body, code));
     one_reply(
         "--run-id",
         ID,
@@ -218,7 +1517,93 @@ async fn client_rejects_unrelated_receipts_and_inconsistent_terminal_snapshots()
         ]),
         "UNAVAILABLE",
     );
-    mismatched_confirmation_statistics().await;
+    confirmation_statistics().await;
+}
+
+fn check_backtest_snapshots(check: impl Fn(Value, &str)) {
+    let queued = json!({"state":"QUEUED","run_id":ID,"kind":"BACKTEST","revision":"0",
+        "terminal":false,"cancel_requested":false,"attempt_number":null,"attempt_id":null,
+        "attempt_state":null,"publication_fingerprint":null});
+    check(queued.clone(), "QUEUED");
+    let mut cancelled = queued.clone();
+    cancelled["state"] = json!("CANCELLED");
+    cancelled["revision"] = json!("1");
+    cancelled["terminal"] = json!(true);
+    check(cancelled.clone(), "CANCELLED");
+
+    let snapshot = |state: &str, revision: &str, number: &str, attempt: &str, terminal, cancel| {
+        json!({"state":state,"run_id":ID,"kind":"BACKTEST","revision":revision,
+            "terminal":terminal,"cancel_requested":cancel,"attempt_number":number,
+            "attempt_id":PREP,"attempt_state":attempt,"publication_fingerprint":null})
+    };
+    // 最新尝试可能已结束，Run 仍在等待接管或取消收尾。
+    let running = snapshot("RUNNING", "1", "1", "ACTIVE", false, false);
+    let pending = snapshot("CANCEL_REQUESTED", "2", "1", "ACTIVE", false, true);
+    let stopped = snapshot("CANCELLED", "4", "2", "CANCELLED", true, true);
+    let failed = snapshot("FAILED", "2", "1", "FAILED", true, false);
+    for valid in [
+        running.clone(),
+        snapshot("RUNNING", "2", "2", "FAILED", false, false),
+        snapshot("RUNNING", "1", "1", "EXPIRED", false, false),
+        pending.clone(),
+        snapshot("CANCEL_REQUESTED", "3", "2", "FAILED", false, true),
+        snapshot("CANCEL_REQUESTED", "2", "1", "EXPIRED", false, true),
+        stopped.clone(),
+        snapshot("CANCELLED", "3", "1", "FAILED", true, true),
+        snapshot("CANCELLED", "5", "3", "EXPIRED", true, true),
+        failed.clone(),
+        snapshot("FAILED", "4", "3", "EXPIRED", true, false),
+    ] {
+        check(valid.clone(), valid["state"].as_str().unwrap());
+    }
+    let mut completed = snapshot("COMPLETED", "4", "3", "SUCCEEDED", true, false);
+    check(completed.clone(), "MISSING_EVIDENCE");
+    let pin = json!("a".repeat(64));
+    completed["publication_fingerprint"] = pin.clone();
+    for (original, key, value) in [
+        (&queued, "attempt_id", json!(PREP)),
+        (&cancelled, "cancel_requested", json!(true)),
+        (&running, "attempt_id", Value::Null),
+        (
+            &running,
+            "attempt_id",
+            json!("b39246b7-c6cd-5d66-a987-ae8484a6c8a4"),
+        ),
+        (
+            &running,
+            "attempt_id",
+            json!("b39246b7-c6cd-4d66-d987-ae8484a6c8a4"),
+        ),
+        (&running, "attempt_state", Value::Null),
+        (&running, "attempt_number", Value::Null),
+        (&running, "attempt_number", json!("01")),
+        (&running, "revision", json!("2")),
+        (&running, "revision", json!("+1")),
+        (&running, "attempt_state", json!("SUCCEEDED")),
+        (&pending, "cancel_requested", json!(false)),
+        (&stopped, "cancel_requested", json!(false)),
+        (&stopped, "attempt_state", json!("ACTIVE")),
+        (&stopped, "publication_fingerprint", pin.clone()),
+        (&failed, "publication_fingerprint", pin),
+        (&failed, "attempt_state", json!("EXPIRED")),
+        (&failed, "attempt_state", json!("SUCCEEDED")),
+        (&failed, "terminal", json!(false)),
+        (&failed, "revision", json!("3")),
+        (&completed, "attempt_state", json!("FAILED")),
+        (&completed, "cancel_requested", json!(true)),
+    ] {
+        let mut invalid = original.clone();
+        invalid[key] = value;
+        check(invalid, "MISMATCH");
+    }
+    check(
+        snapshot("RUNNING", "0", "0", "ACTIVE", false, false),
+        "MISMATCH",
+    );
+    check(
+        snapshot("FAILED", "5", "4", "FAILED", true, false),
+        "MISMATCH",
+    );
 }
 
 struct Confirmation {
@@ -238,6 +1623,7 @@ impl Drop for Confirmation {
 
 // 只允许一次确认，回执之后的每次只读请求由用例逐一核对。None 保留最后一次在途查询。
 async fn confirmed_client(
+    (market, profile): (&str, &str),
     wait: Duration,
     mut query: impl FnMut(&str, Duration) -> Option<Value>,
 ) -> (Output, Duration) {
@@ -247,7 +1633,7 @@ async fn confirmed_client(
         std::process::id(),
         listener.local_addr().unwrap().port()
     ));
-    let mut request = json!({"market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1",
+    let mut request = json!({"market":market,"profile":profile,
         "preparation_command_id":PREP,"preparation_fingerprint":"c".repeat(64)});
     let mut file = std::fs::File::create_new(&path).unwrap();
     let mut guard = Confirmation { path, child: None };
@@ -316,12 +1702,12 @@ async fn confirmed_client(
 #[tokio::test]
 async fn client_reports_failed_run_without_resubmission() {
     let mut queried = false;
-    let (out, _) = confirmed_client(Duration::ZERO, |line, _| {
+    let (out, _) = confirmed_client(SPOT_MINUTE, Duration::ZERO, |line, _| {
         assert_eq!(line, format!("GET /v1/backtests/{RUN} HTTP/1.1"));
         assert!(!queried, "失败终态后不应继续查询");
         queried = true;
         Some(
-            json!({"state":"FAILED","run_id":RUN,"kind":"BACKTEST","revision":"3",
+            json!({"state":"FAILED","run_id":RUN,"kind":"BACKTEST","revision":"2",
             "terminal":true,"cancel_requested":false,"attempt_number":"1","attempt_id":PREP,
             "attempt_state":"FAILED","publication_fingerprint":null}),
         )
@@ -336,7 +1722,7 @@ async fn client_waits_for_publication_until_timeout_without_resubmission() {
     let wait = Duration::from_secs(300);
     let mut polls = 0;
     let mut held = false;
-    let (out, elapsed) = confirmed_client(wait, |line, elapsed| {
+    let (out, elapsed) = confirmed_client(SPOT_MINUTE, wait, |line, elapsed| {
         assert_eq!(line, format!("GET /v1/backtests/{RUN} HTTP/1.1"));
         // 最后一分钟保留在途 GET，避免在截止瞬间写入已关闭的连接。
         // 剩余时间小于单次 HTTP 的 120 秒，只有整次等待的截止时刻会先到达。
@@ -346,7 +1732,7 @@ async fn client_waits_for_publication_until_timeout_without_resubmission() {
         }
         polls += 1;
         Some(
-            json!({"state":"RUNNING","run_id":RUN,"kind":"BACKTEST","revision":"2",
+            json!({"state":"RUNNING","run_id":RUN,"kind":"BACKTEST","revision":"1",
             "terminal":false,"cancel_requested":false,"attempt_number":"1","attempt_id":PREP,
             "attempt_state":"ACTIVE","publication_fingerprint":null}),
         )
@@ -357,9 +1743,11 @@ async fn client_waits_for_publication_until_timeout_without_resubmission() {
     assert!(unsuccessful(out, "TIMEOUT").contains(RUN));
 }
 
-// 即使 Run、Attempt、发布和规格都对得上，返回另一种撮合模型的统计也不能报成功。
-async fn mismatched_confirmation_statistics() {
-    let pin = "a".repeat(64);
+const SPOT_MINUTE: (&str, &str) = ("BINANCE_SPOT", "BTC_SPOT_MINUTE_BACKTEST_V1");
+const USDM_MINUTE: (&str, &str) = ("BINANCE_USDM", "BTC_USDM_MINUTE_BACKTEST_V1");
+
+async fn check_statistics(model: (&str, &str), stats: &Value, accepted: bool) {
+    let pin = stats["publication_fingerprint"].as_str().unwrap();
     let mut replies = [
         (
             format!("GET /v1/backtests/{RUN} HTTP/1.1"),
@@ -368,23 +1756,107 @@ async fn mismatched_confirmation_statistics() {
         ),
         (
             format!("GET /v1/backtests/{RUN}/publications/{pin}/statistics HTTP/1.1"),
-            json!({"schema_version":1,"run_id":RUN,"attempt_id":PREP,"publication_fingerprint":pin,"specification_fingerprint":"b".repeat(64),
-                "strategy_revision_fingerprint":"d".repeat(64),"market_data_revision_fingerprint":"e".repeat(64),
-                "release_manifest_fingerprint":"f".repeat(64),"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE",
-                "start_ns":"1796083200000000000","end_ns":"1796169600000000000","bar_count":"1440","currency":"USDT",
-                "trade_count":"0","initial_cash":"1000.00000000","initial_equity":"1000.00000000",
-                "final_cash":"1000.00000000","final_equity":"1000.00000000","net_pnl":"0.00000000",
-                "maximum_drawdown":"0.00000000","fees":{"USDT":"0.00000000"},"funding":"NOT_APPLICABLE","margin":"NOT_APPLICABLE"}),
+            stats.clone(),
         ),
     ].into_iter();
-    let (out, _) = confirmed_client(Duration::ZERO, |line, _| {
+    let (out, _) = confirmed_client(model, Duration::ZERO, |line, _| {
         let (expected, reply) = replies.next().expect("客户端多发了请求");
         assert_eq!(line, expected);
         Some(reply)
     })
     .await;
     assert_eq!(replies.len(), 0);
-    unsuccessful(out, "MISMATCH");
+    if accepted {
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty());
+        let mut expected = compact_bytes(stats);
+        expected.push(b'\n');
+        assert_eq!(out.stdout, expected);
+    } else {
+        assert!(unsuccessful(out, "MISMATCH").contains(RUN));
+    }
+}
+
+// 只移动时间轴，保持窗口宽度与根数一致，验证各撮合模型自己的边界。
+async fn check_windows(model: (&str, &str), stats: &Value, cases: &[(i64, i64, bool)]) {
+    for &(start, count, accepted) in cases {
+        let mut shifted = stats.clone();
+        shifted["start_ns"] = json!(start.to_string());
+        shifted["end_ns"] = json!((start + count * 60_000_000_000).to_string());
+        shifted["bar_count"] = json!(count.to_string());
+        check_statistics(model, &shifted, accepted).await;
+    }
+}
+
+async fn confirmation_statistics() {
+    const NEXT_OPEN: (&str, &str) = ("BINANCE_SPOT", "BTC_SPOT_NEXT_OPEN_BACKTEST_V1");
+    const MIDNIGHT: i64 = 1_796_083_200_000_000_000;
+    const MINUTE: i64 = 60_000_000_000;
+    let mut spot = json!({"schema_version":1,"run_id":RUN,"attempt_id":PREP,"publication_fingerprint":"a".repeat(64),"specification_fingerprint":"b".repeat(64),
+        "strategy_revision_fingerprint":"d".repeat(64),"market_data_revision_fingerprint":"e".repeat(64),
+        "release_manifest_fingerprint":"f".repeat(64),"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE",
+        "start_ns":"1796083200000000000","end_ns":"1796169600000000000","bar_count":"1440","currency":"USDT",
+        "trade_count":"0","initial_cash":"1000.00000000","initial_equity":"1000.00000000",
+        "final_cash":"1000.00000000","final_equity":"1000.00000000","net_pnl":"0.00000000",
+        "maximum_drawdown":"0.00000000","fees":{"USDT":"0.00000000"},"funding":"NOT_APPLICABLE","margin":"NOT_APPLICABLE"});
+    // 即使 Run、Attempt、发布和规格都对得上，返回另一种撮合模型的统计也不能报成功。
+    check_statistics(SPOT_MINUTE, &spot, false).await;
+    check_statistics(NEXT_OPEN, &spot, true).await;
+    for (field, prefix) in [("start_ns", "+"), ("end_ns", "0"), ("bar_count", "0")] {
+        let mut invalid = spot.clone();
+        invalid[field] = json!(format!("{prefix}{}", spot[field].as_str().unwrap()));
+        check_statistics(NEXT_OPEN, &invalid, false).await;
+    }
+    check_windows(
+        NEXT_OPEN,
+        &spot,
+        &[(MIDNIGHT + 1, 1440, false), (MIDNIGHT, 1441, false)],
+    )
+    .await;
+
+    spot["closed_cycles"] = json!("0");
+    spot["profile"] = json!(SPOT_MINUTE.1);
+    spot["benchmark"] = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":"0.00200","entry_price":"59612.77",
+        "initial_cash":"1000.00000000","opening_fee":"0.00000000","funding":"NOT_APPLICABLE",
+        "valuation_kind":"CLOSE","valuation_price":"59696.32",
+        "final_cash":"880.77446000","final_equity":"1000.16710000"});
+    check_statistics(SPOT_MINUTE, &spot, true).await;
+    check_windows(
+        SPOT_MINUTE,
+        &spot,
+        &[
+            (MIDNIGHT - MINUTE, 3, true),
+            (MIDNIGHT + MINUTE, 1441, true),
+            (MIDNIGHT, 2, false),
+            (-MINUTE, 3, false),
+            (MIDNIGHT + 1, 3, false),
+        ],
+    )
+    .await;
+
+    let mut usdm = spot;
+    usdm["market"] = json!(USDM_MINUTE.0);
+    usdm["profile"] = json!(USDM_MINUTE.1);
+    usdm["instrument_id"] = json!("BTCUSDT-PERP.BINANCE");
+    for key in ["funding", "margin", "peak_margin", "maintenance_required"] {
+        usdm[key] = json!("0.00000000");
+    }
+    usdm["benchmark"] = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":"0.002","entry_price":"59586.8",
+        "initial_cash":"1000.00000000","opening_fee":"0.05958680","funding":"-0.02240341",
+        "valuation_kind":"MARK","valuation_price":"59672.90000000",
+        "final_cash":"999.91800979","final_equity":"1000.09020979"});
+    check_statistics(USDM_MINUTE, &usdm, true).await;
+    check_windows(
+        USDM_MINUTE,
+        &usdm,
+        &[
+            (MIDNIGHT, 4320, true),
+            (MIDNIGHT + MINUTE, 1440, false),
+            (MIDNIGHT, 1439, false),
+            (-1440 * MINUTE, 1440, false),
+        ],
+    )
+    .await;
 }
 
 #[test]

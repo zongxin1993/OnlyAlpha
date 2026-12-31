@@ -2,14 +2,20 @@
 //! None of these observations is a durable receipt or external dispatch permit.
 use onlyalpha_broker::Scope;
 use onlyalpha_domain::{
-    base::OnlyDomainModel, identifiers::OnlyClusterId, instrument::OnlyInstrument,
-    time::OnlyTimestamp, value::OnlyMoney,
+    base::OnlyDomainModel,
+    execution_history::{
+        ECONOMIC_PAGE_ROWS, EconomicPages, economic_page_range, economic_page_rows,
+    },
+    identifiers::OnlyClusterId,
+    instrument::OnlyInstrument,
+    time::OnlyTimestamp,
+    value::OnlyMoney,
 };
 use onlyalpha_execution::{CompletedWorkingState, Components, Error, WorkingState, WorkingStep};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    collections::{BTreeMap, BTreeSet, HashMap},
+    sync::{Arc, OnceLock, RwLock},
 };
 
 #[cfg(test)]
@@ -35,7 +41,8 @@ pub(crate) fn sha(s: &str) -> bool {
 }
 #[derive(Clone, Debug)]
 pub struct RunConfiguration {
-    value: Value,
+    // 冻结后只读，任务及会话共享已核验的规范正文。
+    value: Arc<Value>,
     fingerprint: String,
 }
 impl RunConfiguration {
@@ -57,7 +64,7 @@ impl RunConfiguration {
             capital,
             definition,
         )?
-        .value;
+        .into_record();
         let spec = instrument.specification();
         let base = spec
             .base_currency()
@@ -120,7 +127,7 @@ impl RunConfiguration {
         value["admission_limits"] = json!({"schema_version":1,"kind":"NO_CUMULATIVE_LIMIT"});
         Ok(Self {
             fingerprint: fingerprint(&value),
-            value,
+            value: Arc::new(value),
         })
     }
 
@@ -171,14 +178,23 @@ impl RunConfiguration {
     }
 
     pub fn from_record(value: Value) -> Result<Self, Error> {
-        Components::new(value.clone())?;
+        let value = Arc::new(value);
+        let owners = Components::new(Arc::clone(&value))?;
         Ok(Self {
-            fingerprint: fingerprint(&value),
+            fingerprint: owners.configuration_fingerprint()?,
             value,
         })
     }
     pub fn record(&self) -> &Value {
         &self.value
+    }
+    /// 在复核期间共享同一份不可变配置及其原件页。
+    pub fn shared_record(&self) -> Arc<Value> {
+        Arc::clone(&self.value)
+    }
+    /// 消费冻结配置并取回完整原文。仅在其他会话仍共享该原文时复制。
+    pub fn into_record(self) -> Value {
+        Arc::unwrap_or_clone(self.value)
     }
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -313,7 +329,7 @@ impl RunBinding {
 }
 #[derive(Clone, Debug)]
 pub struct TradingInput {
-    value: Value,
+    value: Arc<Value>,
     encoded_bytes: usize,
 }
 impl TradingInput {
@@ -342,7 +358,7 @@ impl TradingInput {
             return Err(error("MEMORY_INPUT_INVALID"));
         }
         Ok(Self {
-            value,
+            value: Arc::new(value),
             encoded_bytes,
         })
     }
@@ -350,17 +366,142 @@ impl TradingInput {
         &self.value
     }
 }
+// 只接收会话已成功应用的原件。密集参考事件共享同一份页，索引按实际应用次序。
+#[derive(Default)]
+struct MinuteInputs {
+    building: RwLock<EconomicPages>,
+    complete: OnceLock<Value>,
+}
+
+impl std::fmt::Debug for MinuteInputs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MinuteInputs").finish_non_exhaustive()
+    }
+}
+
+impl MinuteInputs {
+    fn append(self: &Arc<Self>, events: &mut [Arc<AppliedEvent>]) -> Result<(), Error> {
+        let mut pages = self
+            .building
+            .write()
+            .map_err(|_| error("MEMORY_SESSION_FAILED"))?;
+        for event in events {
+            if !matches!(event.step, AppliedStep::Original(_)) {
+                return Err(error("MEMORY_EVENT_SEQUENCE"));
+            }
+            // 调用方持有 Arc 时仍可按原身份读取，不能替换它持有的步骤。
+            if let Some(event) = Arc::get_mut(event)
+                && matches!(event.input()["op"].as_str(), Some("MARK" | "INDEX"))
+            {
+                let archived = AppliedStep::Reference {
+                    sequence: event.sequence(),
+                    identity: event
+                        .input_id()
+                        .ok_or_else(|| error("MEMORY_INPUT_INVALID"))?
+                        .into(),
+                    fingerprint: event.input_fingerprint().into(),
+                    pages: Arc::clone(self),
+                    input: OnceLock::new(),
+                };
+                let AppliedStep::Original(step) = std::mem::replace(&mut event.step, archived)
+                else {
+                    return Err(error("MEMORY_EVENT_SEQUENCE"));
+                };
+                pages.push(step.into_input());
+            } else {
+                pages.push(event.input().clone());
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<&Value, Error> {
+        let mut pages = self
+            .building
+            .write()
+            .map_err(|_| error("MEMORY_SESSION_FAILED"))?;
+        Ok(self
+            .complete
+            .get_or_init(|| std::mem::take(&mut *pages).finish()))
+    }
+
+    fn read(&self, index: usize) -> Value {
+        // 这些页没有导入接口，只有本会话通过领域编码器写入的已验原件。
+        let pages = self.building.read().expect("session input pages");
+        match self.complete.get() {
+            None => pages.get(index).expect("sealed session input"),
+            Some(body) => {
+                let count = body["count"].as_u64().expect("session input count") as usize;
+                economic_page_range(body, count, index..index + 1)
+                    .expect("sealed session inputs")
+                    .next()
+                    .expect("session input index")
+                    .expect("sealed session input")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum AppliedStep {
+    Original(WorkingStep),
+    Reference {
+        sequence: u64,
+        identity: Box<str>,
+        fingerprint: Box<str>,
+        pages: Arc<MinuteInputs>,
+        input: OnceLock<Box<Value>>,
+    },
+}
+
+impl AppliedStep {
+    fn input_fingerprint(&self) -> &str {
+        match self {
+            Self::Original(step) => step.input_fingerprint(),
+            Self::Reference { fingerprint, .. } => fingerprint,
+        }
+    }
+
+    fn payload_fingerprint(&self) -> Result<&str, onlyalpha_broker::Error> {
+        match self {
+            Self::Original(step) => Ok(step.payload_fingerprint()),
+            Self::Reference { .. } => Err(broker_error("reference")),
+        }
+    }
+}
+
 /// Actual advancement observation; no decoder or public constructor.
 #[derive(Clone, Debug)]
 pub struct AppliedEvent {
-    step: WorkingStep,
+    step: AppliedStep,
 }
 impl AppliedEvent {
     pub fn sequence(&self) -> u64 {
-        self.step.sequence()
+        match &self.step {
+            AppliedStep::Original(step) => step.sequence(),
+            AppliedStep::Reference { sequence, .. } => *sequence,
+        }
     }
     pub fn input(&self) -> &Value {
-        self.step.input()
+        match &self.step {
+            AppliedStep::Original(step) => step.input(),
+            AppliedStep::Reference {
+                sequence,
+                pages,
+                input,
+                ..
+            } => input.get_or_init(|| Box::new(pages.read(*sequence as usize - 1))),
+        }
+    }
+    pub(crate) fn input_id(&self) -> Option<&str> {
+        match &self.step {
+            AppliedStep::Original(step) => step.input()["input_id"].as_str(),
+            AppliedStep::Reference { identity, .. } => Some(identity),
+        }
+    }
+    pub(crate) fn is_cancel(&self, request: &str) -> bool {
+        matches!(&self.step, AppliedStep::Original(step)
+            if step.input()["op"] == "CANCEL" && step.input()["payload"]["request_id"] == request)
     }
     pub(crate) fn input_fingerprint(&self) -> &str {
         self.step.input_fingerprint()
@@ -376,7 +517,8 @@ pub struct Session {
     binding: RunBinding,
     state: WorkingState,
     facts: Vec<Arc<AppliedEvent>>,
-    identities: BTreeMap<String, usize>,
+    minute_inputs: Option<Arc<MinuteInputs>>,
+    identities: HashMap<String, usize>,
     broker_facts: BTreeMap<String, usize>,
     reconciling_venue_facts: BTreeSet<String>,
     spot_originals: spot_replay::Originals,
@@ -422,16 +564,38 @@ pub struct CompletedSession {
     binding: RunBinding,
     state: CompletedWorkingState,
     facts: Vec<Arc<AppliedEvent>>,
+    minute_inputs: Option<Arc<MinuteInputs>>,
 }
 impl CompletedSession {
+    /// 分钟结果保留原经济事实页，移交时不再额外展开整窗执行输入。
+    pub fn into_minute_parts(self) -> (Value, Value, Vec<Value>) {
+        self.state.into_result_parts()
+    }
+    /// 仅读取结算过的资金费，不展开整份经济状态。
+    pub fn funding(&self) -> &Value {
+        self.state.funding()
+    }
     /// 消费已完成会话，依次移交经济结果、账户检查点、权益点和按原顺序应用的输入。
     pub fn into_result_parts(self) -> (Value, Value, Vec<Value>, Vec<Value>) {
         let (result, checkpoint, points) = self.state.into_result_parts();
-        let inputs = self
-            .facts
-            .into_iter()
-            .map(|event| Arc::unwrap_or_clone(event).step.into_input())
-            .collect();
+        let inputs = if let Some(pages) = self.minute_inputs {
+            let count = self.facts.len();
+            drop(self.facts);
+            economic_page_rows(pages.complete.get().expect("completed inputs"), count)
+                .expect("completed input pages")
+                .map(|row| row.expect("completed input"))
+                .collect()
+        } else {
+            self.facts
+                .into_iter()
+                .map(|event| match Arc::unwrap_or_clone(event).step {
+                    AppliedStep::Original(step) => step.into_input(),
+                    AppliedStep::Reference { .. } => {
+                        unreachable!("paged session carries its inputs")
+                    }
+                })
+                .collect()
+        };
         (result, checkpoint, points, inputs)
     }
     pub fn binding(&self) -> &RunBinding {
@@ -463,8 +627,14 @@ impl Session {
         {
             return Err(error("MEMORY_BINDING_MISMATCH"));
         }
-        let state = WorkingState::for_run(configuration.record().clone(), binding.fingerprint())?;
+        let state = WorkingState::for_run(Arc::clone(&configuration.value), binding.fingerprint())?;
         Ok(Self::from_working(configuration, binding, state))
+    }
+    pub(crate) fn perpetual_source_cut(
+        &self,
+    ) -> Result<Arc<onlyalpha_execution::MarketSourceCut>, Error> {
+        self.ready()?;
+        self.state.perpetual_source_cut()
     }
     pub(crate) fn for_next_open(
         configuration: &RunConfiguration,
@@ -492,7 +662,10 @@ impl Session {
             binding: binding.clone(),
             state,
             facts: Vec::new(),
-            identities: BTreeMap::new(),
+            minute_inputs: (configuration.record()["schema_version"] == 3
+                && configuration.record().get("minute_input_pin").is_some())
+            .then(Arc::default),
+            identities: HashMap::new(),
             broker_facts: BTreeMap::new(),
             reconciling_venue_facts: BTreeSet::new(),
             spot_originals: spot_replay::Originals::default(),
@@ -768,7 +941,7 @@ impl Session {
         self.healthy = false;
         let verified = self
             .state
-            .check_original_input(input.record(), cut, broker, source);
+            .check_shared_original_input(&input.value, cut, broker, source);
         if matches!(
             input.record()["op"].as_str(),
             Some("MARK" | "INDEX" | "FUNDING")
@@ -871,7 +1044,7 @@ impl Session {
         )
         .map_err(|e| Error(e.to_string()))?;
         let applied = if let Some(evidence) = evidence {
-            self.state.apply_verified(input.record(), evidence)
+            self.state.apply_verified_shared(&input.value, evidence)
         } else {
             self.state.apply(input.record())
         };
@@ -888,7 +1061,17 @@ impl Session {
             }
             Err(e) => return Err(e),
         };
-        let event = Arc::new(AppliedEvent { step });
+        // 下一步已成功，上一页无需再作为热输入常驻。业务拒绝和重复输入不推进页号。
+        let count = self.facts.len();
+        if let Some(pages) = &self.minute_inputs
+            && count != 0
+            && count.is_multiple_of(ECONOMIC_PAGE_ROWS)
+        {
+            pages.append(&mut self.facts[count - ECONOMIC_PAGE_ROWS..])?;
+        }
+        let event = Arc::new(AppliedEvent {
+            step: AppliedStep::Original(step),
+        });
         self.identities.insert(id.into(), self.facts.len());
         if let Some(fact) = input.record()["payload"]["broker"]["id"].as_str() {
             self.broker_facts
@@ -1084,19 +1267,33 @@ impl Session {
         final_ns: i64,
         broker_head: Option<&str>,
     ) -> Result<CompletedSession, Error> {
-        let (state, binding, facts) = self.into_completion(initial_ns, final_ns)?;
-        let inputs = facts.iter().map(|f| f.input()).collect::<Vec<_>>();
-        let state = state.finish_with_input_refs(
-            &inputs,
-            binding.record(),
-            initial_ns,
-            final_ns,
-            broker_head,
-        )?;
+        let minute_inputs = self.minute_inputs.clone();
+        let (state, binding, mut facts) = self.into_completion(initial_ns, final_ns)?;
+        let state = if let Some(pages) = &minute_inputs {
+            let start = facts.len().saturating_sub(1) / ECONOMIC_PAGE_ROWS * ECONOMIC_PAGE_ROWS;
+            pages.append(&mut facts[start..])?;
+            state.finish_with_input_pages(
+                pages.finish()?,
+                binding.record(),
+                initial_ns,
+                final_ns,
+                broker_head,
+            )?
+        } else {
+            let inputs = facts.iter().map(|f| f.input()).collect::<Vec<_>>();
+            state.finish_with_input_refs(
+                &inputs,
+                binding.record(),
+                initial_ns,
+                final_ns,
+                broker_head,
+            )?
+        };
         Ok(CompletedSession {
             binding,
             state,
             facts,
+            minute_inputs,
         })
     }
 
@@ -1201,9 +1398,7 @@ impl Session {
             .facts
             .iter()
             .rev()
-            .find(|entry| {
-                entry.input()["op"] == "CANCEL" && entry.input()["payload"]["request_id"] == request
-            })
+            .find(|entry| entry.is_cancel(request))
             .ok_or_else(|| broker_error("cancel"))?;
         let input = event.input();
         let cluster = input["cluster"]
@@ -1234,7 +1429,7 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
             return onlyalpha_broker::SimulationIntent::new(
                 command.clone(),
                 format!("ETX-{}", fingerprint(event.input())),
-                event.step.payload_fingerprint().into(),
+                event.step.payload_fingerprint()?.into(),
                 &event.input()["time"],
             );
         }
@@ -1318,7 +1513,7 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
         onlyalpha_broker::ApplicationReceipt::new(
             fact,
             format!("ETX-{}", fingerprint(event.input())),
-            event.step.payload_fingerprint().into(),
+            event.step.payload_fingerprint()?.into(),
             onlyalpha_broker::ApplicationStatus::Applied,
         )
         .map(Some)
@@ -1339,6 +1534,60 @@ impl onlyalpha_broker::FiniteRuntimeReader for Session {
 mod execution_budget_tests {
     use super::*;
     use crate::{support, trading::backtest::PlaybackLimit};
+
+    #[test]
+    fn sealed_minute_references_materialize_only_requested_inputs() {
+        // 仅验证原件页和只读观察的映射，不将模拟引用作为已执行的交易证据。
+        let pages = Arc::new(MinuteInputs::default());
+        let input = |index: usize| {
+            json!({
+                "input_id":format!("perpetual-{}", index+1),
+                "op":if index.is_multiple_of(2) {"MARK"} else {"INDEX"},
+                "time":index,
+            })
+        };
+        let event = |index: usize| AppliedEvent {
+            step: AppliedStep::Reference {
+                sequence: index as u64 + 1,
+                identity: input(index)["input_id"].as_str().unwrap().into(),
+                fingerprint: fingerprint(&input(index)).into(),
+                pages: Arc::clone(&pages),
+                input: OnceLock::new(),
+            },
+        };
+        let mut building = pages.building.write().unwrap();
+        for row in 0..=ECONOMIC_PAGE_ROWS {
+            building.push(input(row));
+        }
+        drop(building);
+        let first = event(0);
+        let last = event(ECONOMIC_PAGE_ROWS);
+        assert_eq!(first.input_id(), Some("perpetual-1"));
+        assert!(!first.is_cancel("missing"));
+        assert!(matches!(&first.step, AppliedStep::Reference {input, ..} if input.get().is_none()));
+        assert_eq!(first.input(), &input(0));
+        assert!(matches!(&last.step, AppliedStep::Reference {input, ..} if input.get().is_none()));
+        let body = pages.finish().unwrap();
+        assert_eq!(body["pages"].as_array().unwrap().len(), 2);
+        assert_eq!(last.record()["input"], input(ECONOMIC_PAGE_ROWS));
+        assert_eq!(
+            event(ECONOMIC_PAGE_ROWS - 1).input(),
+            &input(ECONOMIC_PAGE_ROWS - 1)
+        );
+        assert_eq!(first.input(), &input(0));
+    }
+
+    #[test]
+    fn frozen_configuration_moves_only_when_the_last_reader_releases_it() {
+        let config = RunConfiguration::from_record(support::config()).unwrap();
+        let original = config.record()["generation"].as_str().unwrap().as_ptr();
+        let mut copy = config.clone().into_record();
+        assert_eq!(&copy, config.record());
+        copy["generation"] = Value::Null;
+        assert_eq!(config.fingerprint(), fingerprint(config.record()));
+        let record = config.into_record();
+        assert_eq!(record["generation"].as_str().unwrap().as_ptr(), original);
+    }
 
     #[test]
     fn next_open_counts_history_without_changing_other_execution_limits() {

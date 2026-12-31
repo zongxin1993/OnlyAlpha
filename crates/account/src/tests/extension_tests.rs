@@ -329,12 +329,7 @@ fn admission_measures_only_the_prospective_command_and_reuses_the_receipt_encodi
     }
 }
 
-#[test]
-fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
-    let (mut owner, mut position) = setup(5);
-    append_valuation(&mut owner, &mut position, 1, &"b".repeat(64));
-    append_valuation(&mut owner, &mut position, 2, &"b".repeat(64));
-    let before = owner.checkpoint().unwrap();
+fn margin_fixture(owner: &Manager) -> Value {
     let mut fixture: Value =
         serde_json::from_str(include_str!("../../../../test-data/margin/common-v1.json")).unwrap();
     for field in ["engine", "runtime", "account", "gateway"] {
@@ -342,6 +337,16 @@ fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
         fixture["reserve"]["scope"][field] = owner.config[field].clone();
     }
     fixture["config"]["currency"] = owner.config["currency"].clone();
+    fixture
+}
+
+#[test]
+fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
+    let (mut owner, mut position) = setup(5);
+    append_valuation(&mut owner, &mut position, 1, &"b".repeat(64));
+    append_valuation(&mut owner, &mut position, 2, &"b".repeat(64));
+    let before = owner.checkpoint().unwrap();
+    let fixture = margin_fixture(&owner);
     let mut margin = onlyalpha_margin::Manager::new(fixture["config"].clone(), 512).unwrap();
     let effect = margin.apply(&fixture["reserve"]).unwrap();
     let input = command(20, "MARGIN", Value::Null);
@@ -370,6 +375,265 @@ fn unrepresentable_admission_does_not_change_receipts_or_accepted_state() {
         Status::Applied
     );
     assert_eq!(owner.journal_bytes, net_length(&owner) + 2);
+}
+
+#[test]
+fn minute_perpetual_rechecks_economic_version_on_repeated_position() {
+    let (base, position) = setup(5);
+    let mut source = position.checkpoint_record().unwrap().0["config"].clone();
+    source["schema_version"] = json!(2);
+    let mut config = base.config.clone();
+    config["schema_version"] = json!(3);
+    config["account_type"] = json!("LINEAR_PERPETUAL");
+    config["position_configuration"] =
+        json!(onlyalpha_position::digest(source.to_string().as_bytes()));
+    let position = onlyalpha_position::Manager::new_minute_replay(source).unwrap();
+    let mut account = Manager::new_minute_perpetual(config, &json!("d".repeat(64))).unwrap();
+    let effect = |n, version| {
+        position
+            .value(&json!({
+                "schema_version":1,"valuation":format!("valuation-{n}"),"version":n,
+                "economic_version":version,"time":n,"marks":[],
+                "position_evidence":position.checkpoint_fingerprint().unwrap()
+            }))
+            .unwrap()
+    };
+    let input = |n| command(n, "VALUATION", Value::Null);
+    account.apply_valuation(&input(1), &effect(1, 0)).unwrap();
+    let before = account.checkpoint().unwrap();
+    assert_eq!(
+        account
+            .apply_valuation(&input(2), &effect(2, 1))
+            .unwrap_err()
+            .0,
+        "ACCOUNT_VALUATION_BASIS"
+    );
+    assert_eq!(account.checkpoint().unwrap(), before);
+    assert_eq!(
+        account
+            .apply_valuation(&input(2), &effect(2, 0))
+            .unwrap()
+            .status,
+        Status::Applied
+    );
+    let after = account.checkpoint().unwrap();
+    let mut cold = account.fresh().unwrap();
+    cold.restore(&after.0, &after.1).unwrap();
+    assert_eq!(cold.checkpoint().unwrap(), after);
+}
+
+#[test]
+fn minute_margin_continues_verified_history_and_cold_replay_rejects_substitution() {
+    use onlyalpha_margin::Manager as Margin;
+    use std::sync::Arc;
+
+    // 受控的线性净仓和标记价维护额。保证金历史全部由独立生产方签发。
+    let mut config = setup(5).0.config.clone();
+    config["schema_version"] = json!(3);
+    config["account_type"] = json!("LINEAR_PERPETUAL");
+    let fresh = || Manager::new_minute_replay(config.clone()).unwrap();
+    let mut account = fresh();
+    let mut fixture = margin_fixture(&account);
+    fixture["config"]["observation_capacity"] = json!(8);
+    fixture["config"]["entry_profile"] = json!("LINEAR_NETTING_CROSS");
+    let mut producer = Margin::new(fixture["config"].clone(), 512).unwrap();
+    let mut alternate = producer.clone();
+    let mut reserve = fixture["reserve"].clone();
+    reserve["quantity"] = json!("1");
+    let envelope = |n| command(n, "MARGIN", Value::Null);
+    let first = producer.apply(&reserve).unwrap();
+    let id = first.record()["after"]["id"].as_str().unwrap().to_owned();
+    account.apply_margin(&envelope(1), &first).unwrap();
+    assert_eq!(account.state()["margin_owner"], producer.checkpoint());
+    assert_eq!(account.snapshot()["reserved_margin"], "1.00");
+    let mut other = reserve.clone();
+    other["source_ref"] = json!("source-X");
+    alternate.apply(&other).unwrap();
+
+    let next = |margin: &Margin, n: u64, maintenance: &str| {
+        let state = margin.snapshot(&id).unwrap();
+        let mut input = reserve.clone();
+        input["id"] = json!(format!("command-{n}"));
+        input["source_ref"] = json!(format!("source-{n}"));
+        input["reservation"] = json!(id);
+        input["expected_version"] = state["version"].clone();
+        input["before_hash"] = json!(onlyalpha_margin::digest(&state));
+        input["time"] = json!(n);
+        input["maintenance"] = json!(maintenance);
+        if n == 2 {
+            input["action"] = json!("OCCUPY");
+            input["source_trade"] = json!("trade-2");
+        } else {
+            input["schema_version"] = json!(2);
+            input["action"] = json!("MARK_MAINTENANCE");
+            input["amount"] = json!("0.00");
+        }
+        input
+    };
+    for (n, maintenance) in [(2, "0.20"), (3, "0.21"), (4, "0.19")] {
+        let input = next(&producer, n, maintenance);
+        let effect = producer.apply(&input).unwrap();
+        alternate.apply(&input).unwrap();
+        assert_eq!(
+            account.apply_margin(&envelope(n), &effect).unwrap().status,
+            Status::Applied
+        );
+        assert_eq!(account.state()["margin_owner"], producer.checkpoint());
+        let snapshot = account.snapshot();
+        assert_eq!(snapshot["occupied_margin"], "1.00");
+        assert_eq!(snapshot["maintenance_required"], maintenance);
+        assert_eq!(snapshot["available_margin"], "99.00");
+    }
+    let saved = account.checkpoint().unwrap();
+    let mut fork = account.clone();
+    let shared = |a: &Manager, b: &Manager| {
+        Arc::ptr_eq(
+            a.state.margin_owner.as_ref().unwrap(),
+            b.state.margin_owner.as_ref().unwrap(),
+        )
+    };
+    assert!(shared(&account, &fork));
+
+    // 首笔来源不同，状态和末条记录完全一致。即使重新计算外层摘要也不能替换历史。
+    let foreign = alternate.checkpoint();
+    let original = producer.checkpoint();
+    assert_eq!(foreign["states"], original["states"]);
+    assert_eq!(foreign["records"][3], original["records"][3]);
+    assert_ne!(foreign["records"][0], original["records"][0]);
+    let mut tampered = capture(&account);
+    tampered["state"]["margin_owner"] = foreign;
+    let (bytes, hash) = encode(&tampered);
+    assert_eq!(bytes.len(), saved.0.len());
+    assert!(fork.restore(&bytes, &hash).is_err());
+    let input = next(&producer, 5, "0.23");
+    let wrong = alternate.apply(&input).unwrap();
+    assert_eq!(
+        fork.apply_margin(&envelope(5), &wrong).unwrap_err().0,
+        "ACCOUNT_MARGIN_PRODUCER_BEFORE"
+    );
+
+    // 生产方已接受新预留，账户抵押不足时必须连同候选保证金状态一起回滚。
+    let mut excess = reserve.clone();
+    excess["id"] = json!("excess");
+    excess["source_ref"] = json!("source-excess");
+    excess["source_order"] = json!("second-order");
+    excess["scope"]["request"] = json!("request-2");
+    excess["time"] = json!(5);
+    excess["amount"] = json!("100.00");
+    let rejected = producer.clone().apply(&excess).unwrap();
+    assert_eq!(
+        fork.apply_margin(&envelope(5), &rejected).unwrap_err().0,
+        "ACCOUNT_MARGIN_ADMISSION"
+    );
+    assert!(shared(&account, &fork));
+    assert_eq!(fork.state(), account.state());
+    assert_eq!(fork.checkpoint().unwrap(), saved);
+
+    let mut cold = fresh();
+    replay_count();
+    cold.restore(&saved.0, &saved.1).unwrap();
+    assert_eq!(replay_count(), 4);
+    assert_eq!(cold.checkpoint().unwrap(), saved);
+    let effect = producer.apply(&input).unwrap();
+    for current in [&mut fork, &mut cold] {
+        assert_eq!(
+            current.apply_margin(&envelope(5), &effect).unwrap().status,
+            Status::Applied
+        );
+        assert_eq!(
+            current.apply_margin(&envelope(5), &effect).unwrap().status,
+            Status::Duplicate
+        );
+        assert_eq!(current.state()["margin_owner"], producer.checkpoint());
+        assert_eq!(current.snapshot()["maintenance_required"], "0.23");
+    }
+    assert_eq!(fork.checkpoint().unwrap(), cold.checkpoint().unwrap());
+    assert!(!shared(&account, &fork));
+    assert_eq!(account.state()["margin_owner"], original);
+    assert_eq!(account.checkpoint().unwrap(), saved);
+
+    // 第 3 到 10 笔正好用完显式的八次观测额度，下一笔变价属于新的输入事务。
+    for (n, maintenance) in [
+        (6, "0.24"),
+        (7, "0.25"),
+        (8, "0.26"),
+        (9, "0.27"),
+        (10, "0.28"),
+    ] {
+        assert!(!producer.observation_capacity_reached());
+        let input = next(&producer, n, maintenance);
+        let effect = producer.apply(&input).unwrap();
+        assert_eq!(
+            fork.apply_margin(&envelope(n), &effect).unwrap().status,
+            Status::Applied
+        );
+    }
+    assert!(producer.observation_capacity_reached());
+    let confirmed = json!({"amount":"0.28", "time":10, "source_ref":"source-10"});
+    assert_eq!(fork.snapshot()["last_confirmed_maintenance"], confirmed);
+    let mut missing = next(&producer, 11, "0.29");
+    missing["action"] = json!("MARK_UNAVAILABLE");
+    let effect = producer.apply(&missing).unwrap();
+    let mut input = envelope(11);
+    input["cause"] = json!("c".repeat(64));
+    assert_eq!(
+        fork.apply_margin(&input, &effect).unwrap().status,
+        Status::Applied
+    );
+    let snapshot = fork.snapshot();
+    assert_eq!(snapshot["status"], "RECONCILING");
+    assert_eq!(snapshot["flags"], json!(["MAINTENANCE_UNAVAILABLE"]));
+    assert_eq!(snapshot["maintenance_status"], "UNAVAILABLE");
+    assert_eq!(snapshot.get("maintenance_required"), Some(&Value::Null));
+    assert_eq!(snapshot.get("maintenance_to_equity"), Some(&Value::Null));
+    assert_eq!(snapshot["last_confirmed_maintenance"], confirmed);
+    assert_eq!(fork.state()["margin_owner"], producer.checkpoint());
+    assert_eq!(
+        fork.state()["margin"][id.as_str()]["observation_gap"],
+        json!({"kind":"MARK_UNAVAILABLE", "source_ref":"source-11", "time":11,
+               "source_fingerprint":missing["source_fingerprint"]})
+    );
+    let gap = fork.checkpoint().unwrap();
+    let mut restored = fresh();
+    restored.restore(&gap.0, &gap.1).unwrap();
+    assert_eq!(restored.snapshot(), snapshot);
+    assert_eq!(restored.state(), fork.state());
+    assert_eq!(restored.checkpoint().unwrap(), gap);
+
+    // 普通 V5 即使与分钟账户同属永续，也不能采纳绑定了分段分钟输入的效果。
+    let pin = json!("d".repeat(64));
+    let mut pinned = fixture["config"].clone();
+    pinned["observation_capacity"] = json!(512);
+    pinned["model_notional_limit"] = Value::Null;
+    pinned["minute_input_pin"] = pin.clone();
+    let mut segmented = Margin::new(pinned, 512).unwrap();
+    let effect = segmented.apply(&reserve).unwrap();
+    let matching = || Manager::new_minute_perpetual(config.clone(), &pin).unwrap();
+    let mut bound = matching();
+    assert_eq!(
+        bound.apply_margin(&envelope(1), &effect).unwrap().status,
+        Status::Applied
+    );
+    assert_eq!(bound.state()["margin_owner"], segmented.checkpoint());
+    let checkpoint = bound.checkpoint().unwrap();
+    for mut unbound in [
+        Manager::new_checkpoint5(config.clone()).unwrap(),
+        fresh(),
+        Manager::new_minute_perpetual(config.clone(), &json!("e".repeat(64))).unwrap(),
+    ] {
+        let empty = unbound.checkpoint().unwrap();
+        assert_eq!(
+            unbound.apply_margin(&envelope(1), &effect).unwrap_err().0,
+            "ACCOUNT_MARGIN_CONFIGURATION"
+        );
+        assert_eq!(unbound.checkpoint().unwrap(), empty);
+        assert!(unbound.restore(&checkpoint.0, &checkpoint.1).is_err());
+        assert_eq!(unbound.checkpoint().unwrap(), empty);
+    }
+    let mut recovered = matching();
+    recovered.restore(&checkpoint.0, &checkpoint.1).unwrap();
+    assert_eq!(recovered.state(), bound.state());
+    assert_eq!(recovered.checkpoint().unwrap(), checkpoint);
 }
 
 #[test]

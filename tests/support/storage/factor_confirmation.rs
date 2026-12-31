@@ -72,6 +72,7 @@ fn proposal(asset_name: &str, source_text: &str) -> StageFactorProposal {
         usage_summary: "验证只用闭合记录".to_owned(),
         hypothesis: "上一个已闭合时点可观察".to_owned(),
         expected_proposal_fingerprint: None,
+        expected_revision_fingerprint: None,
         expected_draft_fingerprint: None,
         expected_display_fingerprint: None,
     }

@@ -1,6 +1,6 @@
 //! 已签发的限价模拟。成交柱取自正式来源，交易限制与费率是冻结模型参数。
 use super::{MINUTE, Result, SPOT, TIMING, USDM, checked, require, timestamp};
-use crate::admission::{SPOT_MINUTE_ENTRY, USDM_MINUTE_ENTRY};
+use crate::admission::{SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY, USDM_MINUTE_ENTRY};
 use onlyalpha_broker::digest;
 use onlyalpha_domain::{
     base::OnlyDomainModel, calendar::OnlyTradingCalendar, instrument::OnlyInstrument,
@@ -99,6 +99,11 @@ pub(crate) fn cash_text(raw: &Value) -> Result<&str> {
     Ok(value)
 }
 
+// 保持各市场原有排空时钟，不能在页尾提前终结挂单。
+pub(super) fn terminal_at(spot: bool, end: i64) -> i64 {
+    end + if spot { 1 } else { 1_000 }
+}
+
 pub(crate) fn run_model(
     profile: &str,
     simulation: &Value,
@@ -124,7 +129,29 @@ pub(crate) fn run_model(
     } else {
         "quantity"
     };
-    let mean = profile == SPOT && definition["factors"].get("fast").is_some();
+    // 权重由策略修订声明。fast、slow、close 也可作为组合别名，不能据此推断入口。
+    let mut weights = Value::Null;
+    if params
+        .as_object()
+        .is_some_and(|p| p.keys().any(|k| k.starts_with("weight_q18_")))
+    {
+        let decoded =
+            checked(onlyalpha_strategy::definition::StrategyDefinition::from_record(definition))?;
+        let entry = if profile == SPOT {
+            SPOT_BLEND_ENTRY
+        } else {
+            USDM_BLEND_ENTRY
+        };
+        let aliases = checked(crate::admission::blend_weights(&decoded, entry))?;
+        weights = json!({});
+        for alias in aliases.keys() {
+            weights[alias] = json!(super::number(
+                &params[format!("weight_q18_{alias}")],
+                "integer"
+            )?);
+        }
+    }
+    let mean = weights.is_null() && profile == SPOT && definition["factors"].get("fast").is_some();
     if mean {
         require(
             params.as_object().is_some_and(|p| p.len() == 3)
@@ -132,7 +159,7 @@ pub(crate) fn run_model(
             "MINUTE_MEAN_PARAMETERS",
         )?;
     }
-    let settings = json!({"mean":mean,"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
+    let settings = json!({"mean":mean,"weights_q18":weights,"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
         "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
         "initial_cash":cash,"source_rules":simulation});
     build(profile, &instrument, start, end, false, Some(&settings))
@@ -152,9 +179,15 @@ fn build(
         (DAY, DAY + 1440 * MINUTE)
     };
     let mean = settings.is_some_and(|p| p["mean"] == true);
-    if mean {
+    let blend = settings.is_some_and(|p| p["weights_q18"].is_object());
+    let continuous = blend || mean;
+    if continuous {
         require(
-            profile == SPOT
+            (profile == SPOT
+                || (blend
+                    && profile == USDM
+                    && start_ns % (1440 * MINUTE) == 0
+                    && end_ns % (1440 * MINUTE) == 0))
                 && start_ns >= 0
                 && end_ns <= i64::MAX - 1000
                 && end_ns > start_ns
@@ -190,7 +223,9 @@ fn build(
                 spot_instrument()
             },
             "BINANCE_SPOT",
-            if mean {
+            if blend {
+                SPOT_BLEND_ENTRY
+            } else if mean {
                 crate::admission::MOVING_AVERAGE_ENTRY
             } else {
                 SPOT_MINUTE_ENTRY
@@ -203,7 +238,11 @@ fn build(
         USDM => (
             original.clone(),
             "BINANCE_USDM",
-            USDM_MINUTE_ENTRY,
+            if blend {
+                USDM_BLEND_ENTRY
+            } else {
+                USDM_MINUTE_ENTRY
+            },
             "NEXT_BAR_LINEAR_PERPETUAL",
             "0.002",
             "0.0005",
@@ -250,11 +289,17 @@ fn build(
     )?;
     let calendar = calendar(profile)?;
     let start = checked(timestamp(start_ns).to_datetime_exact())?.to_string();
-    // 规则终点不含端点，精度为微秒。双均线可在最后一根收盘时发单，
+    // 规则终点不含端点，精度为微秒。连续信号可在最后一根收盘时发单，
     // 只覆盖该决策时刻，不改变行情终点和券商按纳秒处理的到期时刻。
-    let end =
-        checked(timestamp(if spot && !mean { end_ns } else { end_ns + 1000 }).to_datetime_exact())?
-            .to_string();
+    let end = checked(
+        timestamp(if spot && !continuous {
+            end_ns
+        } else {
+            end_ns + 1000
+        })
+        .to_datetime_exact(),
+    )?
+    .to_string();
     let mut policy = json!({"compiled_policy_version":2,"market_product":market,
         "instrument_id":id,"provider_status":"TRADING","scenario":model_id,
         "rules_authority":{"author":"OnlyAlpha","source":"ONLYALPHA_OFFLINE_SIMULATION","purpose":"OFFICIAL_MINUTE_MODEL"},
@@ -324,8 +369,11 @@ fn build(
         ] {
             model[k] = params[k].clone();
         }
-        if mean {
-            model["venue_config"]["matching"]["expire_at_ns"] = json!(end_ns + 1);
+        if blend {
+            model["weights_q18"] = params["weights_q18"].clone();
+        }
+        if continuous {
+            model["venue_config"]["matching"]["expire_at_ns"] = json!(terminal_at(spot, end_ns));
             let fields = model.as_object_mut().ok_or("MINUTE_MODEL")?;
             fields.remove("open_at_ns");
             fields.remove("close_at_ns");
@@ -348,7 +396,7 @@ fn build(
                             &price,
                             &qty,
                             checked(
-                                timestamp(if mean {
+                                timestamp(if continuous {
                                     start_ns + MINUTE
                                 } else {
                                     super::number(params, at)?

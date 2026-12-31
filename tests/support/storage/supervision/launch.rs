@@ -87,11 +87,12 @@ async fn candidate(queue: &Queue, mut request: Value, receipt: &Value) -> (Strin
     assert_eq!(frozen["warmup_rows"], 2);
     let start = request["observations_start_ns"].as_i64().unwrap();
     let end = request["observations_end_ns"].as_i64().unwrap();
+    let source = crate::research_novelty::single_source(&request);
     let dataset = observe_dataset(
         frozen["materialization_id"].as_str().unwrap(),
         DatasetInput {
-            scope: &request["source_scope"],
-            source_revision_fingerprint: request["source_revision_fingerprint"].as_str().unwrap(),
+            scope: &source["source_scope"],
+            source_revision_fingerprint: source["source_revision_fingerprint"].as_str().unwrap(),
             observations_start_ns: start,
             observations_end_ns: end,
             warmup_rows: 2,

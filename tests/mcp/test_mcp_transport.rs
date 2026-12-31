@@ -6,12 +6,17 @@ use client::Agent;
 const OBSERVE: &str = "mcp-onlyalpha-read-only-test-bearer";
 const OPERATE: &str = "mcp-onlyalpha-operator-test-bearer";
 const HTTP: &str = "mcp-onlyalpha-http-only-test-bearer";
+const PROPOSER: &str = concat!(
+    "oa-proposal-v1.5664c190-de01-4d32-9dbc-8fdf78c81260.",
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+);
 
 async fn endpoint() -> Endpoint {
     let config = json!([
         {"subject":"reader","access":"observe","token_sha256":sha256_hex(OBSERVE.as_bytes()),"mcp":true},
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(OPERATE.as_bytes()),"mcp":true},
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(HTTP.as_bytes())},
+        {"subject":"reader","access":"factor_proposer","token_sha256":sha256_hex(PROPOSER.as_bytes()),"mcp":true},
     ]);
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = Endpoint::listen(
@@ -24,22 +29,167 @@ async fn endpoint() -> Endpoint {
     host
 }
 
+const OBSERVE_TOOLS: &[&str] = &[
+    "discover_runtime",
+    "list_research_blends",
+    "list_market_data",
+    "read_market_bars",
+    "list_factors",
+    "list_strategies",
+    "inspect_factor",
+    "inspect_strategy",
+    "compare_strategy_research",
+    "compare_strategy_blend",
+    "validate_factor",
+    "research_preparation",
+    "observe_novelty",
+    "research_receipt",
+    "research_run",
+    "research_member",
+    "research_analysis",
+    "research_correlations",
+    "research_decay",
+    "research_blend",
+    "observe_research_blend",
+    "inspect_research_blend",
+    "research_blend_history",
+    "compare_research",
+    "research_history",
+    "read_preparation",
+    "backtest_receipt",
+    "backtest_run",
+    "statistics",
+    "backtest_details",
+    "backtest_trades",
+    "backtest_curve",
+    "compare_backtests",
+    "backtest_history",
+    "backtest_analysis",
+    "backtest_comparison",
+    "backtest_positions",
+    "backtest_daily",
+    "backtest_research",
+];
+
+async fn check_runtime_discovery(host: &mut Endpoint, read: &Agent) {
+    use super::tests::reply_once;
+    let name = "discover_runtime";
+    for (query, code) in [
+        (json!({"purpose":"RESEARCH","subject":"writer"}), "INVALID"),
+        (
+            json!({"purpose":"BACKTEST","market":"BINANCE_SPOT"}),
+            "INVALID",
+        ),
+        (
+            json!({"purpose":"BACKTEST","market":"BINANCE_USDM",
+            "profile":"BTC_SPOT_MINUTE_BACKTEST_V1"}),
+            "CAPABILITY_NOT_READY",
+        ),
+    ] {
+        assert_eq!(read.result(name, &query, true).await, json!({"code":code}));
+    }
+    assert!(host.calls.is_empty());
+    for query in [
+        json!({"purpose":"RESEARCH"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_SPOT","profile":"BTC_SPOT_NEXT_OPEN_BACKTEST_V1"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_SPOT","profile":"BTC_SPOT_MINUTE_BACKTEST_V1"}),
+        json!({"purpose":"BACKTEST","market":"BINANCE_USDM","profile":"BTC_USDM_MINUTE_BACKTEST_V1"}),
+    ] {
+        let pin = (query["purpose"] == "BACKTEST").then(|| "e".repeat(64));
+        let expected = json!({"runtime_generation_fingerprint":"d".repeat(64),
+            "release_manifest_fingerprint":pin});
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(host, name, false, &query, &expected)
+        );
+        assert_eq!(answer, expected);
+    }
+}
+
+async fn check_proposal_tools(host: &mut Endpoint, read: &Agent, write: &Agent) {
+    use super::tests::{factor_examples, reply_once};
+    let proposer = Agent::connect(host.address, PROPOSER).await;
+    let tools = proposer.0.list_all_tools().await.unwrap();
+    let examples = factor_examples();
+    let operations = [
+        "read_factor_bases",
+        "stage_factor_proposal",
+        "observe_factor_proposal",
+    ];
+    assert_eq!(tools.len(), operations.len());
+    for name in operations {
+        let (_, _, query, reply) = examples.iter().find(|(_, op, _, _)| *op == name).unwrap();
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(name != "stage_factor_proposal")
+        );
+        assert_eq!(tool.input_schema["additionalProperties"], false);
+        let required = tool.input_schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), query.as_object().unwrap().len());
+        assert!(
+            required
+                .iter()
+                .all(|field| query.get(field.as_str().unwrap()).is_some())
+        );
+        for caller in [read, write] {
+            assert_eq!(
+                caller.result(name, query, true).await,
+                json!({"code":"DENIED"})
+            );
+        }
+        let mut invalid = query.clone();
+        invalid["credential"] = json!("不得从正文指定凭据");
+        assert_eq!(
+            proposer.result(name, &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+        assert!(host.calls.is_empty());
+        // 提案范围不包含通用 operate，即使登记新提案也保持该边界。
+        let (answer, ()) = tokio::join!(
+            proposer.result(name, query, false),
+            reply_once(host, name, false, query, reply)
+        );
+        assert_eq!(answer, *reply);
+    }
+    for name in [
+        "discover_runtime",
+        "list_research_blends",
+        "read_market_bars",
+        "admit_backtest",
+    ] {
+        assert_eq!(
+            proposer.result(name, &json!({}), true).await,
+            json!({"code":"DENIED"})
+        );
+    }
+    for name in [
+        "grant_factor_proposals",
+        "confirm_factor_proposal",
+        "publish_factor",
+    ] {
+        assert!(
+            proposer
+                .0
+                .call_tool(rmcp::model::CallToolRequestParams::new(name))
+                .await
+                .is_err()
+        );
+    }
+    assert!(host.calls.is_empty());
+    proposer.close().await;
+}
+
 #[tokio::test]
 async fn negotiates_and_filters_the_actual_catalog() {
+    use super::tests::{
+        inspection_example, invalid_inspections, invalid_market_bar_queries,
+        invalid_report_queries, invalid_research, invalid_strategy_queries, market_bar_examples,
+        reply_once, report_examples, research_example, strategy_examples,
+    };
     let mut host = endpoint().await;
     let read = Agent::connect(host.address, OBSERVE).await;
-    let mut names = vec![
-        "validate_factor",
-        "research_preparation",
-        "observe_novelty",
-        "research_receipt",
-        "research_run",
-        "research_member",
-        "read_preparation",
-        "backtest_receipt",
-        "backtest_run",
-        "statistics",
-    ];
+    let mut names = OBSERVE_TOOLS.to_vec();
     let catalog = read.0.list_all_tools().await.unwrap();
     let keys = |tools: &[rmcp::model::Tool]| {
         let mut keys: Vec<_> = tools.iter().map(|t| t.name.to_string()).collect();
@@ -51,13 +201,227 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let statistics = catalog.iter().find(|t| t.name == "statistics").unwrap();
     let description = statistics.description.as_deref().unwrap();
     assert!(description.contains("现货") && description.contains("线性永续"));
+    check_runtime_discovery(&mut host, &read).await;
     assert_eq!(
         read.result("admit_research", &json!({}), true).await["code"],
         "DENIED"
     );
-    read.close().await;
+    let cursor = format!("{}.{}", "a".repeat(64), "b".repeat(64));
+    let [(_, save_op, save, revision), observe, inspect, history] = super::tests::blend_examples();
+    let read_tool = |name: &str, query: &Value| {
+        let tool = catalog.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(true)
+        );
+        let required = tool.input_schema["required"].as_array().unwrap();
+        let fields = query.as_object().unwrap();
+        assert_eq!(required.len(), fields.len());
+        for key in fields.keys() {
+            assert!(required.iter().any(|v| v == key.as_str()), "{name}.{key}");
+        }
+        tool
+    };
+    for (name, query) in [
+        (
+            "list_market_data",
+            json!({"purpose":"BACKTEST","limit":32,"cursor":null}),
+        ),
+        ("list_factors", json!({"limit":1,"cursor":null})),
+        ("list_strategies", json!({"limit":1,"cursor":cursor})),
+        ("list_research_blends", json!({"limit":1,"cursor":null})),
+    ] {
+        read_tool(name, &query);
+        for (key, value) in [
+            ("owner", json!("writer")),
+            ("limit", json!(33)),
+            ("cursor", json!(cursor.to_uppercase())),
+            ("purpose", json!("LIVE")),
+        ] {
+            let mut invalid = query.clone();
+            invalid[key] = value;
+            assert_eq!(
+                read.result(name, &invalid, true).await,
+                json!({"code":"INVALID"}),
+                "{name}.{key}"
+            );
+        }
+        assert!(host.calls.is_empty());
+        let page = if name == "list_research_blends" {
+            json!({"items":[revision],"next_cursor":null})
+        } else {
+            json!({"items":[],"next_cursor":null})
+        };
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(&mut host, name, false, &query, &page)
+        );
+        assert_eq!(answer, page);
+    }
+    let bars = "read_market_bars";
+    let [(first, first_page), (last, last_page)] = market_bar_examples();
+    let schema = &read_tool(bars, &first).input_schema;
+    assert_eq!(schema["additionalProperties"], false);
+    assert_eq!(schema["properties"]["limit"]["minimum"], 1);
+    assert_eq!(schema["properties"]["limit"]["maximum"], 128);
+    for invalid in invalid_market_bar_queries(&first) {
+        assert_eq!(
+            read.result(bars, &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        read.result(bars, &first, false),
+        reply_once(&mut host, bars, false, &first, &first_page)
+    );
+    assert_eq!(answer, first_page);
+    let (wire, record, reply) = inspection_example();
+    read_tool("inspect_factor", &wire);
+    for invalid in invalid_inspections(&wire) {
+        assert_eq!(
+            read.result("inspect_factor", &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        read.result("inspect_factor", &wire, false),
+        reply_once(&mut host, "inspect_factor", false, &record, &reply)
+    );
+    assert_eq!(answer, reply);
+    assert_eq!(read.result(save_op, &save, true).await["code"], "DENIED");
+    for (_, name, query, reply) in strategy_examples()
+        .into_iter()
+        .chain(report_examples())
+        .chain([observe, inspect, history])
+    {
+        let tool = read_tool(name, &query);
+        if matches!(name, "compare_strategy_research" | "backtest_research") {
+            let research = &tool.input_schema["properties"]["research"];
+            assert_eq!(research["minItems"], 1);
+            assert_eq!(research["maxItems"], 8);
+            assert_eq!(research["items"]["additionalProperties"], false);
+            let required = research["items"]["required"].as_array().unwrap();
+            assert_eq!(required.len(), 3);
+            for key in ["alias", "run_id", "publication_fingerprint"] {
+                assert!(required.iter().any(|field| field == key));
+            }
+        }
+        let properties = &tool.input_schema["properties"];
+        if matches!(name, "research_blend" | "compare_strategy_blend") {
+            let components = &properties["components"];
+            assert_eq!(components["minItems"], 2);
+            assert_eq!(components["maxItems"], 8);
+            let member = &components["items"];
+            assert_eq!(member["additionalProperties"], false);
+            let required = member["required"].as_array().unwrap();
+            assert_eq!(required.len(), 4);
+            for key in ["alias", "run_id", "publication_fingerprint", "weight"] {
+                assert!(required.iter().any(|field| field == key));
+                assert_eq!(member["properties"][key]["type"], "string");
+            }
+            assert_eq!(
+                member["properties"]["weight"]["pattern"],
+                "^-?0[.][0-9]{0,17}[1-9]$"
+            );
+            if name == "compare_strategy_blend" {
+                assert_eq!(
+                    properties["configuration_fingerprint"]["pattern"],
+                    "^[0-9a-f]{64}$"
+                );
+            }
+        }
+        if matches!(name, "backtest_history" | "research_history") {
+            assert_eq!(properties["limit"]["minimum"], 1);
+            assert_eq!(properties["limit"]["maximum"], 32);
+            assert_eq!(
+                properties["cursor"]["pattern"],
+                "^[0-9a-f]{64}[.][0-9a-f]{64}$"
+            );
+            if name == "backtest_history" {
+                assert!(!properties["market"].to_string().contains("$ref"));
+            } else {
+                assert!(properties.get("factor_id").is_some());
+                assert!(properties.get("factor_revision_fingerprint").is_some());
+                assert!(properties.get("instrument_id").is_some());
+                assert!(properties.get("market").is_none());
+            }
+        }
+        if matches!(
+            name,
+            "backtest_trades"
+                | "backtest_curve"
+                | "backtest_analysis"
+                | "backtest_comparison"
+                | "backtest_positions"
+                | "backtest_daily"
+                | "backtest_research"
+        ) {
+            assert_eq!(properties["limit"]["minimum"], 1);
+            assert_eq!(properties["limit"]["maximum"], 128);
+            assert_eq!(
+                properties["cursor"]["pattern"],
+                "^[1-9][0-9]*[.][0-9a-f]{64}$"
+            );
+        }
+        if matches!(name, "compare_backtests" | "compare_research") {
+            for side in ["left", "right"] {
+                assert_eq!(properties[side]["additionalProperties"], false);
+                let required = properties[side]["required"].as_array().unwrap();
+                assert_eq!(required.len(), 2);
+                for key in ["run_id", "publication_fingerprint"] {
+                    assert!(required.iter().any(|field| field == key));
+                }
+            }
+        }
+        if matches!(
+            name,
+            "backtest_comparison" | "research_correlations" | "research_decay"
+        ) {
+            let runs = &properties["runs"];
+            assert_eq!(runs["minItems"], 2);
+            assert_eq!(runs["maxItems"], 8);
+            assert_eq!(runs["items"]["additionalProperties"], false);
+            let required = runs["items"]["required"].as_array().unwrap();
+            assert_eq!(required.len(), 2);
+            for key in ["run_id", "publication_fingerprint"] {
+                assert!(required.iter().any(|field| field == key));
+            }
+        }
+        let invalid = if matches!(name, "inspect_strategy" | "compare_strategy_research") {
+            invalid_strategy_queries(&query)
+        } else {
+            invalid_report_queries(&query)
+        };
+        for invalid in invalid {
+            assert_eq!(
+                read.result(name, &invalid, true).await,
+                json!({"code":"INVALID"})
+            );
+        }
+        assert!(host.calls.is_empty());
+        let (answer, ()) = tokio::join!(
+            read.result(name, &query, false),
+            reply_once(&mut host, name, false, &query, &reply)
+        );
+        assert_eq!(answer, reply);
+    }
+    let (wire, record, reply) = research_example();
+    assert_eq!(
+        read.result("prepare_research", &wire, true).await["code"],
+        "DENIED"
+    );
     let write = Agent::connect(host.address, OPERATE).await;
+    check_proposal_tools(&mut host, &read, &write).await;
+    let (answer, ()) = tokio::join!(
+        write.result(bars, &last, false),
+        reply_once(&mut host, bars, true, &last, &last_page)
+    );
+    assert_eq!(answer, last_page);
+    read.close().await;
     names.extend([
+        "save_research_blend",
         "prepare_research",
         "issue_novelty",
         "admit_research",
@@ -69,6 +433,34 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let catalog = write.0.list_all_tools().await.unwrap();
     assert_eq!(keys(&catalog), names);
     for tool in &catalog {
+        if matches!(
+            tool.name.as_ref(),
+            "prepare_research" | "issue_novelty" | "observe_novelty" | "admit_research"
+        ) {
+            let required = tool.input_schema["required"].as_array().unwrap();
+            assert_eq!(required.len(), wire.as_object().unwrap().len());
+            for name in wire.as_object().unwrap().keys() {
+                assert!(
+                    required.iter().any(|v| v == name.as_str()),
+                    "{}.{name}",
+                    tool.name
+                );
+            }
+            let props = &tool.input_schema["properties"];
+            assert!(props.get("source_scope").is_none());
+            assert!(props.get("source_revision_fingerprint").is_none());
+            assert_eq!(props["sources"]["minItems"], 1);
+            let item = &props["sources"]["items"];
+            assert_eq!(item["additionalProperties"], false);
+            assert_eq!(
+                item["properties"]["source_revision_fingerprint"]["type"],
+                "string"
+            );
+            assert_eq!(
+                item["properties"]["source_scope"]["properties"]["start_ns"]["type"],
+                "string"
+            );
+        }
         if tool.name == "prepare_backtest" {
             let properties = &tool.input_schema["properties"];
             assert_eq!(properties["initial_cash"]["type"], "string");
@@ -78,13 +470,67 @@ async fn negotiates_and_filters_the_actual_catalog() {
             ));
         }
         assert_eq!(tool.input_schema["type"], "object");
-        assert_eq!(tool.input_schema["additionalProperties"], false);
+        if tool.name == "discover_runtime" {
+            assert_eq!(
+                tool.annotations.as_ref().unwrap().read_only_hint,
+                Some(true)
+            );
+            let variants = tool.input_schema["oneOf"].as_array().unwrap();
+            assert_eq!(variants.len(), 2);
+            for purpose in ["RESEARCH", "BACKTEST"] {
+                let variant = variants
+                    .iter()
+                    .find(|v| v["properties"]["purpose"]["enum"] == json!([purpose]))
+                    .unwrap();
+                assert_eq!(variant["type"], "object");
+                assert_eq!(variant["additionalProperties"], false);
+                let required = variant["required"].as_array().unwrap();
+                assert!(required.iter().any(|f| f == "purpose"));
+                if purpose == "BACKTEST" {
+                    assert!(required.iter().any(|f| f == "market"));
+                    assert!(required.iter().any(|f| f == "profile"));
+                } else {
+                    assert_eq!(variant["properties"].as_object().unwrap().len(), 1);
+                }
+            }
+        } else {
+            assert_eq!(tool.input_schema["additionalProperties"], false);
+        }
         assert!(
             !json!(tool.input_schema.as_ref())
                 .to_string()
                 .contains("$ref")
         );
     }
+    let tool = catalog.iter().find(|t| t.name == save_op).unwrap();
+    assert_eq!(
+        tool.annotations.as_ref().unwrap().read_only_hint,
+        Some(false)
+    );
+    for bad in invalid_report_queries(&save) {
+        assert_eq!(
+            write.result(save_op, &bad, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        write.result(save_op, &save, false),
+        reply_once(&mut host, save_op, true, &save, &revision)
+    );
+    assert_eq!(answer, revision);
+    for invalid in invalid_research(&wire) {
+        assert_eq!(
+            write.result("prepare_research", &invalid, true).await,
+            json!({"code":"INVALID"})
+        );
+    }
+    assert!(host.calls.is_empty());
+    let (answer, ()) = tokio::join!(
+        write.result("prepare_research", &wire, false),
+        reply_once(&mut host, "prepare_research", true, &record, &reply)
+    );
+    assert_eq!(answer, reply);
     for (name, body, code) in [
         (
             "admit_backtest",
@@ -200,7 +646,10 @@ async fn rejects_invalid_envelopes_before_dispatch() {
     );
     assert!(host.calls.try_recv().is_err());
     let client = Agent::connect(host.address, OBSERVE).await;
-    assert_eq!(client.0.list_all_tools().await.unwrap().len(), 10);
+    assert_eq!(
+        client.0.list_all_tools().await.unwrap().len(),
+        OBSERVE_TOOLS.len()
+    );
     client.close().await;
     host.close().await.unwrap();
 }
@@ -347,7 +796,10 @@ async fn default_http_port_accepts_only_the_bound_authority() {
             assert_eq!(reply.status().as_u16(), status, "{address} Host={host}");
             if status == 200 {
                 let v = parse_record(&reply.bytes().await.unwrap(), MAX_INPUT).unwrap();
-                assert_eq!(v["result"]["tools"].as_array().unwrap().len(), 10);
+                assert_eq!(
+                    v["result"]["tools"].as_array().unwrap().len(),
+                    OBSERVE_TOOLS.len()
+                );
             }
         }
         assert!(received.try_recv().is_err());

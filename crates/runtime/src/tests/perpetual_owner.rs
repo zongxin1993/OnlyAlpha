@@ -198,8 +198,16 @@ fn accepted_open(quantity: &str) -> (PerpetualSessionOwner, MemoryBroker, Value,
     let (mut owner, mut broker, fixture) = fixture();
     let mark =
         owner.session().configuration().record()["perpetual"]["source_rows"][0]["facts"][0].clone();
-    owner.apply_mark(&mark, &broker, BEFORE_FUNDING).unwrap();
+    owner
+        .apply_finite_reference(Cow::Owned(mark), &broker, BEFORE_FUNDING, None)
+        .unwrap();
     let at = prepare_market(&mut owner, 0);
+    assert!(
+        owner
+            .instrument_open_orders(&at, &owner.instrument)
+            .unwrap()
+            .is_empty()
+    );
     let order_intent = long_intent(&owner, OnlyOrderSide::Buy, quantity);
     let command = owner.admit(&order_intent, &at).unwrap().command.unwrap();
     broker
@@ -258,6 +266,10 @@ fn funding_pending_blocks_new_opens_while_a_proved_cancellation_releases_unused_
 
     let now = OnlyTimestamp::from_unix_nanos((BEFORE_FUNDING + 3).into());
     let account = owner.account(&now).unwrap();
+    let pending = owner.instrument_open_orders(&now, &instrument).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].filled_quantity, "1".parse().unwrap());
+    assert_eq!(pending[0].remaining_quantity, Some("1".parse().unwrap()));
     assert_eq!(account.positions()[0].instrument(), &instrument);
     assert_eq!(account.positions()[0].side(), OnlyPositionSide::Long);
     assert_eq!(account.positions()[0].quantity(), &"1".parse().unwrap());
@@ -331,6 +343,20 @@ fn funding_pending_blocks_new_opens_while_a_proved_cancellation_releases_unused_
         4,
         "CANCELLED",
         json!({"venue":"venue-test","reason":"","filled":"1","filled_quote":"10"}),
+    );
+    let after = OnlyTimestamp::from_unix_nanos((BEFORE_FUNDING + 4).into());
+    assert!(
+        owner
+            .instrument_open_orders(&after, &instrument)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        owner
+            .instrument_open_orders(&now, &instrument)
+            .unwrap_err()
+            .0,
+        "TRADING_PORTFOLIO_BOOK_FUTURE_FACT"
     );
     let account = owner.session().account_snapshot().unwrap();
     assert_eq!(account["reserved_margin"], "0.00000000");

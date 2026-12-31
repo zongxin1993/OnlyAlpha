@@ -4,6 +4,113 @@ use serde_json::json;
 fn instrument() -> onlyalpha_domain::instrument::OnlyInstrument {
     spot_normalize::instrument(&json!({"symbol":"BTCUSDT","baseAsset":"BTC","quoteAsset":"USDT","status":"TRADING","filters":[{"filterType":"PRICE_FILTER","tickSize":"0.01"},{"filterType":"LOT_SIZE","stepSize":"0.00001","minQty":"0.00001"}]})).unwrap()
 }
+
+#[test]
+fn two_official_days_align_spot_contract_mark_and_index_at_every_minute_close() {
+    use onlyalpha_data_source_binance::{
+        reference_capture::{original_sha256, read_json},
+        spot_archive::{OfficialSpotDayPins, SpotMinuteArchive},
+        usdm_archive::{OfficialUsdmDayPins, UsdmArchiveKind, UsdmMinuteArchive},
+    };
+    use onlyalpha_domain::{instrument::OnlyInstrument, time::OnlyTimestamp};
+    use std::{fs, path::Path};
+
+    // Binance 官方日档。用受控零延迟时钟对齐微秒现货和毫秒永续，不推断公网到达时间。
+    let data = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../test-data/crypto-backtest");
+    let usdm = OnlyInstrument::from_record(
+        &read_json(&fs::read(data.join("usdm-instrument-v1.json")).unwrap()).unwrap(),
+    )
+    .unwrap();
+    let mut start = 1_796_083_200_000_i64;
+    for (date, manifest, pin) in [
+        (
+            "2026-12-01",
+            "usdm-official-day-sources-2026-12-01.json",
+            "9573ac6768bd7b737a3023bb5d424348544a7431b72a5c6bc13f55519df2f7ce",
+        ),
+        (
+            "2026-12-02",
+            "binance-2026-12-02/archives.json",
+            "fe27ddbee744d3505197fbef909ca52d089623b73a5c204673ac039a89bf3b4d",
+        ),
+    ] {
+        let end = start + 86_400_000;
+        let raw = fs::read(data.join(manifest)).unwrap();
+        assert_eq!(original_sha256(&raw), pin);
+        let manifest = read_json(&raw).unwrap();
+        assert_eq!(manifest["utc_day"], date);
+        let read = |role: &str, object: &str| {
+            fs::read(data.join(format!("binance-{date}/{role}/official-{object}.body"))).unwrap()
+        };
+        let spot = &manifest["archives"]["spot"];
+        let spot = SpotMinuteArchive::open_official_day(
+            &read("spot", "zip"),
+            &read("spot", "checksum"),
+            &OfficialSpotDayPins {
+                archive_sha256: spot["zip_sha256"].as_str().unwrap(),
+                checksum_sha256: spot["checksum_sha256"].as_str().unwrap(),
+                member_sha256: spot["csv_sha256"].as_str().unwrap(),
+            },
+            start,
+        )
+        .unwrap()
+        .bars(&instrument(), start, end)
+        .unwrap();
+        let open = |role: &str, kind| {
+            let pins = &manifest["archives"][role];
+            UsdmMinuteArchive::open_official_day(
+                &read(role, "zip"),
+                &read(role, "checksum"),
+                &OfficialUsdmDayPins {
+                    zip_uri: pins["zip_uri"].as_str().unwrap(),
+                    archive_sha256: pins["zip_sha256"].as_str().unwrap(),
+                    checksum_sha256: pins["checksum_sha256"].as_str().unwrap(),
+                    member_sha256: pins["csv_sha256"].as_str().unwrap(),
+                },
+                start,
+                kind,
+            )
+        };
+        let contract = open("contract", UsdmArchiveKind::Contract)
+            .unwrap()
+            .bars(&usdm, start, end)
+            .unwrap();
+        assert_eq!(spot.bars().len(), 1440);
+        assert_eq!(contract.len(), 1440);
+        for (i, (spot, future)) in spot.bars().iter().zip(&contract).enumerate() {
+            let close = OnlyTimestamp::from_unix_millis((start + (i as i64 + 1) * 60_000).into());
+            for bar in [spot, future] {
+                assert_eq!(OnlyTimestamp::from_datetime(*bar.ts_event()), close);
+                assert_eq!(bar.ts_init(), bar.ts_event());
+                // 末柱闭合于次日零点，交易日仍按开盘时刻归属。
+                assert_eq!(bar.trading_day().to_string(), date);
+            }
+        }
+        // 三种永续日档同名，即使 ZIP 与清单自身一致，也不能换用其他价格角色。
+        assert!(matches!(
+            open("mark", UsdmArchiveKind::Index),
+            Err(Error::Evidence)
+        ));
+        for (role, kind, expected) in [
+            ("mark", UsdmArchiveKind::Mark, "MARK"),
+            ("index", UsdmArchiveKind::Index, "INDEX"),
+        ] {
+            let rows = open(role, kind)
+                .unwrap()
+                .reference_rows(&usdm, start, end, "controlled-v1", 0)
+                .unwrap();
+            assert_eq!(rows.len(), 1440);
+            for (row, bar) in rows.iter().zip(&contract) {
+                let fact = &row["facts"][0];
+                assert_eq!(fact["kind"], expected);
+                assert_eq!(fact["ts_event"], bar.ts_event().to_string());
+                assert_eq!(fact["ts_init"], fact["ts_event"]);
+            }
+        }
+        start = end;
+    }
+}
+
 #[test]
 fn spot_trade_rest_and_websocket_share_exact_original_trade_identity() {
     let i = instrument();

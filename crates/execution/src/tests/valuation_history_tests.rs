@@ -66,7 +66,7 @@ fn valuation_metadata_reads_original_history_without_recapturing_account_checkpo
         );
         assert_eq!(h.components.checkpoint().unwrap(), before);
         assert_eq!(h.store.rows, rows);
-        let mut fresh = Components::new(h.components.config.clone()).unwrap();
+        let mut fresh = Components::new(h.components.configuration().clone()).unwrap();
         fresh
             .restore(&before, &digest(before.to_string().as_bytes()))
             .unwrap();

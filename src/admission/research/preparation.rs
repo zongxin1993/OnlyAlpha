@@ -26,7 +26,7 @@ pub(super) fn reserve_inputs() -> Result<MemoryReservation> {
 }
 
 impl ResearchRequest {
-    pub(super) fn from_accepted(id: &str, document: &Value) -> Result<Self> {
+    pub(crate) fn from_accepted(id: &str, document: &Value) -> Result<Self> {
         let mut input = document["input"].clone();
         let fields = input.as_object_mut().ok_or(Error::Corrupt)?;
         let command = fields.remove("research_command_id").ok_or(Error::Corrupt)?;
@@ -38,20 +38,66 @@ impl ResearchRequest {
         Ok(request)
     }
 
-    pub(super) async fn source(
+    fn selection(&self) -> Result<&[Value]> {
+        self.input["sources"]
+            .as_array()
+            .map(Vec::as_slice)
+            .filter(|sources| !sources.is_empty())
+            .ok_or(Error::Corrupt)
+    }
+
+    pub(super) async fn sources(
         &self,
         reader: &mut AuthoritySession,
-    ) -> Result<VerifiedDatasetSource> {
+        window: DatasetWindow,
+    ) -> Result<Vec<VerifiedDatasetSource>> {
+        let selection = self.selection()?;
+        let scopes: Vec<_> = selection.iter().map(|s| &s["source_scope"]).collect();
+        window.validate_scopes(&scopes)?;
         let clickhouse = ClickHouseSettings::from_env().map_err(Error::Configuration)?;
-        verify_sealed_source(
-            reader,
-            &clickhouse,
-            pin(&self.input["source_revision_fingerprint"])?,
-            &self.input["source_scope"],
-        )
-        .await
-        .map_err(DatasetError::from)
-        .map_err(Into::into)
+        let mut remaining = MAX_CATALOG_BYTES;
+        let mut verified = Vec::with_capacity(selection.len());
+        for source in selection {
+            let segment = verify_sealed_source(
+                reader,
+                &clickhouse,
+                pin(&source["source_revision_fingerprint"])?,
+                &source["source_scope"],
+            )
+            .await
+            .map_err(DatasetError::from)?;
+            crate::research_dataset::charge_source_proof(&segment, &mut remaining)?;
+            verified.push(segment);
+        }
+        Ok(verified)
+    }
+
+    // 冻结和重开都必须与原申请逐项、按顺序吻合。不能只核对第一段或一个集合。
+    pub(super) fn frozen_proofs<'a>(
+        &self,
+        frozen: &'a Value,
+    ) -> Result<Vec<(&'a Value, &'a Value)>> {
+        let selected = self.selection()?;
+        let manifest = &frozen["dataset_manifest"];
+        let sources = manifest["provenance"]
+            .as_array()
+            .filter(|v| v.len() == selected.len())
+            .ok_or(Error::Corrupt)?;
+        research_market(manifest, &frozen["dataset_lineage"])?;
+        selected
+            .iter()
+            .zip(sources)
+            .map(|(part, original)| {
+                let sealed = &original["source_metadata"]["sealed_input"];
+                if sealed["scope"] != part["source_scope"]
+                    || sealed["evidence"]["revision"]["fingerprint"]
+                        != part["source_revision_fingerprint"]
+                {
+                    return Err(Error::Corrupt);
+                }
+                Ok((&sealed["evidence"], &sealed["segments"]))
+            })
+            .collect()
     }
 
     pub(super) async fn original(
@@ -81,7 +127,7 @@ impl ResearchRequest {
             Err(error) => return Err(error),
         };
         // 比较意图前先核对持久化的原修订，防止用另一份有权的修订探测原命令。
-        if !subject.allows_research(row.accepted["input"]["source_revision_fingerprint"].as_str()) {
+        if !subject.allows_research_sources(&row.accepted["input"]["sources"]) {
             return Err(Error::Denied);
         }
         request_matches(self, &row.id, &row.accepted)?;
@@ -107,7 +153,11 @@ impl ResearchRequest {
         Ok(Some(row))
     }
 
-    fn check_stage(&self, subject: &AuthenticatedSubject, row: &OriginalPreparation) -> Result<()> {
+    pub(crate) fn check_stage(
+        &self,
+        subject: &AuthenticatedSubject,
+        row: &OriginalPreparation,
+    ) -> Result<()> {
         if row
             .accepted
             .as_object()
@@ -147,7 +197,7 @@ impl ResearchRequest {
         let work = &frozen["runtime_work_binding"];
         let manifest = &frozen["dataset_manifest"];
         let lineage = &frozen["dataset_lineage"];
-        let sealed = &manifest["provenance"][0]["source_metadata"]["sealed_input"];
+        self.frozen_proofs(frozen)?;
         if frozen["schema_version"] != 2
             || frozen["contract"] != "ONLYALPHA_RESEARCH_PREPARED_INPUTS_V2"
             || spec["schema_version"] != 6
@@ -173,9 +223,6 @@ impl ResearchRequest {
             || !frozen["materialization_id"].is_string()
             || lineage["materialization_id"] != frozen["materialization_id"]
             || lineage["dataset_snapshot_fingerprint"] != spec["dataset_snapshot_fingerprint"]
-            || sealed["scope"] != self.input["source_scope"]
-            || research_source_revision(manifest, lineage)?
-                != self.input["source_revision_fingerprint"]
         {
             return Err(Error::Corrupt);
         }
@@ -205,8 +252,7 @@ impl ResearchRequest {
         tx: &AuthorityTransaction<'_, '_>,
         subject: &AuthenticatedSubject,
         published: &PublishedFactor,
-        evidence: &Value,
-        segments: &Value,
+        proofs: Vec<(&Value, &Value)>,
     ) -> Result<()> {
         let original =
             load_confirmed_publication(tx.sql(), subject, &self.confirmation, &self.publication)
@@ -214,15 +260,21 @@ impl ResearchRequest {
         if original != *published {
             return Err(Error::Corrupt);
         }
-        recheck_sealed_source(
-            tx,
-            pin(&self.input["source_revision_fingerprint"])?,
-            &self.input["source_scope"],
-            evidence,
-            segments,
-        )
-        .await
-        .map_err(DatasetError::from)?;
+        let selection = self.selection()?;
+        if selection.len() != proofs.len() {
+            return Err(Error::Corrupt);
+        }
+        for (part, (evidence, segments)) in selection.iter().zip(proofs) {
+            recheck_sealed_source(
+                tx,
+                pin(&part["source_revision_fingerprint"])?,
+                &part["source_scope"],
+                evidence,
+                segments,
+            )
+            .await
+            .map_err(DatasetError::from)?;
+        }
         Ok(())
     }
 
@@ -252,7 +304,7 @@ impl AdmissionService {
             let row = crate::storage::read_research_preparation_by_id(
                 tx.sql(), subject, namespace, preparation,
             ).await?;
-            if !subject.allows_research(row.accepted["input"]["source_revision_fingerprint"].as_str()) {
+            if !subject.allows_research_sources(&row.accepted["input"]["sources"]) {
                 return Err(Error::Denied);
             }
             let request = ResearchRequest::from_accepted(&row.id, &row.accepted)?;
@@ -328,8 +380,7 @@ impl AdmissionService {
             .ready_with_expression(subject, &published, &request.parameters)
             .await?;
         let window = request.window(expression.minimum_observations().saturating_sub(1))?;
-        window.validate_scope(&request.input["source_scope"])?;
-        let source = request.source(&mut reader).await?;
+        let source = request.sources(&mut reader, window).await?;
         let study = study_for(&request.input)?;
         let factor = research_factor_record(&published);
         let run = CommandId::parse(&research_run_id(&request.command))?;
@@ -344,15 +395,15 @@ impl AdmissionService {
         let (accepted, existing) = self.with_writer(async |session| {
             session.durable(async |tx| {
                 request.lock(tx, subject).await?;
-                request.recheck(tx, subject, &published, source.evidence(), source.segments()).await?;
+                let proofs = || source.iter().map(|s|(s.evidence(),s.segments())).collect::<Vec<_>>();
+                request.recheck(tx, subject, &published, proofs()).await?;
                 match request.find_original(tx, subject).await? {
                     Some(row) => {
                         if row.accepted["factor_confirmation"] != factor {
                             return Err(Error::Corrupt);
                         }
                         if !row.outputs.is_null() {
-                            let sealed = &row.outputs["dataset_manifest"]["provenance"][0]["source_metadata"]["sealed_input"];
-                            if sealed["evidence"] != *source.evidence() || sealed["segments"] != *source.segments() {
+                            if request.frozen_proofs(&row.outputs)? != proofs() {
                                 return Err(Error::Corrupt);
                             }
                             attempt::check_scope(tx, request.generation()?).await?;
@@ -407,11 +458,16 @@ impl AdmissionService {
         };
         drop(source);
         request.check_frozen(subject, &accepted, &frozen)?;
+        // 多段原件占用同一份冻结绑定预算。查重之前就要确认该作业能够受理。
+        encode_binding(&frozen_binding(
+            subject,
+            self.settings.semantic_store(),
+            run.as_str(),
+            &frozen,
+        )?)?;
         let outputs = canonical(&frozen)?.0;
         let binding = &frozen["runtime_work_binding"];
         let proof = runtime.verify_execution(KIND, &run, subject.id(), generation, binding)?;
-        let sealed =
-            &frozen["dataset_manifest"]["provenance"][0]["source_metadata"]["sealed_input"];
         self.with_writer(async |session| {
             session
                 .durable(async |tx| {
@@ -422,13 +478,7 @@ impl AdmissionService {
                         return Err(Error::Conflict);
                     }
                     request
-                        .recheck(
-                            tx,
-                            subject,
-                            &published,
-                            &sealed["evidence"],
-                            &sealed["segments"],
-                        )
+                        .recheck(tx, subject, &published, request.frozen_proofs(&frozen)?)
                         .await?;
                     proof.verify_identity(KIND, &run, subject.id(), generation, binding)?;
                     if row.outputs.is_null() {

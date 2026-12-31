@@ -129,9 +129,7 @@ fn source_trace_versions_preserve_canonical_bytes_and_digest() {
     );
 }
 
-#[test]
-fn delayed_bar_and_terminal_drain_do_not_advance_the_economic_cutoff() {
-    let (mut source, scope, binding) = timeline();
+fn delayed_bar() -> OnlyBar {
     let template: Vec<Value> = serde_json::from_str(include_str!(
         "../../../../test-data/crypto-backtest/usdm-contract-bars-v1.json"
     ))
@@ -149,6 +147,114 @@ fn delayed_bar_and_terminal_drain_do_not_advance_the_economic_cutoff() {
     let observed = BOUNDARY + ONE_MS;
     bar["ts_init"] = json!(utc(observed));
     bar["trading_day"] = json!("2026-12-01");
+    OnlyBar::from_record(&bar).unwrap()
+}
+
+#[test]
+fn local_bar_binds_the_original_input_birth_and_first_visible_prefix() {
+    let (mut source, scope, binding) = timeline();
+    let bar = delayed_bar();
+    let observed = BOUNDARY + ONE_MS;
+    let fact = trade(&scope, 1, observed);
+    let born = [(fact.clone(), json!(observed))];
+    let input = json!(["BAR", 73, bar.to_record()]);
+    let local = SourceBar::new(73, &bar);
+    assert_eq!(local.input(), &input);
+    assert_eq!(local.encoded_len(), onlyalpha_json::compact_len(&input));
+    assert_eq!(local.fingerprint(), digest(&input[2]));
+    let step = local.step(&binding, 1, &born);
+    let hash = digest(&json!([
+        "SIMULATION_SOURCE_STEP_V1",
+        binding,
+        1,
+        input,
+        1,
+        source_fact_link("", &fact, &json!(observed)),
+        null
+    ]));
+    assert_eq!(step.fingerprint(), hash);
+    source.accept_bar(step).unwrap();
+    source.observe(&fact).unwrap();
+    let mut cold = timeline().0;
+    assert_eq!(source_step(&mut cold, input, observed, Some(&fact)), hash);
+    cold.observe(&fact).unwrap();
+    let explicit = observed + 1;
+    let closing = advance(&mut source, explicit, None);
+    assert_eq!(advance(&mut cold, explicit, None), closing);
+    advance(&mut source, explicit, None);
+    assert!(source.funding_history(observed, observed).is_err());
+    let history = source.funding_history(observed, explicit).unwrap();
+    let proof = history
+        .funding_closure(&binding, observed, explicit)
+        .unwrap();
+    let original = cold.funding_history(observed, explicit).unwrap();
+    assert_eq!(
+        proof,
+        original
+            .funding_closure(&binding, observed, explicit)
+            .unwrap()
+    );
+    assert_eq!(
+        proof.0,
+        &json!({
+            "schema_version": 1, "source_binding": binding, "sequence": 2, "hash": closing,
+            "visible_at_ns": explicit, "clock_ns": explicit, "economic_through_ns": observed
+        })
+    );
+    assert_eq!(proof.1[fact.identity()], digest(&fact.record()));
+}
+
+#[test]
+fn local_bar_checks_predecessor_time_and_birth_and_cold_input_is_rehashed() {
+    let (mut source, scope, binding) = timeline();
+    let bar = delayed_bar();
+    let observed = BOUNDARY + ONE_MS;
+    let local = SourceBar::new(1, &bar);
+    assert_eq!(
+        source.accept_bar(local.step("other", 1, &[])),
+        Err(err("BROKER_SOURCE_PREDECESSOR"))
+    );
+    assert_eq!(
+        source.accept_bar(SourceBar::new(0, &bar).step(&binding, 1, &[])),
+        Err(err("BROKER_SOURCE_BAR"))
+    );
+    let early = [(trade(&scope, 1, BOUNDARY), json!(observed))];
+    assert_eq!(
+        source.accept_bar(local.step(&binding, 1, &early)),
+        Err(err("BROKER_SOURCE_BIRTH"))
+    );
+    let mut changed = local.input().clone();
+    changed[1] = json!(2);
+    let original = local.step(&binding, 1, &[]);
+    assert_eq!(
+        source.accept_step(
+            SourceStep {
+                sequence: 1,
+                previous: &binding,
+                input: &changed,
+                fact_count: 0,
+                hash: original.fingerprint(),
+                protocol_hash: None,
+            },
+            &[]
+        ),
+        Err(err("BROKER_SOURCE_STEP_DIGEST"))
+    );
+    assert_eq!(source.sequence(), 0);
+    assert_eq!(source.head(), binding);
+    let prior = advance(&mut source, observed + 1, None);
+    assert_eq!(
+        source.accept_bar(local.step(&prior, 2, &[])),
+        Err(err("BROKER_SOURCE_TIME_REGRESSION"))
+    );
+    assert_eq!(source.head(), prior);
+}
+
+#[test]
+fn delayed_bar_and_terminal_drain_do_not_advance_the_economic_cutoff() {
+    let (mut source, scope, binding) = timeline();
+    let bar = delayed_bar().to_record();
+    let observed = BOUNDARY + ONE_MS;
     let fact = trade(&scope, 1, observed);
     source_step(&mut source, json!(["BAR", 1, bar]), observed, Some(&fact));
     source.observe(&fact).unwrap();
