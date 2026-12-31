@@ -86,6 +86,10 @@ fn official_three_day_insufficient_spot() {
 }
 
 #[test]
+fn official_three_day_partial_terminal_spot() {
+    check_managed_spot("partial_take_profit_bps");
+}
+#[test]
 fn official_three_day_window_cancel_spot() {
     check_managed_spot("entry_end_minute");
 }
@@ -130,7 +134,9 @@ fn check_managed_spot(condition: &str) {
     assert_eq!(account["reserved"], "0.00000000");
     assert_eq!(
         account["cash"],
-        if matches!(condition, "max_holding_bars" | "stop_loss_bps") {
+        if condition == "partial_take_profit_bps" {
+            "2371.25000000"
+        } else if matches!(condition, "max_holding_bars" | "stop_loss_bps") {
             "2497.55000000"
         } else {
             "2500.25000000"
@@ -262,6 +268,18 @@ fn official_three_day_ema_daily_spot() {
 fn official_three_day_macd_session_spot() {
     check_compound_spot("macd_session")
 }
+#[test]
+fn official_three_day_partial_profit_spot() {
+    check_compound_spot("partial_profit")
+}
+#[test]
+fn official_three_day_partial_trailing_spot() {
+    check_compound_spot("partial_trailing")
+}
+#[test]
+fn official_three_day_partial_cancel_spot() {
+    check_compound_spot("partial_cancel")
+}
 fn check_compound_spot(example: &str) {
     use crate::worker::minute::{
         calculation::{self, official_history},
@@ -273,7 +291,9 @@ fn check_compound_spot(example: &str) {
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
-    let check = if matches!(example, "ema_daily" | "macd_session") {
+    let check = if example.starts_with("partial_") {
+        official_history::check_partial
+    } else if matches!(example, "ema_daily" | "macd_session") {
         official_history::check_daily
     } else {
         official_history::check_compound

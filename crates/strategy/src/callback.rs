@@ -556,6 +556,9 @@ impl InstrumentDecision {
     pub(crate) fn cancel_risk_entry() -> Self {
         Self(InstrumentAction::Cancel("risk-entry-cancel"))
     }
+    pub(crate) fn cancel_partial() -> Self {
+        Self(InstrumentAction::Cancel("partial-exit-cancel"))
+    }
     pub fn cancel_reason(&self) -> Option<&'static str> {
         if let InstrumentAction::Cancel(reason) = &self.0 {
             Some(reason)

@@ -7,7 +7,7 @@ fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
             AccountSummary, DecisionTime, InstrumentContext, InstrumentDecision, OpenOrder,
             OpenOrderStatus, StrategyFactors,
         },
-        management::OrderClock,
+        management::{ExitMode, OrderClock},
     };
     use onlyalpha_domain::{
         enums::{
@@ -93,7 +93,7 @@ fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
             condition_triggers: None,
             limit_basis: None,
         };
-        let actual = OrderClock::default()
+        let actual = OrderClock::new(ExitMode::ContractOrder)
             .apply(rules, &ctx, decision.clone())
             .unwrap();
         if reduces {
@@ -103,7 +103,9 @@ fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
         }
         ctx.open_orders = std::slice::from_ref(&order);
         let hold = InstrumentDecision::hold("wait").unwrap();
-        let pending = OrderClock::default().apply(rules, &ctx, hold).unwrap();
+        let pending = OrderClock::new(ExitMode::ContractOrder)
+            .apply(rules, &ctx, hold)
+            .unwrap();
         assert_eq!(
             pending.reason(),
             if reduces { "wait" } else { "risk-entry-cancel" }

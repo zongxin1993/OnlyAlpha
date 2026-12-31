@@ -16,7 +16,7 @@ class DualUsdmStrategy(Strategy):
             exit_signal > ctx.params["close_threshold"] if ctx.params["exit_direction"] == 1
             else exit_signal < ctx.params["close_threshold"]
         )
-        if ctx.open_orders:
+        if ctx.open_orders and not ctx.should_observe_exit():
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1
                     and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
                 return ctx.cancel_entry()

@@ -337,10 +337,11 @@ fn build(
     )?;
     let calendar = calendar(profile)?;
     let start = checked(timestamp(start_ns).to_datetime_exact())?.to_string();
-    // 规则终点不含端点，精度为微秒。连续信号可在最后一根收盘时发单，
+    // 规则终点不含端点，精度为微秒。连续策略及首档撤单后的清仓可在末根收盘发单。
     // 只覆盖该决策时刻，不改变行情终点和券商按纳秒处理的到期时刻。
+    let partial = settings.is_some_and(|p| p["management"].get("partial_close_bps").is_some());
     let end = checked(
-        timestamp(if spot && !continuous {
+        timestamp(if spot && !continuous && !partial {
             end_ns
         } else {
             end_ns + 1000

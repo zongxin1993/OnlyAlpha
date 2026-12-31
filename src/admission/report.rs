@@ -198,12 +198,29 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 "backtest_trades" => Kind::Trades,
                 "backtest_signals" => Kind::Signals(
                     match body.get("filter").map(text).transpose()?.unwrap_or("ALL") {
-                        name @ ("ALL" | "OPEN" | "CLOSE" | "UNFILLED" | "FILLED" | "NO_ORDER"
-                        | "CANCELLED" | "EXPIRED" | "REJECTED" | "PENDING_TIMEOUT"
-                        | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS"
-                        | "TRAILING_STOP" | "BREAKEVEN_STOP" | "COOLDOWN"
-                        | "MAX_HOLDING" | "SIGNAL_EXIT" | "ENTRY_RISK"
-                        | "ENTRY_BLOCKED" | "ENTRY_RESUMED") => name,
+                        name @ ("ALL"
+                        | "OPEN"
+                        | "CLOSE"
+                        | "UNFILLED"
+                        | "FILLED"
+                        | "NO_ORDER"
+                        | "CANCELLED"
+                        | "EXPIRED"
+                        | "REJECTED"
+                        | "PENDING_TIMEOUT"
+                        | "REVERSE_ENTRY"
+                        | "TAKE_PROFIT"
+                        | "STOP_LOSS"
+                        | "TRAILING_STOP"
+                        | "BREAKEVEN_STOP"
+                        | "COOLDOWN"
+                        | "MAX_HOLDING"
+                        | "SIGNAL_EXIT"
+                        | "ENTRY_RISK"
+                        | "ENTRY_BLOCKED"
+                        | "ENTRY_RESUMED"
+                        | "PARTIAL_TAKE_PROFIT"
+                        | "PARTIAL_EXIT_CANCEL") => name,
                         _ => return Err(Error::Invalid),
                     },
                 ),
@@ -743,6 +760,8 @@ mod tests {
             "ENTRY_RISK",
             "ENTRY_BLOCKED",
             "ENTRY_RESUMED",
+            "PARTIAL_TAKE_PROFIT",
+            "PARTIAL_EXIT_CANCEL",
         ] {
             body["filter"] = json!(filter);
             assert_eq!(page(op, &body).validate_cursor(), Err(Error::Conflict));

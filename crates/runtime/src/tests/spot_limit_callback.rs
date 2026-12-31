@@ -70,6 +70,31 @@ fn frozen_prices_must_match_spot_precision_tick_and_bounds() {
     ]);
     policy.check_sizing(&params).unwrap();
     assert!(relative.check_sizing(&params).is_err());
+    let mut partial = params.clone();
+    partial.insert(
+        "target_quantity".into(),
+        StrategyParameter::Decimal("0.1".parse().unwrap()),
+    );
+    partial.insert(
+        "partial_take_profit_bps".into(),
+        StrategyParameter::Integer(50),
+    );
+    partial.insert("partial_close_bps".into(), StrategyParameter::Integer(6000));
+    policy.check_sizing(&partial).unwrap();
+    // 0.04 余仓在错误的 150 报价下名义额为 6，在实际限价 100 下只有 4。
+    partial.insert(
+        "sell_limit".into(),
+        StrategyParameter::Decimal("150".parse().unwrap()),
+    );
+    assert!(policy.check_sizing(&partial).is_err());
+    partial.remove("buy_limit");
+    partial.remove("sell_limit");
+    partial.insert("buy_offset_bps".into(), StrategyParameter::Integer(0));
+    partial.insert("sell_offset_bps".into(), StrategyParameter::Integer(0));
+    relative.check_sizing(&partial).unwrap();
+    assert!(policy.check_sizing(&partial).is_err());
+    partial.insert("sell_offset_bps".into(), StrategyParameter::Integer(1));
+    assert!(relative.check_sizing(&partial).is_err());
     params.insert(
         "buy_limit".into(),
         StrategyParameter::Decimal("2".parse().unwrap()),

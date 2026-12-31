@@ -7,7 +7,7 @@ class MovingAverageUsdmStrategy(Strategy):
         fast, slow = ctx.factors["fast"], ctx.factors["slow"]
         if fast is None or slow is None:
             return ctx.hold(reason="average-hold")
-        if ctx.open_orders:
+        if ctx.open_orders and not ctx.should_observe_exit():
             if (fast < slow and ctx.params.get("cancel_on_reverse", 0) == 1
                     and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
                 return ctx.cancel_entry()

@@ -384,8 +384,8 @@ impl OnlyAlphaRuntime {
             "account":config["account"], "gateway":config["gateway"],
             "generation":config["generation"], "runtime_kind":"BACKTEST"
         })))?;
-        let callback =
-            InstrumentCallback::new(request.strategy, request.factors)?.with_order_management()?;
+        let callback = InstrumentCallback::new(request.strategy, request.factors)?
+            .with_order_management(onlyalpha_strategy::management::ExitMode::ContractOrder)?;
         let factors = callback.bound_factors();
         let venue_pin = view.venue_pin(request.terminal_at);
         let kernel = run["kernel_artifact"]

@@ -175,6 +175,17 @@ pub(crate) fn check_signal_page(
         verified
     };
     if input["definition"]["params"]
+        .get("partial_close_bps")
+        .is_some()
+    {
+        check_partial_exit(
+            &rows,
+            &members,
+            &verified_stats(),
+            &input["definition"]["params"],
+            perpetual,
+        );
+    } else if input["definition"]["params"]
         .get("max_daily_entries")
         .is_some()
     {
@@ -915,6 +926,157 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_partial_exit(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    assert_eq!(
+        trace.risk["overall"]["closed_count"],
+        stats["closed_cycles"]
+    );
+    assert!(trace.compare(&trace).unwrap()["partial_exit_ns"].is_null());
+    if params.get("close_at_ns").is_some() {
+        let original = if perpetual { "0.002" } else { "0.003" };
+        let first = &rows[4311];
+        assert_eq!(first["reason"], "partial-take-profit");
+        assert_eq!(first["order_status"], "CANCELLED");
+        assert_eq!(rows[4318]["reason"], "partial-exit-cancel");
+        let last = &rows[4319];
+        assert_eq!(last["reason"], "signal-exit");
+        assert_eq!(last["order_status"], "EXPIRED");
+        assert_eq!(
+            amount(&last["order_quantity"]).unwrap(),
+            original.parse::<BigDecimal>().unwrap()
+        );
+        assert_eq!(details["open_position"]["quantity"], original);
+        assert!(details["open_position"]["detail"]["partial_exit"].is_null());
+        assert_eq!(trace.risk["partial_exit_count"], "0");
+        return;
+    }
+    let first = &rows[3];
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let (initial, sell, rest) = if perpetual {
+        ("0.003", "0.001", "0.002")
+    } else {
+        ("0.00338", "0.00169", "0.00169")
+    };
+    assert_eq!(first["reason"], "partial-take-profit");
+    assert_eq!(amount(&first["order_quantity"]).unwrap(), q(sell));
+    assert_eq!(
+        amount(&first["management"]["position_quantity"]).unwrap(),
+        q(initial)
+    );
+    assert!(
+        first["management"]["breakeven_stop"].is_null()
+            && first["management"]["trailing_stop"].is_null()
+    );
+    if !perpetual {
+        assert_eq!(amount(&first["target_quantity"]).unwrap(), q(rest));
+    }
+    crate::http::assert_signal_row(first);
+    let page = signals::report(
+        test_projection(),
+        members,
+        stats,
+        "PARTIAL_TAKE_PROFIT",
+        0,
+        1,
+    )
+    .unwrap();
+    assert_eq!(page["items"][0], *first);
+    if params["sell_offset_bps"]["integer"] == 10 {
+        assert_eq!(first["lifecycle"]["terminal_reason"], "partial-exit-cancel");
+        assert_eq!(first["order_status"], "CANCELLED");
+        assert_eq!(rows[4]["reason"], "partial-pending");
+        assert_eq!(rows[5]["reason"], "partial-exit-cancel");
+        assert_eq!(rows[6]["reason"], "take-profit");
+        assert_eq!(amount(&rows[6]["order_quantity"]).unwrap(), q(initial));
+        assert!(rows[6]["management"]["partial_exit"]["filled_ns"].is_null());
+        let cancel = signals::report(
+            test_projection(),
+            members,
+            stats,
+            "PARTIAL_EXIT_CANCEL",
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(cancel["items"][0], *first);
+        return;
+    }
+    let trailing = params.get("trailing_after_partial").is_some();
+    let state = &rows[4]["management"];
+    assert_eq!(state["partial_exit"]["filled_ns"], rows[4]["timestamp_ns"]);
+    assert_eq!(
+        amount(&state["partial_exit"]["reduced_quantity"]).unwrap(),
+        q(sell)
+    );
+    assert_eq!(amount(&state["position_quantity"]).unwrap(), q(rest));
+    assert_eq!(state["entry_control"]["daily_entries"], "1");
+    assert_eq!(state["held_bars"], 2);
+    assert_eq!(state["cooldown_remaining"], "0");
+    assert_eq!(
+        amount(&state["breakeven_stop"]).unwrap(),
+        amount(&state["average_cost"]).unwrap()
+    );
+    assert_eq!(state["trailing_stop"].is_string(), trailing);
+    let at = if trailing { 8 } else { 5 };
+    let final_exit = &rows[at];
+    assert_eq!(
+        final_exit["reason"],
+        if trailing {
+            "trailing-stop"
+        } else {
+            "take-profit"
+        }
+    );
+    assert_eq!(amount(&final_exit["order_quantity"]).unwrap(), q(rest));
+    assert_eq!(rows[at + 1]["reason"], "cooldown");
+    let cycle = &details["items"][0];
+    assert_eq!(cycle["fill_count"], "3");
+    let legs = &cycle["attribution"];
+    assert_eq!(legs["partial_exit"]["trade"], first["trades"][0]);
+    assert_eq!(legs["exit"]["trade"], final_exit["trades"][0]);
+    assert_eq!(
+        legs["risk"]["breakeven_activated_ns"],
+        rows[4]["timestamp_ns"]
+    );
+    let value = |i: usize| amount(&rows[i]["trades"][0]["price"]).unwrap();
+    let gross = value(3) * q(sell) + value(at) * q(rest) - value(1) * q(initial);
+    assert_eq!(amount(&cycle["gross_pnl"]).unwrap(), gross);
+    let mut fees = q("0");
+    for (i, size) in [(1, initial), (3, sell), (at, rest)] {
+        let charged = &rows[i]["trades"][0]["fees"];
+        if perpetual {
+            let fee =
+                (value(i) * q(size) * q("0.0005")).with_scale_round(8, RoundingMode::HalfEven);
+            assert_eq!(amount(&charged["USDT"]).unwrap(), fee);
+            fees += fee;
+        } else {
+            assert_eq!(charged, &json!({}));
+        }
+    }
+    assert_eq!(amount(&cycle["fees"]).unwrap(), fees);
+    assert_eq!(amount(&legs["pnl_after_funding"]).unwrap(), gross - fees);
+    let fills = rows
+        .iter()
+        .filter(|r| r["reason"] == "partial-take-profit" && r["order_status"] == "FILLED")
+        .count();
+    assert_eq!(trace.risk["partial_exit_count"], fills.to_string());
+    let partial = analysis::position_report(test_projection(), members, stats, 1, 1).unwrap();
+    assert_eq!(partial["items"][0]["cycle"], "1");
+    assert_eq!(
+        amount(&partial["items"][0]["after_quantity"]).unwrap(),
+        q(rest)
+    );
 }
 
 #[cfg(test)]

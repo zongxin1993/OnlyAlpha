@@ -1211,6 +1211,7 @@ pub(super) mod tests {
             assert!(validate_strategy_plan(&bad).is_err());
         }
         for (first, second, a, b) in [
+            ("partial_take_profit_bps", "partial_close_bps", "40", "5000"),
             ("max_consecutive_losses", "loss_cooldown_bars", "3", "120"),
             ("entry_start_minute", "entry_end_minute", "1320", "120"),
         ] {
@@ -1220,6 +1221,17 @@ pub(super) mod tests {
             assert!(validate_strategy_plan(&plan).is_err());
             plan["strategy_parameters"][second] = json!({"integer":b});
             validate_strategy_plan(&plan).unwrap();
+        }
+        for name in ["breakeven_after_partial", "trailing_after_partial"] {
+            assert_eq!(rules["optional_parameters"][name], "integer");
+            if name == "trailing_after_partial" {
+                plan["strategy_parameters"]["trailing_stop_bps"] = json!({"integer":"20"});
+            }
+            plan["strategy_parameters"][name] = json!({"integer":"1"});
+            validate_strategy_plan(&plan).unwrap();
+            let mut bad = plan.clone();
+            bad["strategy_parameters"][name] = json!({"integer":"2"});
+            assert!(validate_strategy_plan(&bad).is_err());
         }
         plan["strategy_parameters"]["hold_bars"] = json!({"integer":"1"});
         assert!(validate_strategy_plan(&plan).is_err());

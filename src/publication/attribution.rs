@@ -55,6 +55,7 @@ pub(super) fn positions(
 #[derive(Default)]
 struct Round {
     entry: Value,
+    partial_exit: Value,
     exit: Value,
     plan: Value,
     initial_stop: Value,
@@ -144,11 +145,20 @@ impl Round {
         "risk_multiple":outcome.as_ref().map(|v|v.0.to_plain_string()),"excess_loss":outcome.as_ref().map(|v|amount(&v.1))}),
         )
     }
+    fn remaining(&self) -> Result<Decimal> {
+        let bought = decimal(&self.entry["trade"]["quantity"])?;
+        if self.partial_exit.is_null() {
+            return Ok(bought);
+        }
+        let sold = decimal(&self.partial_exit["trade"]["quantity"])?;
+        ensure(sold > 0 && bought > sold)?;
+        Ok(bought - sold)
+    }
     fn open(&self, position: &mut Value) -> Result<()> {
         let buy = &self.entry["trade"];
         ensure(
             buy["applied_ns"] == position["opened_ns"]
-                && decimal(&buy["quantity"])? == decimal(&position["quantity"])?
+                && self.remaining()? == decimal(&position["quantity"])?
                 && self.exit.is_null(),
         )?;
         let close = &self.latest["close"];
@@ -159,7 +169,7 @@ impl Round {
                 &((decimal(close)? - decimal(&buy["price"])?) * decimal(&position["quantity"])?),
             ))
         };
-        position["detail"] = json!({"entry":self.entry,"average_cost":buy["price"],"last_close":close,
+        position["detail"] = json!({"entry":self.entry,"partial_exit":self.partial_exit,"average_cost":buy["price"],"last_close":close,
         "floating_pnl":floating,"held_bars":self.latest["held_bars"],"risk":self.risk(None)?});
         Ok(())
     }
@@ -169,6 +179,10 @@ impl Round {
             "BUY" => {
                 self.plan = row["management"].clone();
                 &mut self.entry
+            }
+            "SELL" if row["reason"] == "partial-take-profit" => {
+                ensure(!self.entry.is_null() && self.exit.is_null())?;
+                &mut self.partial_exit
             }
             "SELL" => &mut self.exit,
             _ => return Err(Error::Integrity),
@@ -186,7 +200,7 @@ impl Round {
             buy["applied_ns"] == item["opened_ns"]
                 && sell["applied_ns"] == item["closed_ns"]
                 && decimal(&buy["quantity"])? == decimal(&item["quantity"])?
-                && decimal(&sell["quantity"])? == decimal(&item["quantity"])?,
+                && decimal(&sell["quantity"])? == self.remaining()?,
         )?;
         let open = timestamp(&buy["event_ns"])?;
         let close = timestamp(&sell["event_ns"])?;
@@ -195,7 +209,7 @@ impl Round {
         let rate =
             (&pnl / decimal(&self.entry["amount"])?).with_scale_round(12, RoundingMode::HalfEven);
         Ok(
-            json!({"risk":risk,"entry":self.entry,"exit":self.exit,"max_float_pnl":amount(&self.high),
+            json!({"risk":risk,"entry":self.entry,"partial_exit":self.partial_exit,"exit":self.exit,"max_float_pnl":amount(&self.high),
             "min_float_pnl":amount(&self.low),"funding":flows.map(|_|amount(&cash)),
             "pnl_after_funding":amount(&pnl),"return_rate":rate.to_plain_string()}),
         )
@@ -241,6 +255,7 @@ impl Outcomes {
 
 #[derive(Default)]
 pub(in crate::publication) struct RiskSummary {
+    partial_exits: usize,
     pauses: usize,
     paused_bars: usize,
     resumptions: usize,
@@ -287,6 +302,15 @@ impl RiskSummary {
                     self.entry = Some((at, row["management"]["planned_risk"].clone()));
                 }
                 "SELL" => {
+                    if row["reason"] == "partial-take-profit" {
+                        ensure(
+                            self.entry.is_some()
+                                && position.get("closed").is_none()
+                                && decimal(&position["after_quantity"])? > 0,
+                        )?;
+                        self.partial_exits += 1;
+                        continue;
+                    }
                     let (open, risk) = self.entry.take().ok_or(Error::Integrity)?;
                     let (pnl, _) = net_with_funding(
                         &position["closed"]["net_pnl"],
@@ -317,6 +341,7 @@ impl RiskSummary {
             .collect::<Vec<_>>();
         Ok(
             json!({"overall":self.all.record(),"max_consecutive_losses":self.longest.to_string(),"by_exit":groups,
+                "partial_exit_count":self.partial_exits.to_string(),
                 "entry_control":{"pauses":self.pauses.to_string(),"paused_bars":self.paused_bars.to_string(),
                     "resumptions":self.resumptions.to_string(),"blocked_entries":self.blocked_entries.to_string(),
                     "cancel_requests":self.cancel_requests.to_string()}}),
@@ -378,6 +403,49 @@ fn funding_risk_groups_and_open_tail_use_different_denominators() {
     assert_eq!(position["detail"]["risk"]["breakeven_activated_ns"], "20");
     assert!(position["detail"]["risk"]["risk_multiple"].is_null());
 }
+#[cfg(test)]
+#[test]
+fn partial_exit_preserves_open_tail_and_accounts_for_both_funding_periods() {
+    // 受控时钟，减仓前后分别支付 1 和 2，最终清仓同刻的资金费不归本轮。
+    let mut round = Round::default();
+    let buy = json!({"side":"BUY","price":"50","quantity":"3","event_ns":"10","applied_ns":"11"});
+    let sell = json!({"side":"SELL","price":"55","quantity":"1","event_ns":"20","applied_ns":"21"});
+    let first = json!({"reason":"partial-take-profit"});
+    round
+        .fill(&json!({"reason":"condition-open"}), &buy)
+        .unwrap();
+    round.fill(&first, &sell).unwrap();
+    assert!(round.fill(&first, &sell).is_err());
+    round
+        .observe(
+            &json!({"management":{"average_cost":"50","close":"53","held_bars":4}}),
+            &Decimal::from(2),
+        )
+        .unwrap();
+    let mut tail = json!({"opened_ns":"11","quantity":"3"});
+    assert!(round.open(&mut tail).is_err());
+    tail["quantity"] = json!("2");
+    round.open(&mut tail).unwrap();
+    assert_eq!(tail["detail"]["partial_exit"]["trade"], sell);
+    assert_eq!(tail["detail"]["floating_pnl"], "6.00000000");
+    let exit = json!({"side":"SELL","price":"52","quantity":"2","event_ns":"30","applied_ns":"31"});
+    round.fill(&json!({"reason":"take-profit"}), &exit).unwrap();
+    let detail = round
+        .finish(
+            &json!({"opened_ns":"11","closed_ns":"31","quantity":"3","net_pnl":"8"}),
+            Some(&[
+                (15, Decimal::from(-1)),
+                (25, Decimal::from(-2)),
+                (30, Decimal::from(-5)),
+            ]),
+        )
+        .unwrap();
+    assert_eq!(detail["funding"], "-3.00000000");
+    assert_eq!(detail["pnl_after_funding"], "5.00000000");
+    assert_eq!(detail["partial_exit"]["trade"], sell);
+    assert_eq!(detail["exit"]["trade"], exit);
+}
+
 #[cfg(test)]
 #[test]
 fn attribution_uses_the_event_cutoff_before_account_posting() {

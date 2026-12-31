@@ -195,6 +195,7 @@ fn relative_signal(request: &mut Value, reject: bool) {
 
 pub(crate) fn bind_managed(request: &mut Value, condition: &str) {
     let start = request["start_ns"].as_i64().unwrap();
+    let end = request["end_ns"].as_i64().unwrap();
     let params = &mut request["definition"]["params"];
     params["open_at_ns"] = json!({"integer":start+super::MINUTE});
     params["close_at_ns"] = json!({"integer":start+8*super::MINUTE});
@@ -204,15 +205,26 @@ pub(crate) fn bind_managed(request: &mut Value, condition: &str) {
     }
     if matches!(
         condition,
-        "max_holding_bars" | "stop_loss_bps" | "take_profit_bps"
+        "max_holding_bars" | "stop_loss_bps" | "take_profit_bps" | "partial_take_profit_bps"
     ) {
         if condition == "take_profit_bps" {
             params["buy_limit"] = json!({"decimal":"59000"});
             params["max_pending_bars"] = json!({"integer":1});
         }
-        params["stop_loss_bps"] = json!({"integer":if condition=="stop_loss_bps"{100}else{500}});
-        params["take_profit_bps"] = json!({"integer":if condition=="take_profit_bps"{5}else{500}});
-        params["sell_limit"] = json!({"decimal":"59000"});
+        if condition == "partial_take_profit_bps" {
+            // 受控定时策略。倒数第二根只出现一次平仓信号，最后一根撤单确认。
+            params["open_at_ns"] = json!({"integer":end-9*super::MINUTE});
+            params["close_at_ns"] = json!({"integer":end-super::MINUTE});
+            params["buy_limit"] = json!({"decimal":"43000"});
+            params["sell_limit"] = json!({"decimal":"44500"});
+            params["partial_close_bps"] = json!({"integer":5000});
+        } else {
+            params["stop_loss_bps"] =
+                json!({"integer":if condition=="stop_loss_bps"{100}else{500}});
+            params["take_profit_bps"] =
+                json!({"integer":if condition=="take_profit_bps"{5}else{500}});
+            params["sell_limit"] = json!({"decimal":"59000"});
+        }
         request["model"] = super::run_model(
             request["profile"].as_str().unwrap(),
             &request["model"]["source_rules"],
@@ -227,6 +239,24 @@ pub(crate) fn bind_managed(request: &mut Value, condition: &str) {
     }
 }
 pub(crate) fn check_managed(events: &[&Value], spot: bool, condition: &str) {
+    if condition == "partial_take_profit_bps" {
+        let at = |minute: i64| (DECEMBER + 2 * DAY_MS) * 1_000_000 + minute * super::MINUTE;
+        let orders: Vec<_> = events.iter().filter(|e| e["op"] == "ADMIT").collect();
+        assert_eq!(orders.len(), 3);
+        for (order, minute) in orders.iter().zip([4311, 4312, 4320]) {
+            assert_eq!(order["time"], at(minute));
+        }
+        let cancels: Vec<_> = events.iter().filter(|e| e["op"] == "CANCEL").collect();
+        assert_eq!(cancels.len(), 1);
+        assert_eq!(cancels[0]["time"], at(4319));
+        assert_eq!(
+            cancels[0]["payload"]["order"],
+            orders[1]["payload"]["order"]
+        );
+        assert_eq!(cancels[0]["payload"]["reason"], "partial-exit-cancel");
+        assert_eq!(events.iter().filter(|e| e["op"] == "FILL").count(), 1);
+        return;
+    }
     if condition == "stop_loss_bps" {
         check_weighted_orders(
             events,
@@ -618,7 +648,21 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
         build.certify().unwrap();
         records[alias] = json!({"asset":{"name":name,"source":source,"parameters":period.map_or_else(||json!({}),|p|json!({"period":p}))},"revision":published.revision_fingerprint(),"expression":build.expression().canonical()});
     };
-    let (hints, extra) = crate::admission::templates::sample(spot, example);
+    let (hints, mut extra) = crate::admission::templates::sample(
+        spot,
+        if example == "partial_cancel" {
+            "partial_profit"
+        } else {
+            example
+        },
+    );
+    // 提高本组卖出限价，令首档挂单持续到触发第二档，核对撤回与按余仓重发。
+    if example == "partial_cancel" {
+        extra.insert(
+            "sell_offset_bps".into(),
+            super::StrategyParameter::Integer(10),
+        );
+    }
     for (alias, hint) in hints.as_object().unwrap() {
         let asset = hint["asset"].as_str().unwrap();
         if asset == "$close" {
@@ -641,6 +685,37 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
 
 pub(crate) fn check_compound(events: &[&Value]) {
     check_rounds(events, 2);
+}
+
+pub(crate) fn check_partial(events: &[&Value]) {
+    let start = (DECEMBER + 2 * DAY_MS) * 1_000_000;
+    let mut orders = events.iter().filter(|row| row["op"] == "ADMIT");
+    let first = orders.next().unwrap();
+    let partial = orders.next().unwrap();
+    let last = orders.next().unwrap();
+    assert_eq!(first["time"], start + 2 * super::MINUTE);
+    assert_eq!(partial["time"], start + 4 * super::MINUTE);
+    let qty = |e: &Value| {
+        e["payload"]["request"]["quantity"]["value"]
+            .as_str()
+            .unwrap()
+            .parse::<bigdecimal::BigDecimal>()
+            .unwrap()
+    };
+    assert_eq!(first["payload"]["request"]["side"], "BUY");
+    for e in [partial, last] {
+        assert_eq!(e["payload"]["request"]["side"], "SELL");
+    }
+    let cancelled = events
+        .iter()
+        .any(|e| e["op"] == "CANCEL" && e["payload"]["order"] == partial["payload"]["order"]);
+    if cancelled {
+        assert_eq!(last["time"], start + 7 * super::MINUTE);
+        assert_eq!(qty(last), qty(first));
+    } else {
+        assert_eq!(qty(partial) + qty(last), qty(first));
+    }
+    assert!(qty(partial) > 0 && qty(partial) < qty(first));
 }
 
 pub(crate) fn check_daily(events: &[&Value]) {
@@ -921,7 +996,14 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         model,
     )
     .unwrap();
-    if request["definition"]["params"].get("open_at_ns").is_some()
+    if request["definition"]["params"]
+        .get("partial_close_bps")
+        .is_some()
+        && request["definition"]["params"].get("conditions").is_some()
+    {
+        assert_eq!(report["minimum_observations"], json!([1]));
+        assert_eq!(report["complete_rows"], 4319);
+    } else if request["definition"]["params"].get("open_at_ns").is_some()
         || (request["definition"]["params"].get("conditions").is_some()
             && request["factors"].get("close").is_some()
             && request["factors"].as_object().unwrap().len() == 1)
