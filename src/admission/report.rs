@@ -202,7 +202,8 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "CANCELLED" | "EXPIRED" | "REJECTED" | "PENDING_TIMEOUT"
                         | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS"
                         | "TRAILING_STOP" | "BREAKEVEN_STOP" | "COOLDOWN"
-                        | "MAX_HOLDING" | "SIGNAL_EXIT") => name,
+                        | "MAX_HOLDING" | "SIGNAL_EXIT" | "ENTRY_RISK"
+                        | "ENTRY_BLOCKED" | "ENTRY_RESUMED") => name,
                         _ => return Err(Error::Invalid),
                     },
                 ),
@@ -739,6 +740,9 @@ mod tests {
             "BREAKEVEN_STOP",
             "COOLDOWN",
             "SIGNAL_EXIT",
+            "ENTRY_RISK",
+            "ENTRY_BLOCKED",
+            "ENTRY_RESUMED",
         ] {
             body["filter"] = json!(filter);
             assert_eq!(page(op, &body).validate_cursor(), Err(Error::Conflict));

@@ -760,6 +760,12 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_window_cancel_usdm() {
+        check_managed_usdm("entry_end_minute", |request| {
+            calculation::official_history::bind_managed(request, "entry_end_minute")
+        });
+    }
+    #[test]
     fn official_three_day_timeout_usdm() {
         check_managed_usdm("max_pending_bars", |request| {
             calculation::official_history::bind_managed(request, "max_pending_bars")
@@ -906,12 +912,24 @@ mod tests {
     fn official_three_day_breakout_risk_usdm() {
         check_protected_usdm("breakout_risk")
     }
+    #[test]
+    fn official_three_day_ema_daily_usdm() {
+        check_protected_usdm("ema_daily")
+    }
+    #[test]
+    fn official_three_day_macd_session_usdm() {
+        check_protected_usdm("macd_session")
+    }
     fn check_protected_usdm(name: &str) {
         let (result, projected) = weighted_usdm(
             "59900",
             "59000",
             |r| calculation::official_history::bind_compound(r, name),
-            calculation::official_history::check_compound,
+            if matches!(name, "ema_daily" | "macd_session") {
+                calculation::official_history::check_daily
+            } else {
+                calculation::official_history::check_compound
+            },
         );
         crate::publication::check_signal_page(&result, &projected, true, 3);
     }

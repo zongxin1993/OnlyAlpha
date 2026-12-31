@@ -4,6 +4,7 @@ from onlyalpha_strategy import Strategy, strategy, condition_aliases
 class ConditionalSpotStrategy(Strategy):
     @strategy(scope="instrument", trigger="bar_close", factors=condition_aliases)
     def on_bar(self, ctx):
+        # 日内限制、连亏暂停和时段撤单由宿主在收到意图后统一处理。
         enter, leave = ctx.evaluate_conditions()
         if ctx.open_orders:
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1

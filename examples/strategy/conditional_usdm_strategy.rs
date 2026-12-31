@@ -17,6 +17,7 @@ impl InstrumentStrategy for ConditionalUsdmStrategy {
     }
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
+        // 日内限制、连亏暂停和时段撤单由宿主在收到意图后统一处理。
         conditions::action(ctx)?
             .contract_decision(ctx, ["condition-open", "condition-close", "condition-hold"])
     }

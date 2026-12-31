@@ -508,6 +508,7 @@ fn either_real_exposure_or_unresolved_order_preserves_retention() {
         request_id: "original-sell".parse().unwrap(),
         instrument: a.clone(),
         side: OnlyOrderSide::Sell,
+        reduces_exposure: true,
         status: OpenOrderStatus::Unknown,
         filled_quantity: "600".parse().unwrap(),
         remaining_quantity: None,

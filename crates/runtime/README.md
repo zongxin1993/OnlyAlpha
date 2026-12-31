@@ -31,6 +31,8 @@
 
 ## 公开接口
 
+[`Session::portfolio_book`](src/session.rs) 从已核验订单快照的规范执行意图取得在途单的 `reduces_exposure`。原生策略的开仓限制据此保留减仓委托，缺失意图时返回错误。
+
 [单标的策略端口](src/trading.rs)可提出 `InstrumentProposal::Cancel`。主循环核对唯一已确认挂单后，从 `ExecutionPort::cancel_open` 交给经济状态持有方生成原撤单命令。[有限执行端口](src/trading/execution.rs)核验作用域并派发，等待规范回报。未提供撤销能力的端口明确拒绝。
 
 [单标的回调](src/trading/callback.rs)为分钟条件策略保留上一根成功处理的已闭合因子。仅当标的相同且时间恰好相隔一分钟时提供 `previous_factors`。宿主以独立的条件时钟推进连续确认、变化触发和归零状态，向原生分钟策略提供判定及冻结的数量规则。冷却与移动止损在同一回调的订单管理阶段按实际仓位推进。

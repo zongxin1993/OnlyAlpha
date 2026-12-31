@@ -1199,6 +1199,9 @@ pub(super) mod tests {
             ("take_profit_bps", "80"),
             ("stop_loss_bps", "30"),
             ("max_holding_bars", "60"),
+            ("max_daily_entries", "5"),
+            ("max_daily_loss_bps", "300"),
+            ("max_daily_drawdown_bps", "500"),
         ] {
             assert_eq!(rules["optional_parameters"][k], "integer");
             plan["strategy_parameters"][k] = json!({"integer":n});
@@ -1206,6 +1209,17 @@ pub(super) mod tests {
             let mut bad = plan.clone();
             bad["strategy_parameters"][k] = json!({"integer":"-1"});
             assert!(validate_strategy_plan(&bad).is_err());
+        }
+        for (first, second, a, b) in [
+            ("max_consecutive_losses", "loss_cooldown_bars", "3", "120"),
+            ("entry_start_minute", "entry_end_minute", "1320", "120"),
+        ] {
+            assert_eq!(rules["optional_parameters"][first], "integer");
+            assert_eq!(rules["optional_parameters"][second], "integer");
+            plan["strategy_parameters"][first] = json!({"integer":a});
+            assert!(validate_strategy_plan(&plan).is_err());
+            plan["strategy_parameters"][second] = json!({"integer":b});
+            validate_strategy_plan(&plan).unwrap();
         }
         plan["strategy_parameters"]["hold_bars"] = json!({"integer":"1"});
         assert!(validate_strategy_plan(&plan).is_err());

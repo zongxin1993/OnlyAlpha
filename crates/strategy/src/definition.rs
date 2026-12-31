@@ -65,8 +65,7 @@ impl StrategyDefinition {
         }
         let uses_atr =
             params.contains_key("stop_atr_milli") || params.contains_key("trailing_atr_milli");
-        if uses_atr
-            || params.contains_key("max_position_bps")
+        if crate::management::Management::count(&params) > 0
             || params
                 .values()
                 .any(|p| matches!(p, StrategyParameter::RiskBps(_)))

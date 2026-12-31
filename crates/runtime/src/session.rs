@@ -1180,6 +1180,11 @@ impl Session {
                     request_id: order.request_id().clone(),
                     instrument: order.instrument_id().clone(),
                     side: *order.side(),
+                    reduces_exposure: order
+                        .execution_intent()
+                        .as_ref()
+                        .ok_or_else(|| error("TRADING_PORTFOLIO_OPEN_ORDER"))?
+                        .reduces_exposure(),
                     status: if unknown {
                         OpenOrderStatus::Unknown
                     } else {

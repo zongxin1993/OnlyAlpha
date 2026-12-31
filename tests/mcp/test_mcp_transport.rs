@@ -432,7 +432,10 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "BREAKEVEN_STOP",
                     "COOLDOWN",
                     "MAX_HOLDING",
-                    "SIGNAL_EXIT"
+                    "SIGNAL_EXIT",
+                    "ENTRY_RISK",
+                    "ENTRY_BLOCKED",
+                    "ENTRY_RESUMED"
                 ])
             );
         }

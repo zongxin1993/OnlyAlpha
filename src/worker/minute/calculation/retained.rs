@@ -446,6 +446,7 @@ fn check_observations(
     let mut cooldown = 0;
     let mut previous = None;
     let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
+    let mut entries = onlyalpha_strategy::entry::EntryClock::default();
     let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
         Some(checked(
             onlyalpha_strategy::conditions::Conditions::from_record(&run.model["conditions"]),
@@ -512,6 +513,18 @@ fn check_observations(
         )?;
         book.check(row, &snapshot["snapshot"], instrument)?;
         require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
+        // 重新按执行原件的成交簿和同刻账户快照推进，不采信回调自报的次数或盈亏。
+        let entry_block = if management.manages_entries() {
+            checked(entries.advance(
+                management,
+                at,
+                &decimal(&snapshot["snapshot"], "equity")?,
+                book.long.is_some(),
+            ))?
+            .block()
+        } else {
+            None
+        };
         let reverse;
         let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
             let (reason, target) = mean_target(run, row, index + 1)?;
@@ -671,6 +684,8 @@ fn check_observations(
             let waited = checked(i64::try_from(index - book.pending_at))?;
             let cancel = if management.max_pending_bars.is_some_and(|n| waited >= n) {
                 Some("pending-timeout")
+            } else if entry_block.is_some() && pending["request"]["side"] == "BUY" {
+                Some("risk-entry-cancel")
             } else if management.cancel_on_reverse && reverse && pending["request"]["side"] == "BUY"
             {
                 Some("reverse-entry")
@@ -720,6 +735,12 @@ fn check_observations(
             } else if spot {
                 target = Some(canonical_decimal(&quantity).ok_or("MINUTE_TARGET_QUANTITY")?);
             }
+        }
+        if open && let Some(why) = entry_block {
+            reason = why;
+            open = false;
+            target = None;
+            entry_atr = None;
         }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");

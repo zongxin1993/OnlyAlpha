@@ -1193,7 +1193,14 @@ pub(super) enum ItemEvidence {
 }
 record!(GroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ItemEvidence>,confirmed_bars:u32,required_bars:u32,triggered:Option<bool>});
 record!(ConditionEvidence {entry:GroupEvidence,exit:GroupEvidence,waiting_for_reset:bool,no_signal_reason:Option<String>});
+record!(EntryControl{
+    daily_entries:String,day_open_equity:String,day_high_equity:String,
+    consecutive_losses:String,loss_cooldown_remaining:String,
+    active_rules:Vec<String>,started_rules:Vec<String>,ended_rules:Vec<String>,
+    paused_since_ns:Option<String>,resumed:bool,blocked:bool,cancel_requested:bool,
+});
 record!(PositionManagement{
+    entry_control:Option<EntryControl>,
     equity:String,close:String,position_quantity:String,average_cost:Option<String>,held_bars:Option<u64>,
     peak_close:Option<String>,stop_loss:Option<String>,take_profit:Option<String>,trailing_stop:Option<String>,
     cooldown_remaining:String,target_notional:Option<String>,
@@ -1243,6 +1250,9 @@ pub(super) enum SignalFilter {
     Cooldown,
     MaxHolding,
     SignalExit,
+    EntryRisk,
+    EntryBlocked,
+    EntryResumed,
 }
 record!(BacktestSignalsQuery{
     run_id:String,publication_fingerprint:String,
@@ -1304,6 +1314,7 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
+    entry_control_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
@@ -1317,7 +1328,14 @@ record!(ExitRisk {
     reason: String,
     outcomes: RiskOutcomes
 });
-record!(StrategyRisk{overall:RiskOutcomes,max_consecutive_losses:String,by_exit:Vec<ExitRisk>});
+record!(EntryControlTotals {
+    pauses: String,
+    paused_bars: String,
+    resumptions: String,
+    blocked_entries: String,
+    cancel_requests: String,
+});
+record!(StrategyRisk{overall:RiskOutcomes,max_consecutive_losses:String,by_exit:Vec<ExitRisk>,entry_control:EntryControlTotals});
 record!(BacktestComparison {
     left_risk:Option<StrategyRisk>,right_risk:Option<StrategyRisk>,
     configuration_changes:ConfigurationChanges,

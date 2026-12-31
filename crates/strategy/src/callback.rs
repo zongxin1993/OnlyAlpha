@@ -415,6 +415,8 @@ pub struct OpenOrder {
     pub request_id: OnlyOrderRequestId,
     pub instrument: OnlyInstrumentId,
     pub side: OnlyOrderSide,
+    /// 从已核对的规范开平意图取得。买入也可能是平空。
+    pub reduces_exposure: bool,
     pub status: OpenOrderStatus,
     pub filled_quantity: OnlyDecimal,
     pub remaining_quantity: Option<OnlyDecimal>,
@@ -550,6 +552,9 @@ impl InstrumentDecision {
     }
     pub(crate) fn cancel_timeout() -> Self {
         Self(InstrumentAction::Cancel("pending-timeout"))
+    }
+    pub(crate) fn cancel_risk_entry() -> Self {
+        Self(InstrumentAction::Cancel("risk-entry-cancel"))
     }
     pub fn cancel_reason(&self) -> Option<&'static str> {
         if let InstrumentAction::Cancel(reason) = &self.0 {

@@ -14,7 +14,14 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 13] = [
+pub const PARAMETERS: [&str; 20] = [
+    "max_daily_entries",
+    "max_daily_loss_bps",
+    "max_daily_drawdown_bps",
+    "max_consecutive_losses",
+    "loss_cooldown_bars",
+    "entry_start_minute",
+    "entry_end_minute",
     "stop_atr_milli",
     "trailing_atr_milli",
     "breakeven_trigger_bps",
@@ -32,6 +39,13 @@ pub const PARAMETERS: [&str; 13] = [
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub max_daily_entries: Option<i64>,
+    pub max_daily_loss_bps: Option<i64>,
+    pub max_daily_drawdown_bps: Option<i64>,
+    pub max_consecutive_losses: Option<i64>,
+    pub loss_cooldown_bars: Option<i64>,
+    /// UTC 日内分钟，左闭右开。开始大于结束表示跨午夜。
+    pub entry_window: Option<(i64, i64)>,
     pub stop_atr_milli: Option<i64>,
     pub trailing_atr_milli: Option<i64>,
     pub breakeven_trigger_bps: Option<i64>,
@@ -65,8 +79,12 @@ impl Management {
             Some(StrategyParameter::Integer(value))
                 if match name {
                     "cancel_on_reverse" => matches!(value, 0 | 1),
+                    "entry_start_minute" => (0..1440).contains(value),
+                    "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
-                    "max_position_bps" => (1..=10000).contains(value),
+                    "max_position_bps" | "max_daily_loss_bps" | "max_daily_drawdown_bps" => {
+                        (1..=10000).contains(value)
+                    }
                     "stop_loss_bps" | "trailing_stop_bps" => (1..10000).contains(value),
                     _ => *value > 0,
                 } =>
@@ -78,6 +96,16 @@ impl Management {
             )),
         };
         let policy = Self {
+            entry_window: match (read("entry_start_minute")?, read("entry_end_minute")?) {
+                (None, None) => None,
+                (Some(start), Some(end)) if start != end => Some((start, end)),
+                _ => return Err(StrategyError::InvalidDefinition("invalid UTC entry window")),
+            },
+            max_daily_entries: read("max_daily_entries")?,
+            max_daily_loss_bps: read("max_daily_loss_bps")?,
+            max_daily_drawdown_bps: read("max_daily_drawdown_bps")?,
+            max_consecutive_losses: read("max_consecutive_losses")?,
+            loss_cooldown_bars: read("loss_cooldown_bars")?,
             stop_atr_milli: read("stop_atr_milli")?,
             trailing_atr_milli: read("trailing_atr_milli")?,
             breakeven_trigger_bps: read("breakeven_trigger_bps")?,
@@ -92,6 +120,11 @@ impl Management {
             stop_loss_bps: read("stop_loss_bps")?,
             max_holding_bars: read("max_holding_bars")?,
         };
+        if policy.max_consecutive_losses.is_some() != policy.loss_cooldown_bars.is_some() {
+            return Err(StrategyError::InvalidDefinition(
+                "loss limit and cooldown required together",
+            ));
+        }
         if (policy.stop_loss_bps.is_some() && policy.stop_atr_milli.is_some())
             || (policy.trailing_stop_bps.is_some() && policy.trailing_atr_milli.is_some())
             || (policy.trailing_trigger_bps.is_some() && !policy.trails())
@@ -297,6 +330,7 @@ impl Protection {
 
 #[derive(Default)]
 pub struct OrderClock {
+    entries: crate::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     pending: Option<(OnlyOrderRequestId, i64)>,
     held: Option<i64>,
@@ -312,6 +346,20 @@ impl OrderClock {
         decision: InstrumentDecision,
     ) -> StrategyResult<InstrumentDecision> {
         let long = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
+        let entry_block = if rules.manages_entries() {
+            let at = i64::try_from(ctx.time.as_of.unix_nanos())
+                .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))?;
+            self.entries
+                .advance(
+                    rules,
+                    at,
+                    ctx.account.total_equity,
+                    ctx.position.is_some_and(|p| !p.quantity().is_zero()),
+                )?
+                .block()
+        } else {
+            None
+        };
         // 只跟随可见持仓变化。卖出意图、撤单和未确认委托都不能启动冷却。
         if long.is_none() {
             if self.held.is_some() {
@@ -349,12 +397,23 @@ impl OrderClock {
             }
             _ => return InstrumentDecision::hold("order-unconfirmed"),
         };
+        let blocked = entry_block.filter(|_| {
+            decision
+                .quantity()
+                .is_some_and(|q| long.map_or(!q.is_zero(), |p| q > p.quantity()))
+                || decision
+                    .order_intent()
+                    .and_then(|intent| intent.execution_intent())
+                    .is_some_and(|execution| !execution.reduces_exposure())
+        });
         if let Some(order) = order {
             if self.cancelling.is_some() {
                 return InstrumentDecision::hold("cancel-pending");
             }
             if decision.cancel_reason().is_some()
-                && (!rules.cancel_on_reverse || order.side != OnlyOrderSide::Buy)
+                && (!rules.cancel_on_reverse
+                    || order.side != OnlyOrderSide::Buy
+                    || order.reduces_exposure)
             {
                 return Err(StrategyError::InvalidDecision(
                     "entry cancellation requires a pending buy",
@@ -370,7 +429,12 @@ impl OrderClock {
                 self.cancelling = Some(order.request_id.clone());
                 return Ok(InstrumentDecision::cancel_timeout());
             }
+            if !order.reduces_exposure && entry_block.is_some() {
+                self.cancelling = Some(order.request_id.clone());
+                return Ok(InstrumentDecision::cancel_risk_entry());
+            }
             if order.side == OnlyOrderSide::Buy
+                && !order.reduces_exposure
                 && rules.cancel_on_reverse
                 && (decision.cancel_reason().is_some()
                     || decision.quantity().is_some_and(OnlyDecimal::is_zero))
@@ -378,7 +442,10 @@ impl OrderClock {
                 self.cancelling = Some(order.request_id.clone());
                 return Ok(InstrumentDecision::cancel_entry());
             }
-            return Ok(decision);
+            return match blocked {
+                Some(reason) => InstrumentDecision::hold(reason),
+                None => Ok(decision),
+            };
         }
         if decision.cancel_reason().is_some() {
             return Err(StrategyError::InvalidDecision("no pending entry"));
@@ -417,6 +484,12 @@ impl OrderClock {
                 action.contract_decision(ctx, [reason; 3])
             };
         }
+        if let Some(reason) = blocked {
+            if long.is_none() {
+                self.entry_atr = None;
+            }
+            return InstrumentDecision::hold(reason);
+        }
         Ok(decision)
     }
 }
@@ -447,6 +520,7 @@ mod tests {
             request_id: "buy".parse().unwrap(),
             instrument: instrument.clone(),
             side: OnlyOrderSide::Buy,
+            reduces_exposure: false,
             status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
             filled_quantity: "0.12".parse().unwrap(),
             remaining_quantity: Some("0.88".parse().unwrap()),
@@ -522,6 +596,48 @@ mod tests {
         ctx.position = None;
         for reason in ["cooldown", "cooldown", "open"] {
             assert_eq!(clock.apply(cooling, &ctx, buy()).unwrap().reason(), reason);
+        }
+        // 时段外买单只能撤一次，未确认时不能补发。已成交部分仍由原退出规则处理。
+        let restricted = Management {
+            entry_window: Some((1, 2)),
+            max_holding_bars: Some(1),
+            ..Default::default()
+        };
+        let mut guarded = OrderClock::default();
+        let mut exit = order.clone();
+        exit.side = OnlyOrderSide::Sell;
+        exit.reduces_exposure = true;
+        for (minute, held, pending, reason) in [
+            (1, false, None, "open"),
+            (2, true, Some(&unknown), "order-unconfirmed"),
+            (3, true, Some(&order), "risk-entry-cancel"),
+            (4, true, Some(&order), "cancel-pending"),
+            (5, true, None, "max-holding"),
+            (6, true, Some(&exit), "hold"),
+            (7, false, None, "outside-entry-window"),
+        ] {
+            let at = OnlyTimestamp::from_unix_nanos((minute * 60_000_000_000_i64).into());
+            let current = InstrumentContext {
+                time: DecisionTime {
+                    as_of: &at,
+                    visible_until: &at,
+                    calendar_version: "test",
+                },
+                position: held.then_some(&position),
+                open_orders: pending.map_or(&[][..], std::slice::from_ref),
+                ..ctx
+            };
+            let action = if held {
+                InstrumentDecision::hold("hold").unwrap()
+            } else {
+                buy()
+            };
+            let decision = guarded.apply(restricted, &current, action).unwrap();
+            assert_eq!(decision.reason(), reason);
+            assert_eq!(decision.cancel_reason().is_some(), minute == 3);
+            if minute == 5 {
+                assert!(decision.quantity().unwrap().is_zero());
+            }
         }
         let trailing = Management {
             trailing_stop_bps: Some(100),

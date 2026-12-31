@@ -199,6 +199,9 @@ pub(crate) fn bind_managed(request: &mut Value, condition: &str) {
     params["open_at_ns"] = json!({"integer":start+super::MINUTE});
     params["close_at_ns"] = json!({"integer":start+8*super::MINUTE});
     params[condition] = json!({"integer":if condition=="cancel_on_reverse" {1}else{2}});
+    if condition == "entry_end_minute" {
+        params["entry_start_minute"] = json!({"integer":0});
+    }
     if matches!(
         condition,
         "max_holding_bars" | "stop_loss_bps" | "take_profit_bps"
@@ -258,6 +261,8 @@ pub(crate) fn check_managed(events: &[&Value], spot: bool, condition: &str) {
     let at = |n: i64| (DECEMBER + 2 * DAY_MS) * 1_000_000 + n * super::MINUTE;
     let (minute, expected) = if condition == "max_pending_bars" {
         (3, "pending-timeout")
+    } else if condition == "entry_end_minute" {
+        (2, "risk-entry-cancel")
     } else {
         (8, "reverse-entry")
     };
@@ -627,6 +632,25 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
 }
 
 pub(crate) fn check_compound(events: &[&Value]) {
+    check_rounds(events, 2);
+}
+
+pub(crate) fn check_daily(events: &[&Value]) {
+    // 逐日核对实际的买入成交，不能把下单、撤单或平仓当成开仓。
+    let buys = events
+        .iter()
+        .filter(|e| e["op"] == "FILL")
+        .step_by(2)
+        .map(|e| e["time"].as_i64().unwrap().div_euclid(1440 * super::MINUTE))
+        .collect::<Vec<_>>();
+    assert!(
+        buys.len() >= 2 && buys.windows(2).all(|w| w[0] < w[1]),
+        "{buys:?}"
+    );
+    check_rounds(events, buys.len());
+}
+
+fn check_rounds(events: &[&Value], rounds: usize) {
     let submitted = events
         .iter()
         .filter(|e| e["op"] == "ADMIT")
@@ -635,7 +659,7 @@ pub(crate) fn check_compound(events: &[&Value]) {
         .iter()
         .filter(|e| e["op"] == "FILL")
         .collect::<Vec<_>>();
-    assert_eq!((submitted.len(), filled.len()), (4, 4));
+    assert_eq!((submitted.len(), filled.len()), (2 * rounds, 2 * rounds));
     for (i, (order, fill)) in submitted.iter().zip(filled).enumerate() {
         assert_eq!(fill["payload"]["order"], order["payload"]["order"]);
         assert_eq!(
@@ -869,7 +893,11 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
     {
         assert_eq!(report["minimum_observations"], json!([1]));
         assert_eq!(report["complete_rows"], 4320);
-    } else if request["definition"]["params"]["cooldown_bars"]["integer"] == 2160 {
+    } else if request["definition"]["params"]["cooldown_bars"]["integer"] == 2160
+        || request["definition"]["params"]
+            .get("max_daily_entries")
+            .is_some()
+    {
         let f = &request["factors"];
         let (mut minima, n) = if f.get("fast").is_some() {
             (json!([5, 1, 20, 60]), 60)
