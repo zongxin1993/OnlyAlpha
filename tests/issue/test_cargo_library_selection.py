@@ -486,12 +486,20 @@ def check_three_day_dispatch(unit, invoke, builds, host_type):
         invoke(unit, ("--backend-suite", "three-day"))
         if trace != complete[len(regular):]:
             raise ValueError("三日组必须逐项限时且仅运行登记用例")
+        for start, group in enumerate(("three-day-odd", "three-day-even")):
+            trace.clear()
+            invoke(unit, ("--backend-suite", group))
+            expected = [optimized]
+            for name in sorted(timed)[start::2]:
+                expected.extend(batch((name,), 60))
+            if trace != expected:
+                raise ValueError("并行分组必须保留清单顺序、逐项限时和工件核对")
         trace.clear()
         invoke(unit, ("--backend-suite", "ordinary"))
         if trace != [*regular, ("build", (False,)), *batch(("bin-only",), None)]:
             raise ValueError("普通组必须包含其余根库用例和二进制单测")
         found.remove(timed[-1])
-        for group in ("ordinary", "three-day"):
+        for group in ("ordinary", "three-day", "three-day-odd", "three-day-even"):
             trace.clear()
             invoke(unit, ("--backend-suite", group), 1)
             if any(item[0] == "run" for item in trace):
