@@ -674,7 +674,15 @@ mod tests {
             "minute":{"model":request["model"]}});
         request["references"] = frozen.references().unwrap();
         calculation::validate_verified(request, &result, replay, check).unwrap();
-        check_holding(3, &result["close_curve"]["benchmark"]);
+        let benchmark = &result["close_curve"]["benchmark"];
+        if projected["minute"]["model"]["quantity"].is_object() {
+            // 200 USDT / 58900.20 按 0.001 向下取整。独立核算八槽资金费和 0.08835030 开仓费。
+            assert_eq!(benchmark["quantity"], "0.003");
+            assert_eq!(benchmark["funding"]["net"], "-0.03325482");
+            assert_eq!(benchmark["final_equity"], "952.39499488");
+        } else {
+            check_holding(3, benchmark);
+        }
         projected["minute"]["references"] = frozen.references().unwrap();
         (result, projected)
     }
@@ -880,6 +888,46 @@ mod tests {
         );
         check_condition_usdm(result, projected);
     }
+    #[test]
+    fn official_three_day_ema_trend_usdm() {
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| calculation::official_history::bind_compound(r, "ema_trend"),
+            calculation::official_history::check_compound,
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+    #[test]
+    fn official_three_day_macd_trend_usdm() {
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| calculation::official_history::bind_compound(r, "macd_trend"),
+            calculation::official_history::check_compound,
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+    #[test]
+    fn official_three_day_reentry_usdm() {
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| calculation::official_history::bind_compound(r, "reentry"),
+            calculation::official_history::check_compound,
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+    #[test]
+    fn official_three_day_breakout_usdm() {
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| calculation::official_history::bind_compound(r, "breakout"),
+            calculation::official_history::check_compound,
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
     fn check_condition_usdm(result: Value, projected: Value) {
         let account = &result["economic_result"]["final_account"];
         assert_eq!(account["fees"], "0.11890000");
@@ -1067,6 +1115,7 @@ mod tests {
         let refs_digest = matches!(days, 5 | 30)
             .then(|| original_reference_digest(&request["references"], count));
         let factors = request["factors"].clone();
+        let definition = request["definition"].clone();
         calculation::validate_verified(request, &result, replay, |_| ()).unwrap();
         timer.report_history(output_end, count, 2);
         writeln!(
@@ -1153,8 +1202,7 @@ mod tests {
         assert_eq!(account["cash"], "999.70851423");
         assert_eq!(account["equity"], account["cash"]);
         if matches!(days, 3 | 5) {
-            let input =
-                json!({"minute":{"references":frozen.references().unwrap()},"factors":factors});
+            let input = json!({"minute":{"references":frozen.references().unwrap()},"factors":factors, "definition":definition});
             crate::publication::check_minute_report(&result, &input, true, days, "0.002");
         }
     }

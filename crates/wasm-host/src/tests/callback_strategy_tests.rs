@@ -463,6 +463,7 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
             let factors = StrategyFactors::new(BTreeMap::from([(name.into(), factor)]));
             let context = InstrumentContext {
                 previous_factors: None,
+                condition_triggers: None,
                 limit_basis: None,
                 time: DecisionTime {
                     visible_until,
@@ -480,6 +481,7 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
             context.limit_basis = Some(onlyalpha_strategy::limits::LimitBasis {
                 close: &basis,
                 tick: &basis,
+                rules: None,
             });
             assert!(strategy.on_bar(&context).is_err());
             context.limit_basis = None;

@@ -13,9 +13,12 @@ class MovingAverageUsdmStrategy(Strategy):
                 return ctx.cancel_entry()
             return ctx.hold(reason="average-hold")
         if fast > slow and ctx.position is None:
+            quantity = ctx.opening_quantity("quantity")
+            if reason := ctx.opening_hold_reason(quantity):
+                return ctx.hold(reason=reason)
             return ctx.contract_limit(
                 side="BUY", position_side="LONG", effect="OPEN", reduce_only=False,
-                quantity=ctx.params["quantity"], price=ctx.limit_price("BUY"),
+                quantity=quantity, price=ctx.limit_price("BUY"),
                 time_in_force="GTC", position_mode="NETTING", reason="average-open",
             )
         if fast < slow and ctx.position is not None:

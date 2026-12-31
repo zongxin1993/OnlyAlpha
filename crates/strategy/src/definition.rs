@@ -75,7 +75,15 @@ impl StrategyDefinition {
                     "conditions must bind exactly the declared factors",
                 ));
             }
-            if let StrategyParameter::Decimal(value) = parameter {
+            if parameter.dynamic_size()
+                && (!matches!(name.as_str(), "quantity" | "target_quantity")
+                    || !parameter.valid_size())
+            {
+                return Err(StrategyError::InvalidDefinition("invalid sizing parameter"));
+            }
+            if let StrategyParameter::Decimal(value) | StrategyParameter::Notional(value) =
+                parameter
+            {
                 let invalid = || StrategyError::InvalidDefinition("invalid decimal parameter");
                 let canonical = canonical_decimal(value).ok_or_else(invalid)?;
                 *value = canonical.parse().map_err(|_| invalid())?;
@@ -131,6 +139,10 @@ impl StrategyDefinition {
             .map(|(name, value)| {
                 let value = match value {
                     StrategyParameter::Conditions(rules) => rules.to_record(),
+                    StrategyParameter::EquityBps(bps) => json!({"equity_bps":bps}),
+                    StrategyParameter::Notional(n) => {
+                        json!({"notional":canonical_decimal(n).expect("validated parameter")})
+                    }
                     StrategyParameter::Integer(value) => json!({"integer": value}),
                     StrategyParameter::Decimal(value) => {
                         json!({"decimal": canonical_decimal(value).expect("validated parameter")})
@@ -188,6 +200,10 @@ impl StrategyDefinition {
                     StrategyParameter::Conditions(crate::conditions::Conditions::from_record(
                         value,
                     )?)
+                } else if let Some(n) = value["notional"].as_str() {
+                    StrategyParameter::Notional(n.parse().map_err(|_| invalid())?)
+                } else if let Some(n) = value["equity_bps"].as_i64() {
+                    StrategyParameter::EquityBps(n)
                 } else if let Some(value) = value["integer"].as_i64() {
                     StrategyParameter::Integer(value)
                 } else {

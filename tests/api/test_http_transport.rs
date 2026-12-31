@@ -407,7 +407,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(schema["additionalProperties"], false, "{name}");
         assert_eq!(
             schema["properties"].as_object().unwrap().len(),
-            expected.len() + usize::from(matches!(name, "StrategyInspection" | "BacktestSignalsQuery")),
+            expected.len() + match name {
+                "StrategyInspection" | "BacktestSignalsQuery" => 1,
+                "ConditionGroup" => 3,
+                "ExitConditionGroup" => 2,
+                _ => 0,
+            },
             "{name}"
         );
         assert_eq!(required.len(), expected.len(), "{name}");
@@ -867,12 +872,17 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     expected["additionalProperties"]["$ref"] = json!("#/components/schemas/TradeParameter");
     assert_eq!(detail["strategy_parameters"], expected);
     let choices = schemas["TradeParameter"]["oneOf"].as_array().unwrap();
-    assert_eq!(choices.len(), 2);
+    assert_eq!(choices.len(), 4);
     assert_eq!(choices[0]["$ref"], "#/components/schemas/Parameter");
-    assert_eq!(choices[1]["additionalProperties"], false);
-    assert_eq!(choices[1]["required"], json!(["entry", "exit"]));
-    for group in ["entry", "exit"] {
-        assert_eq!(choices[1]["properties"][group]["$ref"], "#/components/schemas/ConditionGroup");
+    for (index, key) in [(1,"notional"),(2,"equity_bps")] {
+        assert_eq!(choices[index]["required"],json!([key]));
+        assert_eq!(choices[index]["additionalProperties"],false);
+    }
+    assert_eq!(choices[3]["additionalProperties"], false);
+    assert_eq!(choices[3]["required"], json!(["entry", "exit"]));
+    for (group, name) in [("entry","ConditionGroup"),("exit","ExitConditionGroup")] {
+        assert_eq!(choices[3]["properties"][group]["$ref"], format!("#/components/schemas/{name}"));
+        fields(name, &["mode","items"]);
     }
     for side in ["left", "right"] {
         assert_eq!(
@@ -962,6 +972,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "input_differences",
             "same_strategy_revision",
             "changed_strategy_parameters",
+            "configuration_changes",
             "changed_factor_bindings",
             "first_divergence",
             "differences",
@@ -1099,6 +1110,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "fees",
             "net_pnl",
             "fill_count",
+            "attribution",
         ],
     );
     fields("BacktestOpenPosition", &["opened_ns", "quantity", "fees"]);
@@ -1144,6 +1156,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         &[
             "trade",
             "before_quantity",
+            "source_signal",
             "after_quantity",
             "change",
             "cycle",
@@ -1238,15 +1251,22 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         "cancel_requested_ns", "terminal_ns", "terminal_reason", "cycle", "exit_reason",
     ]);
     fields("ConditionClause",&["left","op","right"]);
-    fields("ConditionGroup",&["mode","items"]);
-    fields("ConditionEvidence",&["entry","exit","no_signal_reason"]);
+    assert!(schemas["ExitConditionGroup"]["properties"].get("rearm_after_close").is_none());
+    for optional in ["confirm_bars","on_change","rearm_after_close"] {
+        assert!(schemas["ConditionGroup"]["properties"][optional].is_object());
+    }
+    fields("ConditionEvidence",&["entry","exit","waiting_for_reset","no_signal_reason"]);
+    fields("GroupEvidence",&["mode","matched","items","confirmed_bars","required_bars","triggered"]);
+    fields("PositionManagement",&["equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional"]);
+    fields("ConfigurationChanges",&["conditions","size_changed","left_size","right_size"]);
+    fields("CycleAttribution",&["entry","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
-        "signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+        "condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
     ]);
     fields(
-        "BacktestSignalRow",&["conditions","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
+        "BacktestSignalRow",&["conditions","management","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
     fields(
         "BacktestSignal",
         &[

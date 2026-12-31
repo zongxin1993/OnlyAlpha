@@ -53,12 +53,13 @@ impl FrozenFactor {
 struct PreviousMinute {
     instrument: OnlyInstrumentId,
     time: onlyalpha_domain::time::OnlyTimestamp,
-    factors: StrategyFactors,
+    factors: Option<StrategyFactors>,
 }
 
 /// 在统一事件因子引擎与冻结的单标的策略端口之间装配同一份输入契约。
 pub struct InstrumentCallback<'a> {
     previous: std::cell::RefCell<Option<PreviousMinute>>,
+    condition_clock: std::cell::RefCell<onlyalpha_strategy::conditions::ConditionClock>,
     management: Option<(
         onlyalpha_strategy::management::Management,
         std::cell::RefCell<onlyalpha_strategy::management::OrderClock>,
@@ -102,6 +103,7 @@ impl<'a> InstrumentCallback<'a> {
             strategy,
             factors: bound,
             previous: Default::default(),
+            condition_clock: Default::default(),
             management: None,
         })
     }
@@ -204,23 +206,48 @@ impl<'a> InstrumentCallback<'a> {
             return Err(error("CALLBACK_CONTEXT"));
         }
         let mut previous = self.previous.borrow_mut();
-        let previous_factors = previous
-            .as_ref()
-            .filter(|p| {
-                &p.instrument == instrument
-                    && time.as_of.unix_nanos() - p.time.unix_nanos() == 60_000_000_000i64.into()
-            })
-            .map(|p| &p.factors);
+        let adjacent = previous.as_ref().filter(|p| {
+            &p.instrument == instrument
+                && time.as_of.unix_nanos() - p.time.unix_nanos() == 60_000_000_000i64.into()
+        });
+        let previous_factors = adjacent.and_then(|p| p.factors.as_ref());
+        let plan = match definition.params().get("conditions") {
+            Some(onlyalpha_strategy::callback::StrategyParameter::Conditions(c)) => Some(c),
+            _ => None,
+        };
+        let position = account
+            .positions()
+            .iter()
+            .find(|p| p.instrument() == instrument);
+        let condition_triggers = if let Some(rules) = plan {
+            let mut clock = self.condition_clock.borrow_mut();
+            if adjacent.is_none() {
+                if previous
+                    .as_ref()
+                    .is_some_and(|p| &p.instrument == instrument)
+                {
+                    clock.interrupt_sequence();
+                } else {
+                    *clock = Default::default();
+                }
+            }
+            Some(
+                clock
+                    .advance(rules, factors, previous_factors, position.is_some(), false)
+                    .map_err(boundary)?
+                    .triggers,
+            )
+        } else {
+            None
+        };
         let context = InstrumentContext {
+            condition_triggers,
             previous_factors,
             limit_basis,
             time,
             instrument,
             factors,
-            position: account
-                .positions()
-                .iter()
-                .find(|position| position.instrument() == instrument),
+            position,
             open_orders,
             account: account.into(),
             params: definition.params(),
@@ -236,12 +263,11 @@ impl<'a> InstrumentCallback<'a> {
         } else {
             decision
         };
-        if matches!(definition.params().get("conditions"),Some(onlyalpha_strategy::callback::StrategyParameter::Conditions(plan)) if plan.needs_previous())
-        {
+        if let Some(plan) = plan {
             *previous = Some(PreviousMinute {
                 instrument: instrument.clone(),
                 time: context.time.as_of.clone(),
-                factors: factors.clone(),
+                factors: plan.needs_previous().then(|| factors.clone()),
             });
         }
         Ok(decision)

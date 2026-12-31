@@ -571,7 +571,9 @@ fn encode_open_orders(orders: &[OpenOrder]) -> Result<Val> {
 fn encode_parameters(params: &BTreeMap<String, StrategyParameter>) -> Result<Val> {
     encode_list(params, |(name, value)| {
         let (case, payload) = match value {
-            StrategyParameter::Conditions(_) => {
+            StrategyParameter::Conditions(_)
+            | StrategyParameter::Notional(_)
+            | StrategyParameter::EquityBps(_) => {
                 return Err(Error::InvalidHostInput(
                     "conditions require a native callback".into(),
                 ));

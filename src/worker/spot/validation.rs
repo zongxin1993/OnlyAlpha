@@ -49,7 +49,7 @@ impl ExecutionPort for ReadOnly<'_> {
 #[derive(Clone, Copy)]
 enum Window<'a> {
     Average(&'a OnlyDecimal),
-    MinuteAverage(&'a OnlyDecimal),
+    MinuteAverage,
     ContractAverage,
     MinuteConditions,
     MinuteDual,
@@ -60,6 +60,7 @@ enum Window<'a> {
 
 // 与紧凑 JSON 数组逐字节一致，回调完成即释放当前记录。
 struct CallbackRows {
+    clock: onlyalpha_strategy::conditions::ConditionClock,
     previous: Option<onlyalpha_strategy::callback::StrategyFactors>,
     count: usize,
     hash: Sha256,
@@ -70,6 +71,7 @@ impl CallbackRows {
         Self {
             count: 0,
             previous: None,
+            clock: Default::default(),
             hash: Sha256::new_with_prefix(b"["),
         }
     }
@@ -93,7 +95,7 @@ struct ValidateCallback<'a> {
     window: Window<'a>,
     rows: RefCell<CallbackRows>,
     basis: Option<(
-        &'a OnlyDecimal,
+        &'a onlyalpha_domain::market_rules::OnlyStaticLimitRules,
         RefCell<onlyalpha_runtime::trading::backtest::MinuteReplayCursor<'a>>,
     )>,
 }
@@ -106,6 +108,7 @@ impl ValidateCallback<'_> {
         open: bool,
         decision: &InstrumentDecision,
         basis: Option<onlyalpha_strategy::limits::LimitBasis<'_>>,
+        equity: &OnlyDecimal,
     ) -> RuntimeResult<Value> {
         let params = self.callback.definition().params();
         if !open {
@@ -118,8 +121,42 @@ impl ValidateCallback<'_> {
             Some(StrategyParameter::Decimal(value)) => Ok(value),
             _ => Err(mismatch()),
         };
+        let price = if let Some(offset) =
+            onlyalpha_strategy::limits::CloseOffsets::from_params(params).map_err(|_| mismatch())?
+        {
+            offset
+                .price(OnlyOrderSide::Buy, basis.ok_or_else(mismatch)?)
+                .map_err(|_| mismatch())?
+        } else {
+            decimal("buy_limit")?.clone()
+        };
+        let mode = params
+            .get("target_quantity")
+            .or_else(|| params.get("quantity"))
+            .ok_or_else(mismatch)?;
+        let size = match mode {
+            StrategyParameter::Decimal(q) => q.clone(),
+            _ => {
+                let rules = basis.and_then(|b| b.rules).ok_or_else(mismatch)?;
+                mode.opening_size(equity, &price, rules.quantity_step(), rules.multiplier())
+                    .map_err(|_| mismatch())?
+            }
+        };
+        if let Some(reason) = onlyalpha_strategy::sizing::opening_hold_reason(&size) {
+            return if decision.reason() == reason
+                && decision.quantity().is_none()
+                && decision.order_intent().is_none()
+            {
+                Ok(Value::Null)
+            } else {
+                Err(mismatch())
+            };
+        }
+        if matches!(decision.reason(), "size-below-step" | "size-out-of-range") {
+            return Err(mismatch());
+        }
         if let Some(target) = decision.quantity() {
-            if target != decimal("target_quantity")? {
+            if !params.contains_key("target_quantity") || target != &size {
                 return Err(mismatch());
             }
             return Ok(json!(target.to_string()));
@@ -134,16 +171,9 @@ impl ValidateCallback<'_> {
             || execution.position_effect() != OnlyPositionEffect::Open
             || execution.position_side() != OnlyPositionSide::Long
             || execution.position_mode() != OnlyPositionMode::Netting
-            || quantity != decimal("quantity")?
-            || *limit
-                != match basis {
-                    Some(b) => onlyalpha_strategy::limits::CloseOffsets::from_params(params)
-                        .map_err(|_| mismatch())?
-                        .ok_or_else(mismatch)?
-                        .price(OnlyOrderSide::Buy, b)
-                        .map_err(|_| mismatch())?,
-                    None => decimal("buy_limit")?.clone(),
-                }
+            || !params.contains_key("quantity")
+            || quantity != &size
+            || *limit != price
         {
             return Err(mismatch());
         }
@@ -176,7 +206,11 @@ impl StrategyPort for ValidateCallback<'_> {
         };
         let basis = price
             .as_ref()
-            .map(|(close, tick)| onlyalpha_strategy::limits::LimitBasis { close, tick });
+            .map(|(close, rules)| onlyalpha_strategy::limits::LimitBasis {
+                close,
+                tick: rules.price_tick(),
+                rules: Some(rules),
+            });
         let decision = self.callback.on_bar_with_limits(
             DecisionTime {
                 as_of: at,
@@ -189,8 +223,9 @@ impl StrategyPort for ValidateCallback<'_> {
             &[],
             basis,
         )?;
+        let size_hold = matches!(decision.reason(), "size-below-step" | "size-out-of-range");
         let action = match self.window {
-            Window::Average(target) | Window::MinuteAverage(target) => {
+            Window::Average(target) => {
                 if decision.order_intent().is_some()
                     || decision.quantity().is_some_and(|q| {
                         (!q.is_zero() && q != target) || values.iter().any(|v| v.value().is_none())
@@ -199,6 +234,33 @@ impl StrategyPort for ValidateCallback<'_> {
                     return Err(mismatch());
                 }
                 json!(decision.quantity().map(ToString::to_string))
+            }
+            Window::MinuteAverage => {
+                let [fast, slow] = values else {
+                    return Err(mismatch());
+                };
+                match fast.value().zip(slow.value()) {
+                    Some((a, b)) if a > b => self.minute_action(
+                        instrument,
+                        true,
+                        &decision,
+                        basis,
+                        account.total_equity(),
+                    )?,
+                    Some((a, b))
+                        if a < b && decision.quantity().is_some_and(OnlyDecimal::is_zero) =>
+                    {
+                        json!("0")
+                    }
+                    Some((a, b)) if a != b => return Err(mismatch()),
+                    _ => self.minute_action(
+                        instrument,
+                        false,
+                        &decision,
+                        basis,
+                        account.total_equity(),
+                    )?,
+                }
             }
             Window::Minute => {
                 let Some(StrategyParameter::Integer(open)) =
@@ -211,6 +273,7 @@ impl StrategyPort for ValidateCallback<'_> {
                     at == &OnlyTimestamp::from_unix_nanos((*open).into()),
                     &decision,
                     basis,
+                    account.total_equity(),
                 )?
             }
             Window::ContractAverage => {
@@ -221,30 +284,36 @@ impl StrategyPort for ValidateCallback<'_> {
                     .value()
                     .zip(slow.value())
                     .is_some_and(|(fast, slow)| fast > slow);
-                if decision.reason() != if open { "average-open" } else { "average-hold" } {
+                if !(open && size_hold)
+                    && decision.reason() != if open { "average-open" } else { "average-hold" }
+                {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision, basis)?
+                self.minute_action(instrument, open, &decision, basis, account.total_equity())?
             }
             Window::MinuteConditions => {
                 let plan =
                     onlyalpha_strategy::conditions::plan(self.callback.definition().params())
                         .map_err(|_| mismatch())?;
-                let open = plan
-                    .triggers(&factors, rows.previous.as_ref())
+                let state = &mut *rows;
+                let open = state
+                    .clock
+                    .advance(plan, &factors, state.previous.as_ref(), false, false)
                     .map_err(|_| mismatch())?
+                    .triggers
                     .0;
-                if decision.reason()
-                    != if open {
-                        "condition-open"
-                    } else {
-                        "condition-hold"
-                    }
+                if !(open && size_hold)
+                    && decision.reason()
+                        != if open {
+                            "condition-open"
+                        } else {
+                            "condition-hold"
+                        }
                 {
                     return Err(mismatch());
                 }
                 rows.previous = Some(factors.clone());
-                self.minute_action(instrument, open, &decision, basis)?
+                self.minute_action(instrument, open, &decision, basis, account.total_equity())?
             }
             Window::MinuteDual => {
                 let [entry, exit] = values else {
@@ -255,10 +324,12 @@ impl StrategyPort for ValidateCallback<'_> {
                 )
                 .map_err(|_| mismatch())?;
                 let open = bounds.triggers(entry.value(), exit.value()).0;
-                if decision.reason() != if open { "dual-open" } else { "dual-hold" } {
+                if !(open && size_hold)
+                    && decision.reason() != if open { "dual-open" } else { "dual-hold" }
+                {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision, basis)?
+                self.minute_action(instrument, open, &decision, basis, account.total_equity())?
             }
             Window::MinuteThreshold => {
                 let [signal] = values else {
@@ -274,16 +345,17 @@ impl StrategyPort for ValidateCallback<'_> {
                         v > bounds.open
                     }
                 });
-                if decision.reason()
-                    != if open {
-                        "threshold-open"
-                    } else {
-                        "threshold-hold"
-                    }
+                if !(open && size_hold)
+                    && decision.reason()
+                        != if open {
+                            "threshold-open"
+                        } else {
+                            "threshold-hold"
+                        }
                 {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision, basis)?
+                self.minute_action(instrument, open, &decision, basis, account.total_equity())?
             }
             Window::MinuteBlend => {
                 let signals = values
@@ -302,10 +374,12 @@ impl StrategyPort for ValidateCallback<'_> {
                     Some(b) => &v > b.open,
                     None => !v.is_zero() && !v.is_negative(),
                 });
-                if decision.reason() != if open { "blend-open" } else { "blend-hold" } {
+                if !(open && size_hold)
+                    && decision.reason() != if open { "blend-open" } else { "blend-hold" }
+                {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision, basis)?
+                self.minute_action(instrument, open, &decision, basis, account.total_equity())?
             }
         };
         rows.push(json!([
@@ -360,16 +434,14 @@ pub(crate) fn validate_minute(
     model: &Value,
 ) -> Result<Value> {
     let mut source = checked(replay.verification_replay())?;
-    let tick = if strategy
-        .definition()
-        .params()
-        .contains_key("buy_offset_bps")
+    let params = strategy.definition().params();
+    let rules = if params.contains_key("buy_offset_bps")
+        || params.values().any(StrategyParameter::dynamic_size)
     {
         Some(checked(
-            model["policy"]["price_tick"]
-                .as_str()
-                .ok_or(Error::Invalid)?
-                .parse(),
+            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                &model["limit_rules"],
+            ),
         )?)
     } else {
         None
@@ -404,16 +476,11 @@ pub(crate) fn validate_minute(
         } else if factors.len() == 2 && strategy.definition().params().contains_key("quantity") {
             Window::ContractAverage
         } else if factors.len() == 2 {
-            let Some(StrategyParameter::Decimal(q)) =
-                strategy.definition().params().get("target_quantity")
-            else {
-                return Err(Error::Invalid);
-            };
-            Window::MinuteAverage(q)
+            Window::MinuteAverage
         } else {
             Window::Minute
         },
-        tick.as_ref(),
+        rules.as_ref(),
     )
 }
 
@@ -505,8 +572,7 @@ fn minute_capacity_rolling_vector_retains_the_previous_close_prefix() {
         close[end - 1] = Some(Decimal::from(21));
     }
     let columns = std::collections::BTreeMap::from([("close".into(), close)]);
-    let target = "1".parse().unwrap();
-    let values = window_values(&mean, &columns, Window::MinuteAverage(&target), n).unwrap();
+    let values = window_values(&mean, &columns, Window::MinuteAverage, n).unwrap();
     assert_eq!(values.len(), n);
     assert_eq!(values[1439], None);
     assert_eq!(values[1440], Some(Decimal::from(2)));
@@ -583,7 +649,7 @@ fn validate_window(
     factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
     window: Window<'_>,
-    tick: Option<&OnlyDecimal>,
+    tick: Option<&onlyalpha_domain::market_rules::OnlyStaticLimitRules>,
 ) -> Result<Value> {
     let n = replay.len();
     let minima = factors
@@ -596,7 +662,7 @@ fn validate_window(
         {
             ("ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1", *slow)
         }
-        (Window::MinuteAverage(_) | Window::ContractAverage, [fast, slow])
+        (Window::MinuteAverage | Window::ContractAverage, [fast, slow])
             if n >= 3
                 && fast < slow
                 && n >= *slow

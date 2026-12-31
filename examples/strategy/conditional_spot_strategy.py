@@ -11,7 +11,10 @@ class ConditionalSpotStrategy(Strategy):
                 return ctx.cancel_entry()
             return ctx.hold(reason="condition-hold")
         if enter and ctx.position is None:
-            return ctx.target_quantity(ctx.params["target_quantity"], reason="condition-open")
+            quantity = ctx.opening_quantity("target_quantity")
+            if reason := ctx.opening_hold_reason(quantity):
+                return ctx.hold(reason=reason)
+            return ctx.target_quantity(quantity, reason="condition-open")
         if leave and ctx.position is not None:
             return ctx.target_quantity(0, reason="condition-close")
         return ctx.hold(reason="condition-hold")

@@ -317,10 +317,16 @@ fn margin(policy: &Value, notional: &Decimal, initial: bool) -> Result<String> {
     let [rule] = array(policy, "margin_segments")? else {
         return Err("MINUTE_MARGIN_SEGMENT".into());
     };
+    let lower = decimal(rule, "lower_bound")?;
+    let upper = decimal(rule, "upper_bound")?;
     require(
-        notional >= &decimal(rule, "lower_bound")? && notional < &decimal(rule, "upper_bound")?,
+        lower == 0 && upper > lower && notional >= &lower,
         "MINUTE_MARGIN_BOUND",
     )?;
+    // 仅用于不下单的持有基准。不对冻结档位以外的名义金额外推保证金。
+    if notional > &upper {
+        return Ok("OUTSIDE_MARGIN_DOMAIN".into());
+    }
     let (slope, intercept) = if initial {
         ("initial_slope", "initial_intercept")
     } else {
@@ -332,6 +338,36 @@ fn margin(policy: &Value, notional: &Decimal, initial: bool) -> Result<String> {
 }
 
 pub(super) mod benchmark;
+
+#[cfg(test)]
+#[test]
+fn analytical_holding_preserves_large_budgets_without_extrapolating_margin() {
+    let model = json!({"quantity":{"notional":"200000"},"initial_cash":"1000","fee_rate":"0.0005",
+        "policy":{"quantity_step":"0.001","contract_multiplier":"1","margin_segments":[
+            {"lower_bound":"0","upper_bound":"100000","initial_slope":"0.10","initial_intercept":"0",
+            "maintenance_slope":"0.004","maintenance_intercept":"0"}]}});
+    let mut holding = benchmark::Holding::new(&model, 0, &json!({"value":"50000"})).unwrap();
+    let mark = |v: &str| json!({"facts":[{"value":{"value":v}}]});
+    assert_eq!(
+        holding.mark(MINUTE, &mark("25000")).unwrap()["maintenance_required"],
+        "400.00000000"
+    );
+    assert_eq!(
+        holding.mark(2 * MINUTE, &mark("25001")).unwrap()["maintenance_required"],
+        "OUTSIDE_MARGIN_DOMAIN"
+    );
+    assert_eq!(
+        holding.mark(3 * MINUTE, &mark("24000")).unwrap()["maintenance_required"],
+        "384.00000000"
+    );
+    let summary = holding.finish().unwrap();
+    assert_eq!(
+        summary["margin"]["occupied_margin"],
+        "OUTSIDE_MARGIN_DOMAIN"
+    );
+    assert_eq!(summary["quantity"], "4");
+    assert_eq!(summary["final_equity"], "-103100.00000000");
+}
 
 const CURVE_ERROR: &str = "MINUTE_RETAINED_CURVE";
 

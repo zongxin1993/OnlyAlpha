@@ -8,6 +8,13 @@ use onlyalpha_wasm_host::is_valid_sha256_hex as pin;
 use std::collections::BTreeMap;
 
 mod analysis;
+
+#[cfg(test)]
+fn test_projection() -> crate::memory::MemoryReservation {
+    report_manager()
+        .try_reserve(crate::memory::MemoryCharge::default())
+        .unwrap()
+}
 mod curve;
 mod daily;
 mod divergence;

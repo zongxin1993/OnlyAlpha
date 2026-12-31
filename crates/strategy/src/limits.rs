@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub struct LimitBasis<'a> {
     pub close: &'a OnlyDecimal,
     pub tick: &'a OnlyDecimal,
+    pub rules: Option<&'a onlyalpha_domain::market_rules::OnlyStaticLimitRules>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +58,7 @@ impl CloseOffsets {
     }
     /// 买价向下、卖价向上取整到最小变动单位，不能用小数位舍入代替价格网格。
     pub fn price(self, side: OnlyOrderSide, basis: LimitBasis<'_>) -> StrategyResult<OnlyDecimal> {
-        let LimitBasis { close, tick } = basis;
+        let LimitBasis { close, tick, .. } = basis;
         if close.is_zero() || close.is_negative() || tick.is_zero() || tick.is_negative() {
             return Err(StrategyError::InvalidInput("invalid limit basis"));
         }
@@ -115,6 +116,7 @@ mod tests {
         let basis = LimitBasis {
             close: &close,
             tick: &tick,
+            rules: None,
         };
         for (b, s, expected) in [
             (10, -10, ["101.35", "101.15"]),

@@ -22,7 +22,10 @@ class DualSpotStrategy(Strategy):
                 return ctx.cancel_entry()
             return ctx.hold(reason="dual-hold")
         if enter and ctx.position is None:
-            return ctx.target_quantity(ctx.params["target_quantity"], reason="dual-open")
+            quantity = ctx.opening_quantity("target_quantity")
+            if reason := ctx.opening_hold_reason(quantity):
+                return ctx.hold(reason=reason)
+            return ctx.target_quantity(quantity, reason="dual-open")
         if leave and ctx.position is not None:
             return ctx.target_quantity(0, reason="dual-close")
         return ctx.hold(reason="dual-hold")

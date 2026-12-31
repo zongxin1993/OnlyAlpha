@@ -379,7 +379,11 @@ record!(StrategyRevisionPair {
     left_revision_fingerprint: String,
     right_revision_fingerprint: String
 });
-record!(StrategyRevisionDiff { target_changed:bool, blend_changed:bool, changed_parameters:Vec<String>,changed_factors:Vec<String>,left:StrategyPlan,right:StrategyPlan });
+record!(RuleChange {path:String,left:Option<String>,right:Option<String>});
+record!(ConfigurationChanges {
+    conditions:Vec<RuleChange>,size_changed:bool,left_size:Option<TradeParameter>,right_size:Option<TradeParameter>,
+});
+record!(StrategyRevisionDiff { configuration_changes:ConfigurationChanges,target_changed:bool, blend_changed:bool, changed_parameters:Vec<String>,changed_factors:Vec<String>,left:StrategyPlan,right:StrategyPlan });
 record!(StrategyDraftLookup {
     strategy_id: String,
     command_id: String
@@ -545,9 +549,15 @@ pub(super) enum Parameter {
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum TradeParameter {
     Number(Parameter),
+    Notional {
+        notional: String,
+    },
+    EquityBps {
+        equity_bps: String,
+    },
     Conditions {
         entry: ConditionGroup,
-        exit: ConditionGroup,
+        exit: ExitConditionGroup,
     },
 }
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -578,7 +588,34 @@ record!(ConditionClause {
     op: ConditionOp,
     right: ConditionOperand
 });
-record!(ConditionGroup { mode:ConditionMode,items:Vec<ConditionClause> });
+record!(ConditionSubgroup {mode:ConditionMode,items:Vec<ConditionClause>});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum ConditionItem {
+    Clause(ConditionClause),
+    Subgroup(ConditionSubgroup),
+}
+record!(ExitConditionGroup {
+    mode:ConditionMode,items:Vec<ConditionItem>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false,minimum=1)]
+    confirm_bars:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false)]
+    on_change:Option<bool>,
+});
+record!(ConditionGroup {
+    mode:ConditionMode,items:Vec<ConditionItem>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false,minimum=1)]
+    confirm_bars:Option<u32>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false)]
+    on_change:Option<bool>,
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false)]
+    rearm_after_close:Option<bool>,
+});
 record!(Certificate {
     factor_id: String,
     factor_revision_fingerprint: String,
@@ -1129,9 +1166,22 @@ record!(ClauseEvidence {
     clause:ConditionClause,left_value:Option<String>,right_value:Option<String>,
     previous_left:Option<String>,previous_right:Option<String>,matched:Option<bool>,
 });
-record!(GroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ClauseEvidence>});
-record!(ConditionEvidence {entry:GroupEvidence,exit:GroupEvidence,no_signal_reason:Option<String>});
+record!(SubgroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ClauseEvidence>});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum ItemEvidence {
+    Clause(ClauseEvidence),
+    Subgroup(SubgroupEvidence),
+}
+record!(GroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ItemEvidence>,confirmed_bars:u32,required_bars:u32,triggered:Option<bool>});
+record!(ConditionEvidence {entry:GroupEvidence,exit:GroupEvidence,waiting_for_reset:bool,no_signal_reason:Option<String>});
+record!(PositionManagement{
+    equity:String,close:String,position_quantity:String,average_cost:Option<String>,held_bars:Option<u64>,
+    peak_close:Option<String>,stop_loss:Option<String>,take_profit:Option<String>,trailing_stop:Option<String>,
+    cooldown_remaining:String,target_notional:Option<String>,
+});
 record!(BacktestSignalRow {
+    management:Option<PositionManagement>,
     conditions:Option<ConditionEvidence>,
     /// 仅已受理的分钟限价单有值。
     lifecycle:Option<OrderLifecycle>,
@@ -1217,11 +1267,29 @@ record!(SignalDifference {
     left: SignalDecision,
     right: SignalDecision
 });
+record!(ConditionDifference{left:Option<ConditionEvidence>,right:Option<ConditionEvidence>});
+record!(PositionDifference {
+    applied_ns: String,
+    left: String,
+    right: String
+});
+record!(RoundSummary {
+    opened_ns: String,
+    closed_ns: String,
+    quantity: String,
+    fees: String,
+    net_pnl: String,
+    fill_count: String
+});
+record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
+    condition_ns:Option<String>,condition:Option<ConditionDifference>,
+    position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,
     signal_ns:Option<String>,order_ns:Option<String>,terminal_ns:Option<String>,trade_ns:Option<String>,position_ns:Option<String>,fee_ns:Option<String>,nav_ns:Option<String>,
 });
 record!(BacktestComparison {
+    configuration_changes:ConfigurationChanges,
     /// 同输入时按原始事件时间分别给出首个差异。各项相同则该项为空。
     first_divergence:Option<BacktestDivergence>,
     left: BacktestDetails,
@@ -1271,7 +1339,18 @@ record!(BacktestOpenPosition {
     quantity: String,
     fees: String,
 });
+record!(TradeSignal{signal_ns:String,reason:String,conditions:Option<ConditionEvidence>});
+record!(TradeLeg {
+    signal: TradeSignal,
+    trade: BacktestTrade,
+    amount: String
+});
+record!(CycleAttribution{
+    entry:TradeLeg,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
+    funding:Option<String>,pnl_after_funding:String,return_rate:String,
+});
 record!(BacktestCycle {
+    attribution:Option<CycleAttribution>,
     cycle: String,
     opened_ns: String,
     closed_ns: String,
@@ -1337,6 +1416,7 @@ record!(BacktestComparisonPage {
 });
 report_page_query!(BacktestPositionsQuery);
 record!(BacktestPositionChange {
+    source_signal:Option<TradeSignal>,
     trade: BacktestTrade,
     before_quantity: String,
     after_quantity: String,

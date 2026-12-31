@@ -38,6 +38,8 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 正式 Worker 按[双市场分钟回测契约](job-execution-contract.md#双市场分钟回测的冻结与交接)分别执行现货和 USD-M 线性永续回测。[两份 Rust 回调](../examples/strategy/minute_round_trip.rs)由宿主和整日验收共用，按成交标的分别绑定。两份策略参数均含整分钟的纳秒时点 `open_at_ns`、`close_at_ns`。两者还须给出一组买卖限价参数。现货另有 `target_quantity`，永续另有 `quantity`。这些参数属于策略，因子仍使用空参数。入口登记不授予执行能力。两市场沿用同一 Runtime 事件循环。每根柱闭合后，回调只能读取当时可见的因子、账户、仓位和在途订单。
 
+上面的数量字段每次只填一种开仓规模。固定数量用 `{"decimal":"0.003"}`，固定名义金额用 `{"notional":"200"}`，按权益 20% 开仓用 `{"equity_bps":"2000"}`。基点取 1 至 10000 的规范整数字符串。金额为正的 USDT 数值。每次开仓按当时可见的账户总权益计算预算，除以最终买入限价和合约乘数，再按数量步长向下取整。永续不额外乘杠杆。预算不足一步时维持并记录 `size-below-step`。换算后的数量超过目标精度（最多 28 位数字、12 位小数）时维持并记录 `size-out-of-range`，不截断或缩小订单。其余交易规则、资金和保证金检查照常执行。动态仓位不随价格或权益变化调仓。现货均线同向买单未成交时保持原委托，不重新换算目标。平仓按实际仓位执行。
+
 分钟策略可以使用成对的固定十进制限价 `buy_limit`、`sell_limit`，或成对的整数基点 `buy_offset_bps`、`sell_offset_bps`。每个偏移须大于 −10000。信号触发时，以刚闭合的成交柱收盘价乘以（10000 + 对应偏移）再除以 10000。按该市场冻结的价格网格，买入向下取整，卖出向上取整。两市均检查价格、数量和名义金额等规则。委托价格一经确定就保持不变，最早从下一根柱开始撮合。
 
 [双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。默认遇到反向在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
@@ -46,7 +48,11 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 [现货独立开平](../examples/strategy/dual_spot_strategy.rs)和[永续独立开平](../examples/strategy/dual_usdm_strategy.rs)各绑定两项信号。空仓时等两项均就绪，再按 `entry_direction` 比较 `entry_signal` 与 `open_threshold`。持有多仓后只按 `exit_direction` 比较 `exit_signal` 与 `close_threshold`。方向 1 表示严格大于，−1 表示严格小于。阈值各用本信号的单位。MACD 金叉开仓、死叉平仓时，两项方向都设 1，两项阈值都设 0.5。
 
-[现货条件策略](../examples/strategy/conditional_spot_strategy.rs)和[永续条件策略](../examples/strategy/conditional_usdm_strategy.rs)通过 `conditions` 分别声明开仓组 `entry`、平仓组 `exit`。两组各含非空的 `items`，`mode` 取 `ALL`（全部成立）或 `ANY`（至少一项成立）。每项用 `left`、`op`、`right` 表达比较，至少一侧引用因子。
+[现货条件策略](../examples/strategy/conditional_spot_strategy.rs)和[永续条件策略](../examples/strategy/conditional_usdm_strategy.rs)通过 `conditions` 分别声明开仓组 `entry`、平仓组 `exit`。两组各含非空的 `items`，`mode` 取 `ALL`（全部成立）或 `ANY`（至少一项成立）。每项可以是比较或一层非空的 `ALL`、`ANY` 子组。子组只包含比较。每个比较用 `left`、`op`、`right` 表达，至少一侧引用因子。
+
+开平仓外层组可以各自指定 `confirm_bars`（连续满足的柱数，正整数，默认 1）和 `on_change`（默认 false）。启用后者只接受由明确不成立变为成立的首个确认信号。缺值不能代替不成立。计数在未就绪、不匹配或进入该组对应的新持仓阶段时重置。交叉需要连续确认时，首根发生交叉，其余确认柱必须保持在交叉后的严格方向。同一 `ANY` 组里，普通比较可以交替保持组成立。交叉失效后，其他交叉或普通比较只计入自身已经连续满足的柱数。`ALL` 要求各项能从同一根开始确认，多个必需的交叉须在同一根发生。确认结束后不把持续高于或低于当成新交叉。
+
+开仓组另有 `rearm_after_close`（默认 false）。启用后以回调观察到仓位归零为起点，必须先见到开仓组明确不成立，才允许再次开仓。冷却和重新触发两个限制同时适用。
 
 - `factor` 取当前已闭合柱的因子，`previous` 只取紧邻的前一根，`decimal` 用规范十进制字符串。比较符 `GT`、`GE`、`LT`、`LE` 分别表示大于、大于等于、小于、小于等于。左右两侧使用相同单位。
 - `CROSS_ABOVE` 要求前一根左值小于等于右值，当前左值严格大于右值。`CROSS_BELOW` 反之。交叉只接受 `factor` 和 `decimal`，缺柱后不跨缺口判断。

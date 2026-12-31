@@ -270,7 +270,9 @@ pub(super) fn run(
                 || bar.decision_block().is_some_and(|reason| match reason {
                     "CALLBACK_OPEN_ORDER_CONFLICT" => !mean,
                     "SPOT_LIMIT_RULES" => {
-                        run.policy.is_none() || run.model.get("offsets_bps").is_none()
+                        run.policy.is_none()
+                            || (run.model.get("offsets_bps").is_none()
+                                && !run.model["quantity"].is_object())
                     }
                     _ => true,
                 })

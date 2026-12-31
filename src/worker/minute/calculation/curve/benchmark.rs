@@ -23,12 +23,28 @@ impl<'a> Holding<'a> {
     pub(in super::super) fn new(m: &'a Value, start: i64, open: &Value) -> Result<Self> {
         let policy = &m["policy"];
         let first = decimal(open, "value")?;
-        let qty = decimal(m, "quantity")?;
+        // 买入持有基准仅在首开用初始权益换算一次，不跟随策略调仓。
+        let qty_text = if m["quantity"].is_string() {
+            super::text(m, "quantity")?.to_owned()
+        } else {
+            let read = |r, k| super::checked(super::text(r, k)?.parse());
+            let size = super::super::order_size(m)?;
+            super::checked(size.opening_size(
+                &read(m, "initial_cash")?,
+                &read(open, "value")?,
+                &read(policy, "quantity_step")?,
+                &read(policy, "contract_multiplier")?,
+            ))?
+            .as_big_decimal()
+            .normalized()
+            .to_plain_string()
+        };
+        let qty: Decimal = super::checked(qty_text.parse())?;
         let units = &qty * decimal(policy, "contract_multiplier")?;
         let principal = &first * &units;
         let fee = super::quantize(&principal * decimal(m, "fee_rate")?);
         let cash = decimal(m, "initial_cash")? - &fee;
-        let result = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":m["quantity"],"entry_price":open["value"],
+        let result = json!({"kind":"ANALYTICAL_ESTIMATE","quantity":qty_text,"entry_price":open["value"],
             "entry_ns":start,"opening_fee":amount(fee),"initial_cash":m["initial_cash"],"currency":"USDT"});
         Ok(Self {
             policy,

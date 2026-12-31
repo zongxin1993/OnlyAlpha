@@ -210,6 +210,38 @@ fn official_three_day_cooldown_spot() {
 fn official_three_day_cross_trail_spot() {
     check_condition_spot("cross_trail")
 }
+#[test]
+fn official_three_day_ema_trend_spot() {
+    check_compound_spot("ema_trend")
+}
+#[test]
+fn official_three_day_macd_trend_spot() {
+    check_compound_spot("macd_trend")
+}
+#[test]
+fn official_three_day_reentry_spot() {
+    check_compound_spot("reentry")
+}
+#[test]
+fn official_three_day_breakout_spot() {
+    check_compound_spot("breakout")
+}
+fn check_compound_spot(example: &str) {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_compound(&mut request, example);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, official_history::check_compound)
+        .unwrap();
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
 fn check_condition_spot(example: &str) {
     use crate::worker::minute::{
         calculation::{self, official_history},

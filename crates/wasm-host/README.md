@@ -21,6 +21,8 @@
 
 ## 公开接口
 
+[策略插件适配](src/callback_plugin.rs)在进入插件前拒绝原生分钟策略专用的条件组、名义金额和权益基点参数。现有回调 WIT 不传输这些参数。
+
 [现货 K 线复核](src/source_bar.rs) 对照原始报文检查历史成交量和成交额，保留实际有效小数位。聚合成交量不受当前委托最小数量步长截断。委托数量和报价的校验仍使用原交易规则。
 
 `WasmSourceSession::io_budget` 提供本次安装冻结的 I/O 预算，供整批采集共享同一截止时间。[Source 会话](src/source_plugin.rs)

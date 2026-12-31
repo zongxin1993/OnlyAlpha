@@ -325,6 +325,22 @@ fn blend_direction(run: &Run<'_>, row: &Value, number: usize) -> Result<(bool, b
     })
 }
 
+// 订单复核只使用已逐项比对的账户快照和原始冻结规则，不从意图回填数量。
+fn expected_quantity(run: &Run<'_>, row: &Value) -> Result<OnlyDecimal> {
+    if let Some(position) = array(&row["account"], "positions")?.first() {
+        return decimal(position, "quantity");
+    }
+    if run.model["quantity"].is_string() {
+        return decimal(run.model, "quantity");
+    }
+    let size = super::order_size(run.model)?;
+    checked(size.opening_size(
+        &decimal(&row["account"], "total_equity")?,
+        &expected_limit(run, row, true)?,
+        &decimal(&run.model["policy"], "quantity_step")?,
+        run.instrument.specification().contract_multiplier().value(),
+    ))
+}
 fn mean_target(
     run: &Run<'_>,
     row: &Value,
@@ -334,13 +350,25 @@ fn mean_target(
     checked(exact_fields(values, &["fast", "slow"]))?;
     let read = |index| factor_value(run, values, index, number);
     Ok(match (read(0)?, read(1)?) {
-        (Some(fast), Some(slow)) if fast > slow => (
-            "快线高于慢线",
-            Some(
-                canonical_decimal(&decimal(run.model, "quantity")?)
-                    .ok_or("MINUTE_TARGET_QUANTITY")?,
-            ),
-        ),
+        (Some(fast), Some(slow))
+            if fast > slow
+                && run.model["quantity"].is_object()
+                && array(&row["account"], "positions")?.is_empty()
+                && !array(row, "open_orders")?.is_empty() =>
+        {
+            ("买单在途", None)
+        }
+        (Some(fast), Some(slow)) if fast > slow => {
+            let qty = expected_quantity(run, row)?;
+            if let Some(reason) = onlyalpha_strategy::sizing::opening_hold_reason(&qty) {
+                (reason, None)
+            } else {
+                (
+                    "快线高于慢线",
+                    Some(canonical_decimal(&qty).ok_or("MINUTE_TARGET_QUANTITY")?),
+                )
+            }
+        }
         (Some(fast), Some(slow)) if fast < slow => ("快线低于慢线", Some("0".to_owned())),
         (Some(_), Some(_)) => ("均线持平", None),
         _ => ("均线缺值", None),
@@ -392,21 +420,23 @@ fn check_observations(
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
-    let relative_rules = if run.model.get("offsets_bps").is_some() {
-        Some(checked(
-            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
-                &run.model["limit_rules"],
-            ),
-        )?)
-    } else {
-        None
-    };
+    let relative_rules =
+        if run.model.get("offsets_bps").is_some() || run.model["quantity"].is_object() {
+            Some(checked(
+                onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                    &run.model["limit_rules"],
+                ),
+            )?)
+        } else {
+            None
+        };
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
     let mut peak: Option<OnlyDecimal> = None;
     let mut cooldown = 0;
     let mut previous = None;
+    let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
     let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
         Some(checked(
             onlyalpha_strategy::conditions::Conditions::from_record(&run.model["conditions"]),
@@ -510,7 +540,14 @@ fn check_observations(
                     );
                 }
                 let factors = StrategyFactors::new(map);
-                let triggers = checked(plan.triggers(&factors, previous.as_ref()))?;
+                let triggers = checked(clock.advance(
+                    plan,
+                    &factors,
+                    previous.as_ref(),
+                    book.long.is_some(),
+                    false,
+                ))?
+                .triggers;
                 previous = Some(factors);
                 triggers
             } else if dual {
@@ -580,12 +617,7 @@ fn check_observations(
                 (false, _, true) => "reduce on day signal",
                 (false, _, _) => "hold-perpetual",
             };
-            let target = if spot && open {
-                Some(
-                    canonical_decimal(&decimal(run.model, "quantity")?)
-                        .ok_or("MINUTE_TARGET_QUANTITY")?,
-                )
-            } else if spot && close {
+            let target = if spot && close {
                 Some("0".to_owned())
             } else {
                 None
@@ -654,6 +686,16 @@ fn check_observations(
                 blocked = false;
             }
         }
+        if open && !mean {
+            let quantity = expected_quantity(run, row)?;
+            if let Some(hold) = onlyalpha_strategy::sizing::opening_hold_reason(&quantity) {
+                reason = hold;
+                open = false;
+                target = None;
+            } else if spot {
+                target = Some(canonical_decimal(&quantity).ok_or("MINUTE_TARGET_QUANTITY")?);
+            }
+        }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
         if let Some(rules) = &relative_rules
@@ -665,7 +707,7 @@ fn check_observations(
                 *spec.price_precision(),
             ))?;
             let quantity = checked(onlyalpha_domain::value::OnlyQuantity::new(
-                decimal(run.model, "quantity")?,
+                expected_quantity(run, row)?,
                 *spec.quantity_precision(),
             ))?;
             let time = checked(timestamp(at).to_datetime_exact())?;
@@ -728,7 +770,7 @@ fn check_observations(
                 enums::{OnlyOrderType, OnlyTimeInForce},
                 strategy::OrderIntent,
             };
-            let quantity = decimal(run.model, "quantity")?;
+            let quantity = expected_quantity(run, row)?;
             let id = run.instrument.specification().instrument_id().clone();
             // 合约意图按领域构造器规范化量价，现货意图保留价格网格精度及目标差额。
             let intent = if spot {
@@ -736,7 +778,11 @@ fn check_observations(
                     id,
                     side,
                     OnlyOrderType::Limit,
-                    quantity,
+                    checked(
+                        canonical_decimal(&quantity)
+                            .ok_or("MINUTE_TARGET_QUANTITY")?
+                            .parse(),
+                    )?,
                     Some(price),
                     OnlyTimeInForce::Gtc,
                     text(&decision, "identity")?,
@@ -798,7 +844,7 @@ fn check_observations(
 fn verify_open_rejection(run: &Run<'_>, row: &Value) -> Result<&'static str> {
     use bigdecimal::{BigDecimal, RoundingMode};
     let price = expected_limit(run, row, true)?;
-    let quantity = decimal(run.model, "quantity")?;
+    let quantity = expected_quantity(run, row)?;
     let notional = price.as_big_decimal() * quantity.as_big_decimal();
     let available = decimal(&row["account"], "cash_available")?;
     let needed = if run.policy.is_some() {
@@ -851,6 +897,7 @@ fn expected_limit(run: &Run<'_>, row: &Value, open: bool) -> Result<OnlyDecimal>
             onlyalpha_strategy::limits::LimitBasis {
                 close: &decimal(row, "close")?,
                 tick: &decimal(&run.model["policy"], "price_tick")?,
+                rules: None,
             },
         ))?,
     };
@@ -916,7 +963,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
             && order.order_type().as_str() == "LIMIT"
             && order.time_in_force().as_str() == "GTC"
             && *price == expected_price
-            && *quantity == decimal(run.model, "quantity")?
+            && *quantity == expected_quantity(run, row)?
             && row["intent"]
                 == json!({"instrument":instrument,"side":side.as_str(),"type":"LIMIT",
                 "time_in_force":"GTC","price":price.to_string(),"quantity":quantity.to_string(),
