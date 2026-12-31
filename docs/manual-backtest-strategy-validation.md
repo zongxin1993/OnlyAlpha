@@ -30,7 +30,15 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 {"request_id":"spot_input_1","op":"describe_private_strategy_callback","body":{"entry_point":"weighted_spot_strategy","market":"SPOT","instrument_id":"BTCUSDT.BINANCE"}}
 ```
 
-现货可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`threshold_spot_strategy` 和 `weighted_spot_strategy`，标的为受支持的币安 USDT 现货交易对。USD-M 永续使用 `USDM` 和 `BTCUSDT-PERP.BINANCE`，入口为 `official_minute_usdm_day_long`、`threshold_usdm_strategy` 或 `weighted_usdm_strategy`。字段缺失、市场与入口或标的不符、夹带自填指纹均拒绝。
+现货使用 `SPOT` 和受支持的币安 USDT 现货交易对。USD-M 永续使用 `USDM` 和 `BTCUSDT-PERP.BINANCE`。按下表选取回调入口。字段缺失、市场与入口或标的不符、夹带自填指纹均拒绝。
+
+| 策略 | 现货 | USD-M 永续 |
+|---|---|---|
+| 定时开平 | `official_minute_spot_round_trip` | `official_minute_usdm_day_long` |
+| 双均线 | `moving_average_strategy` | `moving_average_usdm_strategy` |
+| 单因子阈值 | `threshold_spot_strategy` | `threshold_usdm_strategy` |
+| 独立开平 | `dual_spot_strategy` | `dual_usdm_strategy` |
+| 权重组合 | `weighted_spot_strategy` | `weighted_usdm_strategy` |
 
 回复在原工件信息外增加 `input_binding`。组装草稿时，把其中的 `universe_sha256`、`bar_semantic_sha256`、`calendar_version`、`visibility_policy_sha256` 和回复中的 `artifact_sha256` 分别填入 `callback.definition` 同名字段，勿把 `input_binding` 或 `artifact_sha256` 留在 `callback` 顶层。这些输入只适用于分钟回放。查询不证明行情存在或已获授权，也不保存草稿、发布策略或取得回测资格。
 
