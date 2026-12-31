@@ -18,6 +18,8 @@
 
 ## 公开接口
 
+[`algebra::ExponentialFilterPages`](src/algebra.rs) 对已绑定的 `ExponentialFilter` 按页求值。`new` 接收 `Kernel`，其他算子返回 `InvalidParameters`。`evaluate` 接收按输入顺序排列的两列等长数据，返回本页输出。连续调用保留未量化的递推状态和窗口，空页不推进，输入、预算或计算错误保留前一页状态。每条独立序列单独创建实例。
+
 `algebra` 提供十进制代数、滚动窗口、递推与截面数值内核（精度 28、半偶数舍入、q12 输出、规范正零）。滚动回归的决定系数与末点残差以窗口内的位置为自变量，少于两个点均为空，常量窗口的决定系数为空、残差为零。`RollingQuantile` 接收 `period` 与精确十进制 `quantile`（含端点的 `[0,1]`），以 `(period−1)×quantile` 精确定位。位置含小数时，先取相邻次序统计量之差，再乘位置的小数部分，最后加回较小的次序统计量；三个运算各按 28 位有效数字半偶舍入，输出取 12 位小数。`RollingArgMax`、`RollingArgMin` 返回从窗口最旧观测起、以 1 为基的首次极值位置。五项都要求完整非缺值窗口。
 
 [`registry`](src/registry.rs) 声明算子身份、参数、形态与预热规则。五项滚动算子的注册名为 `rolling_r_squared`、`rolling_residual`、`rolling_quantile`、`rolling_arg_max`、`rolling_arg_min`，调用方以 `onlyalpha.operator.` 加注册名经 `lookup` 查询。`ParameterKind::PeriodQuantile` 同时要求 `period` 和 `quantile`。`OpSpec::minimum_observations` 给出首次可能产生有效值所需的观测数，实际输出仍取决于缺值及数值定义域。

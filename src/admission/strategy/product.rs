@@ -1,0 +1,575 @@
+//! 仅面向分钟回测。服务端装配已安装的入口及本人已发布因子，客户端不传内部定义或工件。
+use super::*;
+use crate::{
+    admission::{admission_error, blend},
+    memory::MemoryManager,
+};
+use onlyalpha_strategy::{
+    callback::{StrategySchedule, canonical_decimal},
+    definition::FactorBinding,
+};
+type Reply = std::result::Result<Value, Value>;
+
+pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
+    exact_fields(target, &["entry_point", "market", "instrument_id"])?;
+    let (entry, _) = callback_query(target)?;
+    let quantity = if target["market"] == "SPOT" {
+        "target_quantity"
+    } else {
+        "quantity"
+    };
+    let mut parameters = json!({"buy_limit":"decimal","sell_limit":"decimal"});
+    parameters[quantity] = json!("decimal");
+    if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY) {
+        parameters["open_at_ns"] = json!("integer");
+        parameters["close_at_ns"] = json!("integer");
+    }
+    let aliases = if is_blend(entry) {
+        &[][..]
+    } else {
+        callback_factors(entry)?
+    };
+    Ok(json!({"entry_point":entry,"required_parameters":parameters,
+        "factor_aliases":aliases,"requires_saved_blend":is_blend(entry)}))
+}
+
+fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> {
+    exact_fields(plan, &["target", "strategy_parameters", "factors", "blend"])?;
+    let rules = strategy_requirements(&plan["target"])?;
+    let entry = text(&rules["entry_point"])?;
+    if is_blend(entry) {
+        exact_fields(&plan["factors"], &[])?;
+        blend::validate("inspect_research_blend", &plan["blend"])?;
+    } else {
+        if !plan["blend"].is_null() {
+            return Err(Error::Invalid);
+        }
+        exact_fields(&plan["factors"], callback_factors(entry)?)?;
+        for source in plan["factors"].as_object().ok_or(Error::Invalid)?.values() {
+            exact_fields(
+                source,
+                &[
+                    "factor_confirmation_command_id",
+                    "factor_publication_command_id",
+                    "parameters",
+                ],
+            )?;
+            let confirm = command(&source["factor_confirmation_command_id"])?;
+            if confirm == command(&source["factor_publication_command_id"])? {
+                return Err(Error::Invalid);
+            }
+            parse_parameters(&source["parameters"])?;
+            if entry != MOVING_AVERAGE_ENTRY {
+                exact_fields(&source["parameters"], &[])?;
+            }
+        }
+    }
+    let values = plan["strategy_parameters"]
+        .as_object()
+        .ok_or(Error::Invalid)?;
+    let required = rules["required_parameters"]
+        .as_object()
+        .ok_or(Error::Corrupt)?;
+    if required.len() != values.len() {
+        return Err(Error::Invalid);
+    }
+    let mut params = BTreeMap::new();
+    for (name, kind) in required {
+        let tag = text(kind)?;
+        let value = values.get(name).ok_or(Error::Invalid)?;
+        exact_fields(value, &[tag])?;
+        let raw = text(&value[tag])?;
+        if raw.len() > 64 {
+            return Err(Error::Invalid);
+        }
+        let parameter = if tag == "integer" {
+            let n = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
+            if n.to_string() != raw || n <= 0 || n % 60_000_000_000 != 0 {
+                return Err(Error::Invalid);
+            }
+            StrategyParameter::Integer(n)
+        } else {
+            let v = raw
+                .parse::<onlyalpha_domain::numeric::OnlyDecimal>()
+                .map_err(|_| Error::Invalid)?;
+            if v.is_zero() || v.is_negative() || canonical_decimal(&v).as_deref() != Some(raw) {
+                return Err(Error::Invalid);
+            }
+            StrategyParameter::Decimal(v)
+        };
+        params.insert(name.to_owned(), parameter);
+    }
+    if let (Some(StrategyParameter::Integer(open)), Some(StrategyParameter::Integer(close))) =
+        (params.get("open_at_ns"), params.get("close_at_ns"))
+        && open >= close
+    {
+        return Err(Error::Invalid);
+    }
+    Ok(params)
+}
+pub(crate) fn validate_strategy_plan(plan: &Value) -> Result<()> {
+    plan_parameters(plan).map(|_| ())
+}
+
+pub(in crate::admission) fn public_parameters(definition: &StrategyDefinition) -> Result<Value> {
+    let mut parameters = json!({});
+    for (name, value) in definition.params() {
+        parameters[name] = match value {
+            StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
+            StrategyParameter::Decimal(n) => {
+                json!({"decimal":canonical_decimal(n).ok_or(Error::Corrupt)?})
+            }
+        };
+    }
+    Ok(parameters)
+}
+
+// 组合权重由原版本提供。先按整数刻度精确换算，再由组合契约逐项反向核对。
+fn weight_q18(weight: &str) -> Result<i64> {
+    let (negative, raw) = weight
+        .strip_prefix('-')
+        .map_or((false, weight), |s| (true, s));
+    let frac = raw
+        .strip_prefix("0.")
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 18
+                && !s.ends_with('0')
+                && s.bytes().all(|b| b.is_ascii_digit())
+        })
+        .ok_or(Error::Corrupt)?;
+    let n = frac.parse::<i64>().map_err(|_| Error::Corrupt)? * 10i64.pow(18 - frac.len() as u32);
+    Ok(if negative { -n } else { n })
+}
+
+fn assemble(
+    plan: &Value,
+    mut descriptor: Value,
+    sources: &Value,
+    saved: Option<&Value>,
+    published: &BTreeMap<String, crate::factor_confirmation::PublishedFactor>,
+) -> Result<Value> {
+    let mut params = plan_parameters(plan)?;
+    let target = &plan["target"];
+    let entry = text(&target["entry_point"])?;
+    let input = market_input(
+        entry,
+        text(&target["market"])?,
+        text(&target["instrument_id"])?,
+    )?;
+    if descriptor["entry_point"] != entry || is_blend(entry) != saved.is_some() {
+        return Err(Error::Conflict);
+    }
+    if let Some(config) = saved {
+        if target["market"] != config["market"]
+            || target["instrument_id"] != config["instrument_id"]
+            || config["blend_id"] != plan["blend"]["blend_id"]
+            || config["revision_fingerprint"] != plan["blend"]["revision_fingerprint"]
+        {
+            return Err(Error::Conflict);
+        }
+        for item in config["components"].as_array().ok_or(Error::Corrupt)? {
+            let alias = text(&item["alias"])?;
+            let weight = weight_q18(text(&item["weight"])?)?;
+            if params
+                .insert(
+                    format!("weight_q18_{alias}"),
+                    StrategyParameter::Integer(weight),
+                )
+                .is_some()
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        descriptor["blend_id"] = config["blend_id"].clone();
+        descriptor["blend_revision_fingerprint"] = config["revision_fingerprint"].clone();
+        descriptor["configuration_fingerprint"] = config["configuration_fingerprint"].clone();
+    }
+    let mut bindings = BTreeMap::new();
+    let mut publications = json!({});
+    for (alias, source) in sources.as_object().ok_or(Error::Invalid)? {
+        let factor = published.get(alias).ok_or(Error::MissingEvidence)?;
+        let preview = crate::factor_build::preview_parameters(
+            factor,
+            &parse_parameters(&source["parameters"])?,
+        )
+        .map_err(build_error)?;
+        bindings.insert(
+            alias.to_owned(),
+            FactorBinding {
+                revision: factor.revision_fingerprint().into(),
+                expression_sha256: preview.expression_sha256,
+            },
+        );
+        publications[alias] = json!({"factor_id":factor.factor_id(),
+            "confirmation_command_id":source["factor_confirmation_command_id"],
+            "publication_command_id":source["factor_publication_command_id"],"parameters":source["parameters"]});
+    }
+    let artifact = descriptor
+        .as_object_mut()
+        .ok_or(Error::Corrupt)?
+        .remove("artifact_sha256")
+        .ok_or(Error::Corrupt)?;
+    let definition = StrategyDefinition::new(
+        StrategySchedule::InstrumentBarClose,
+        pin(&artifact)?.into(),
+        bindings,
+        params,
+        input,
+    )
+    .map_err(|_| Error::Invalid)?;
+    descriptor["definition"] = definition.to_record();
+    descriptor["factor_publications"] = publications;
+    callback_definition(&descriptor)?;
+    Ok(descriptor)
+}
+
+async fn prepare(
+    service: &AdmissionService,
+    subject: &AuthenticatedSubject,
+    plan: &Value,
+    manager: &MemoryManager,
+) -> std::result::Result<(Value, Value), Value> {
+    validate_strategy_plan(plan).map_err(admission_error)?;
+    let saved = if plan["blend"].is_null() {
+        None
+    } else {
+        Some(blend::strategy_inputs(service, subject, &plan["blend"], manager).await?)
+    };
+    let sources = saved.as_ref().map_or(&plan["factors"], |v| &v["sources"]);
+    let mut reader = AuthoritySession::connect(&service.settings)
+        .await
+        .map_err(|e| admission_error(e.into()))?;
+    reader
+        .control_snapshot(async |authority| {
+            let tx = authority.sql();
+            let mut published = BTreeMap::new();
+            for (alias, source) in sources.as_object().ok_or(Error::Invalid)? {
+                let factor = load_confirmed_publication(
+                    tx,
+                    subject,
+                    &command(&source["factor_confirmation_command_id"])?,
+                    &command(&source["factor_publication_command_id"])?,
+                )
+                .await
+                .map_err(factor_error)?;
+                published.insert(alias.to_owned(), factor);
+            }
+            let descriptor = describe_entry(text(&plan["target"]["entry_point"])?)?;
+            let callback = assemble(
+                plan,
+                descriptor.clone(),
+                sources,
+                saved.as_ref(),
+                &published,
+            )?;
+            // 与正式保存、发布使用相同的安装校验和独立 READY 读者。
+            let (factors, _) = verify_published_factors(
+                tx,
+                subject,
+                &callback,
+                &descriptor,
+                Some(native_callback()?.registry),
+            )
+            .await?;
+            let definition = callback_definition(&callback)?;
+            let mut warmup = 0;
+            let mut rows = Vec::new();
+            for (alias, factor) in factors {
+                let ready = factor.ready;
+                let expr = factor.plan.expression();
+                let count = expr.minimum_observations().saturating_sub(1);
+                warmup = warmup.max(count);
+                rows.push(json!({
+                    "alias": alias,
+                    "factor_id": ready.factor_id(),
+                    "factor_revision_fingerprint": ready.revision_fingerprint(),
+                    "effective_parameters_json": factor.plan.parameters.payload,
+                    "parameters_fingerprint": ready.parameters_fingerprint(),
+                    "graph_fingerprint": expr.fingerprint(),
+                    "expression_sha256": ready.expression_sha256(),
+                    "warmup_rows": count,
+                }));
+            }
+            let preview = json!({
+                "preview_fingerprint": canonical(&callback)?.1,
+                "definition_fingerprint": definition.fingerprint(),
+                "warmup_rows": warmup,
+                "factors": rows,
+                "strategy_parameters": public_parameters(&definition)?,
+            });
+            Ok((callback, preview))
+        })
+        .await
+        .map_err(admission_error)
+}
+
+fn status(mut value: Value) -> Result<Value> {
+    let draft = value
+        .as_object_mut()
+        .ok_or(Error::Corrupt)?
+        .remove("draft")
+        .ok_or(Error::Corrupt)?;
+    let callback = &draft["callback"];
+    let definition = callback_definition(callback).map_err(|_| Error::Corrupt)?;
+    if callback["entry_point"] == MOVING_AVERAGE_ENTRY {
+        minute::mean_parameters(&definition, true).map_err(|_| Error::Conflict)?;
+    }
+    let mut links = Vec::new();
+    for (alias, factor) in definition.factors() {
+        links.push(json!({"alias":alias,"factor_id":callback["factor_publications"][alias]["factor_id"],"factor_revision_fingerprint":factor.revision}));
+    }
+    value["blend"] = if is_blend(text(&callback["entry_point"])?) {
+        json!({"blend_id":callback["blend_id"],"revision_fingerprint":callback["blend_revision_fingerprint"]})
+    } else {
+        Value::Null
+    };
+    value["factor_revisions"] = Value::Array(links);
+    value["entry_point"] = callback["entry_point"].clone();
+    value["definition_fingerprint"] = json!(definition.fingerprint());
+    value["strategy_parameters"] = public_parameters(&definition)?;
+    Ok(value)
+}
+
+fn save_request(body: &Value, callback: Value) -> Result<Value> {
+    if body["preview_fingerprint"] != canonical(&callback)?.1 {
+        return Err(Error::Conflict);
+    }
+    let request = json!({"strategy_id":body["strategy_id"],"command_id":body["command_id"],
+        "expected_revision_fingerprint":body["expected_revision_fingerprint"],"expected_draft_fingerprint":body["expected_draft_fingerprint"],"callback":callback});
+    validate_request(SAVE, &request)?;
+    Ok(request)
+}
+
+pub(in crate::admission) async fn author_strategy(
+    service: &AdmissionService,
+    subject: &AuthenticatedSubject,
+    op: &str,
+    body: &Value,
+    manager: &MemoryManager,
+) -> Reply {
+    if !subject.requires_source_check() {
+        return Err(admission_error(Error::Denied));
+    }
+    match op {
+        "describe_strategy" => strategy_requirements(body).map_err(admission_error),
+        "preview_strategy" => prepare(service, subject, body, manager)
+            .await
+            .map(|(_, v)| v),
+        "save_strategy_draft" => {
+            let (callback, _) = prepare(service, subject, &body["plan"], manager).await?;
+            let request = save_request(body, callback).map_err(admission_error)?;
+            service
+                .strategy_operation(subject, "save_private_strategy_draft", &request)
+                .await
+                .map_err(admission_error)
+        }
+        "observe_strategy_draft" | "publish_strategy_revision" | "observe_strategy_revision" => {
+            let observe = op == "observe_strategy_draft";
+            let id = strategy_id(&body["strategy_id"]).map_err(admission_error)?;
+            let save = command(
+                &body[if observe {
+                    "command_id"
+                } else {
+                    "save_command_id"
+                }],
+            )
+            .map_err(admission_error)?;
+            let original = history::read_draft(&service.settings, subject, id, &save)
+                .await
+                .map_err(admission_error)?;
+            let view = status(original).map_err(admission_error)?;
+            if !view["blend"].is_null() {
+                blend::execute(
+                    service,
+                    subject,
+                    "inspect_research_blend",
+                    &view["blend"],
+                    manager,
+                )
+                .await?;
+            }
+            if observe {
+                return Ok(view);
+            }
+            if body["draft_fingerprint"] != view["draft_fingerprint"] {
+                return Err(admission_error(Error::Conflict));
+            }
+            let operation = if op == "publish_strategy_revision" {
+                "publish_private_strategy_revision"
+            } else {
+                "observe_private_strategy_revision"
+            };
+            let published = service
+                .strategy_operation(subject, operation, body)
+                .await
+                .map_err(admission_error)?;
+            Ok(
+                json!({"strategy_id":published["strategy_id"],"strategy_revision_fingerprint":published["revision_fingerprint"],"definition_fingerprint":view["definition_fingerprint"]}),
+            )
+        }
+        _ => Err(admission_error(Error::Denied)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::factor_confirmation::PublishedFactor;
+
+    fn inputs() -> (Value, BTreeMap<String, PublishedFactor>) {
+        let source = |period: u64| {
+            json!({"factor_confirmation_command_id":"cba193dd-caf1-4132-b358-fe19a36c659a",
+            "factor_publication_command_id":"27571d59-290f-41c1-ad0f-f9944b553e21","parameters":{"period":period}})
+        };
+        let plan = json!({"target":{"entry_point":MOVING_AVERAGE_ENTRY,"market":"SPOT","instrument_id":"BTCUSDT.BINANCE"},
+            "strategy_parameters":{"target_quantity":{"decimal":"0.003"},"buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59600"}},
+            "factors":{"fast":source(5),"slow":source(20)},"blend":null});
+        let published = ["fast", "slow"]
+            .into_iter()
+            .map(|alias| {
+                (
+                    alias.to_owned(),
+                    PublishedFactor::test_publication(
+                        "sma",
+                        include_str!("../../../examples/tb-lib/indicator/sma.json"),
+                    ),
+                )
+            })
+            .collect();
+        (plan, published)
+    }
+    fn descriptor(entry: &str) -> Value {
+        json!({"entry_point":entry,"artifact_sha256":"a".repeat(64)})
+    }
+
+    #[test]
+    fn preview_binds_the_full_definition_and_draft_observation_hides_the_callback() {
+        let (mut plan, published) = inputs();
+        let assemble_mean = |plan: &Value| {
+            assemble(
+                plan,
+                descriptor(MOVING_AVERAGE_ENTRY),
+                &plan["factors"],
+                None,
+                &published,
+            )
+        };
+        let callback = assemble_mean(&plan).unwrap();
+        let body = json!({"strategy_id":"private.strategy.average","command_id":"5b2f770d-5fbb-4e03-b265-694d12ae4f55",
+            "expected_revision_fingerprint":null,"expected_draft_fingerprint":null,"preview_fingerprint":canonical(&callback).unwrap().1});
+        let save = save_request(&body, callback).unwrap();
+        let (subject, _, _) = crate::admission::strategy_view::tests::strategy_fixture();
+        let observed = status(json!({"draft":draft(&subject,&save)})).unwrap();
+        assert!(observed.get("draft").is_none() && observed.get("callback").is_none());
+        assert_eq!(observed["strategy_parameters"], plan["strategy_parameters"]);
+        assert_eq!(
+            observed["factor_revisions"][0]["factor_id"],
+            "private.factor.sma"
+        );
+        let mut legacy = draft(&subject, &save);
+        let definition = callback_definition(&legacy["callback"]).unwrap();
+        let mut params = definition.params().clone();
+        params.remove("buy_limit");
+        params.remove("sell_limit");
+        legacy["callback"]["definition"] = StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            "a".repeat(64),
+            definition.factors().clone(),
+            params,
+            definition.input().clone(),
+        )
+        .unwrap()
+        .to_record();
+        assert_eq!(status(json!({"draft":legacy})), Err(Error::Conflict));
+        plan["factors"]["fast"]["parameters"] = json!({});
+        let default = assemble_mean(&plan).unwrap();
+        plan["factors"]["fast"]["parameters"] = json!({"period":30});
+        let explicit = assemble_mean(&plan).unwrap();
+        assert_eq!(default["definition"], explicit["definition"]);
+        assert_ne!(
+            canonical(&default).unwrap().1,
+            canonical(&explicit).unwrap().1
+        );
+        plan["factors"]["fast"]["parameters"]["period"] = json!(6);
+        assert_eq!(
+            save_request(&body, assemble_mean(&plan).unwrap()),
+            Err(Error::Conflict)
+        );
+        plan["factors"]["fast"]["parameters"]["period"] = json!(0);
+        assert!(assemble_mean(&plan).is_err());
+        plan["factors"].as_object_mut().unwrap().remove("fast");
+        assert!(validate_strategy_plan(&plan).is_err());
+    }
+
+    #[test]
+    fn weighted_drafts_require_the_original_market_revision_aliases_and_signed_weights() {
+        for (entry, market, instrument) in [
+            (SPOT_BLEND_ENTRY, "SPOT", "BTCUSDT.BINANCE"),
+            (
+                USDM_BLEND_ENTRY,
+                "USDM",
+                crate::integration::USDM_INSTRUMENT,
+            ),
+        ] {
+            let (mut plan, published) = inputs();
+            let sources = plan["factors"].take();
+            plan["factors"] = json!({});
+            plan["blend"] =
+                json!({"blend_id":"private.blend.trend","revision_fingerprint":"b".repeat(64)});
+            plan["target"] =
+                json!({"entry_point":entry,"market":market,"instrument_id":instrument});
+            if market == "USDM" {
+                plan["strategy_parameters"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("target_quantity");
+                plan["strategy_parameters"]["quantity"] = json!({"decimal":"1"});
+            }
+            let mut saved = json!({"market":market,"instrument_id":instrument,"blend_id":"private.blend.trend",
+                "revision_fingerprint":"b".repeat(64),"configuration_fingerprint":"c".repeat(64),
+                "components":[{"alias":"fast","weight":"0.6"},{"alias":"slow","weight":"-0.4"}]});
+            let build = |plan: &Value, config: &Value| {
+                assemble(plan, descriptor(entry), &sources, Some(config), &published)
+            };
+            let callback = build(&plan, &saved).unwrap();
+            let weights = blend_weights(&callback_definition(&callback).unwrap(), entry).unwrap();
+            assert_eq!(weights["slow"], "-0.4");
+            assert_eq!(weights["fast"], "0.6");
+            let mut modified = plan.clone();
+            modified["strategy_parameters"]["weight_q18_fast"] = json!({"integer":"1"});
+            assert_eq!(build(&modified, &saved), Err(Error::Invalid));
+            modified = plan.clone();
+            modified["blend"]["revision_fingerprint"] = json!("e".repeat(64));
+            assert_eq!(build(&modified, &saved), Err(Error::Conflict));
+            saved["components"][0]["alias"] = json!("other");
+            assert!(build(&plan, &saved).is_err());
+            saved["market"] = json!("OTHER");
+            assert_eq!(build(&plan, &saved), Err(Error::Conflict));
+        }
+    }
+    #[test]
+    fn reject_wrong_market_noncanonical_prices_and_invalid_signal_times() {
+        let (mut plan, _) = inputs();
+        let mut source = plan["factors"]["fast"].take();
+        source["parameters"] = json!({});
+        let alias = callback_factors(SPOT_MINUTE_ENTRY).unwrap()[0];
+        plan["factors"] = json!({(alias):source});
+        plan["target"]["entry_point"] = json!(SPOT_MINUTE_ENTRY);
+        plan["strategy_parameters"]["open_at_ns"] = json!({"integer":"60000000000"});
+        plan["strategy_parameters"]["close_at_ns"] = json!({"integer":"120000000000"});
+        validate_strategy_plan(&plan).unwrap();
+        for bad in ["0", "-1", "01", "0.0030"] {
+            let mut bad_plan = plan.clone();
+            bad_plan["strategy_parameters"]["target_quantity"] = json!({"decimal":bad});
+            assert!(validate_strategy_plan(&bad_plan).is_err());
+        }
+        for bad in ["0", "60000000000", "120000000001"] {
+            let mut bad_plan = plan.clone();
+            bad_plan["strategy_parameters"]["close_at_ns"] = json!({"integer":bad});
+            assert!(validate_strategy_plan(&bad_plan).is_err());
+        }
+        plan["target"]["market"] = json!("USDM");
+        assert!(validate_strategy_plan(&plan).is_err());
+    }
+}

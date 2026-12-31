@@ -18,8 +18,8 @@ fn budget(kind: RunCommandKind) -> MemoryBudget {
         RunCommandKind::Research => (
             research_dataset::MAX_ROWS,
             research_dataset::LIMIT,
-            pipe::INPUT,
-            pipe::INPUT,
+            pipe::RESEARCH_INPUT,
+            pipe::RESEARCH_INPUT,
             3 * pipe::RESEARCH_OUTPUT,
         ),
         RunCommandKind::Backtest => {
@@ -104,9 +104,15 @@ impl JobMemory {
         let (key, document, originals, frame, candidate) = match (self.kind, objects) {
             (RunCommandKind::Research, None) => {
                 onlyalpha_json::validate_record(input).map_err(|_| invalid)?;
-                let size =
-                    onlyalpha_json::measure(input, pipe::INPUT - 1024).map_err(|_| invalid)?;
-                ("rows", size, 0, pipe::INPUT, 3 * pipe::RESEARCH_OUTPUT)
+                let size = onlyalpha_json::measure(input, pipe::RESEARCH_INPUT - 1024)
+                    .map_err(|_| invalid)?;
+                (
+                    "rows",
+                    size,
+                    0,
+                    pipe::RESEARCH_INPUT,
+                    3 * pipe::RESEARCH_OUTPUT,
+                )
             }
             (RunCommandKind::Backtest, Some(parts)) => {
                 let size = if minute {

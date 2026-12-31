@@ -13,8 +13,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fmt::Write;
 
-const MAX_ROWS: usize = 4096;
-const MAX_WORK: usize = 8_388_608;
+/// 单个统计区间最多容纳的网格行数。预热行不属于统计区间。
+pub const MAX_ROWS: usize = 16_384;
+/// 每个统计区间的网格行数与重采样次数的乘积上限。
+pub const MAX_WORK: usize = 8_388_608;
 
 fn grid_rows(start: i64, end: i64, bar: i64, horizon: usize) -> Result<usize, Error> {
     let width = end.abs_diff(start);

@@ -15,6 +15,8 @@ pub use operator::AdmissionOperator;
 pub use operator::OperatorRequest;
 pub(crate) use operator::{admission_error, cancellation_command};
 pub(crate) use operator::{authoring, exact_fields};
+#[cfg(test)]
+pub(crate) use research::check_price_rows;
 mod operator;
 
 pub(crate) use research::{
@@ -28,7 +30,7 @@ pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
-pub(crate) use strategy::strategy_id;
+pub(crate) use strategy::{strategy_id, strategy_requirements, validate_strategy_plan};
 mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
@@ -67,7 +69,7 @@ pub(crate) fn bind_frozen_asset(
     .map_err(|_| AdmissionError::Invalid)?;
     crate::factor_build::bind_parameterized(
         &declared,
-        &std::collections::BTreeSet::from(["close".to_owned()]),
+        &crate::factor_confirmation::publication_fields(),
         &operator::parse_parameters(&asset["parameters"])?,
     )
     .map_err(|_| AdmissionError::Invalid)

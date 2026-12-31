@@ -20,7 +20,7 @@
 | 已发布，尚未改稿 | true | false | 用原发布请求查回修订 |
 | 已被后续保存取代 | false | false | 核对新稿，旧回执不能用于发布 |
 
-发布结果未知时使用 `observe_private_strategy_revision` 和原发布请求查证。HTTP、MCP 只提供[已发布的策略详情和研究对照](architecture/product-transport-contracts.md#策略详情与研究对照)，不交付草稿或源码。
+发布结果未知时使用 `observe_private_strategy_revision` 和原发布请求查证。使用 HTTP 或 MCP 时，通过独立的 `strategy_author` 凭据[编写、改稿和发布分钟策略](architecture/product-transport-contracts.md#分钟策略编写与发布)，按原命令查回草稿摘要或发布回执。普通读取凭据可核对[已发布的策略详情和研究对照](architecture/product-transport-contracts.md#策略详情与研究对照)。
 
 ## 承载与运行
 

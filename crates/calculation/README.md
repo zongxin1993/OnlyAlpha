@@ -50,8 +50,9 @@ pub use implementation_artifact::ImplementationArtifact;
 
 ### 声明式因子表达式与双模式执行器
 
-[`factor_expr`](src/factor_expr/mod.rs) 实现 ADR 0152 规定的声明式因子表达式解析、静态因果校验与双模式 DAG／指令流执行器，全部算子语义直接复用 [`onlyalpha-operators`](../operators/README.md) 已认证双内核：
+[`factor_expr`](src/factor_expr/mod.rs) 实现 ADR 0152 规定的声明式因子表达式解析、静态因果校验与双模式 DAG／指令流执行器，全部算子语义直接复用 [`onlyalpha-operators`](../operators/README.md) 已认证双内核。
 
+- `FactorExpr::instructions()` 返回只读的[指令序列](src/factor_expr/compile.rs)。指令相等要求字段、常量、比较、输入索引、参数和算子内核（含中间计算精度）逐项相同。核对输出还需比较规范表达式，核对资产身份仍须使用绑定指纹。
 - 顶层类型静态区分 `FactorExpr` 与 `TargetExpr`：`FactorExpr` 在编译期强制拒绝一切前视偏移（如 `Ref($x, -n)`、`Lead($x, n)`、负窗口期）与账户／持仓／资金／成交／时钟／随机数／未来标签输入，并支持单序列 `evaluate_vector`、`event_executor` 以及对齐多标的面板 `evaluate_panel`、`panel_event_executor`；`TargetExpr` 仅限 Research 评估标签，允许显式有界前瞻偏移，类型系统禁止其构造事件执行器或进入交易引擎。
 - `CSScale(x)` 用当日有效截面的绝对值之和归一化，`GroupDemean(x, group)` 按当日数值分组去均值，两者通过面板执行。`Product(x, n)` 计算完整窗口的连乘，`SMA(x, n, m)` 从首个有效值按整数权重 `m/n` 递推，`Pow(x, y)` 逐点计算幂。窗口和权重须为编译期常量，递推权重随 DAG 指纹绑定。
 - `FactorExpr::evaluate_panel_with_membership` 接收按「时间、标的」排列的成员矩阵，`PanelEventExecutor::step_with_membership` 接收单拍成员行。每个截面算子只取当期成员，时序算子继续消费完整行情。调用方负责验证标的轴、时间轴、成员覆盖及回放时的成员输入绑定。行数或列数不符时返回 `FACTOR_EXPR_INPUT_LENGTH_MISMATCH`，事件步数和状态保持原值。

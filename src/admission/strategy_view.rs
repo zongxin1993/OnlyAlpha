@@ -130,15 +130,14 @@ impl View {
         result
     }
 
-    pub(super) fn backtest_detail(&self, origin: &Value, spec: &Value) -> Result<Value> {
+    fn matches_profile(&self, profile: Option<&str>) -> bool {
         use crate::runtime_generation::{
             BACKTEST_PROFILE, MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE,
         };
-        use onlyalpha_strategy::callback::{StrategyParameter, canonical_decimal};
 
         let params = self.definition.params();
-        let compatible = matches!(
-            (spec["profile"].as_str(), self.entry.as_str(), params.len()),
+        matches!(
+            (profile, self.entry.as_str(), params.len()),
             (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
                 | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
@@ -153,7 +152,56 @@ impl View {
                     strategy::USDM_BLEND_ENTRY,
                     5..=11
                 )
-        );
+        )
+    }
+
+    pub(super) fn preflight(
+        &self,
+        input: &Value,
+        start: i64,
+        end: i64,
+        bars: u64,
+    ) -> Result<Value> {
+        let profile = text(&input["profile"])?;
+        let instrument = text(&input["source"]["instrument_id"])?;
+        let market = if profile == crate::runtime_generation::MINUTE_USDM_PROFILE {
+            "USDM"
+        } else {
+            "SPOT"
+        };
+        if !self.matches_profile(Some(profile)) || !self.matches_market(market, instrument)? {
+            return Err(Error::Conflict);
+        }
+        if profile != crate::runtime_generation::BACKTEST_PROFILE
+            && self.definition.input() != &strategy::market_input(&self.entry, market, instrument)?
+        {
+            return Err(Error::Conflict);
+        }
+        let warmup = self
+            .factors
+            .values()
+            .map(|link| link.preview.warmup_rows)
+            .max()
+            .ok_or(Error::Corrupt)?;
+        if u64::from(warmup) >= bars {
+            return Err(Error::Conflict);
+        }
+        for key in ["open_at_ns", "close_at_ns"] {
+            if let Some(onlyalpha_strategy::callback::StrategyParameter::Integer(time)) =
+                self.definition.params().get(key)
+                && (*time <= start || *time >= end)
+            {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(
+            json!({"profile":profile,"instrument_id":instrument,"entry_point":self.entry,
+            "definition_fingerprint":self.definition.fingerprint(),"bar_count":bars.to_string(),"warmup_rows":warmup}),
+        )
+    }
+
+    pub(super) fn backtest_detail(&self, origin: &Value, spec: &Value) -> Result<Value> {
+        let compatible = self.matches_profile(spec["profile"].as_str());
         if !compatible
             || spec["strategy_revision"] != origin["strategy_revision_fingerprint"]
             || spec["strategy_fingerprint"] != self.definition.fingerprint()
@@ -161,15 +209,7 @@ impl View {
             return Err(Error::Corrupt);
         }
         // 纳秒整数和数量、限价均以规范字符串传输，保留原定义的参数类型。
-        let mut parameters = json!({});
-        for (name, value) in params {
-            parameters[name] = match value {
-                StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
-                StrategyParameter::Decimal(n) => {
-                    json!({"decimal":canonical_decimal(n).ok_or(Error::Corrupt)?})
-                }
-            };
-        }
+        let parameters = strategy::public_parameters(&self.definition)?;
         Ok(json!({"profile":spec["profile"],
             "runtime_generation_fingerprint":spec["runtime_generation_fingerprint"],
             "strategy":self.detail(origin),"strategy_parameters":parameters}))
@@ -300,6 +340,14 @@ pub(super) async fn load(
     origin: &Value,
 ) -> Result<View> {
     let revision = strategy::strategy_revision(authority, subject, origin).await?;
+    load_record(authority, subject, &revision).await
+}
+
+pub(super) async fn load_record(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    revision: &Value,
+) -> Result<View> {
     let callback = &revision["callback"];
     let entry = text(&callback["entry_point"]).map_err(|_| Error::Corrupt)?;
     let aliases = strategy::bound_aliases(entry, &callback["factor_publications"])
@@ -315,7 +363,7 @@ pub(super) async fn load(
                 .map_err(strategy::factor_error)?;
         verified.insert(alias.to_owned(), factor);
     }
-    resolve(subject, &revision, verified)
+    resolve(subject, revision, verified)
 }
 
 pub(super) async fn lookup(
@@ -390,6 +438,25 @@ pub(super) mod tests {
     }
 
     type TestBindings = [(&'static str, PublishedFactor, Value); 2];
+
+    #[test]
+    fn preflight_checks_strategy_profile_instrument_and_exact_warmup_boundary() {
+        let (subject, record, publications) = mean_fixture(sma_bindings([5, 20]), true);
+        let view = resolve(&subject, &record, publications).unwrap();
+        let mut input = json!({"profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,
+            "source":{"instrument_id":"BTCUSDT.BINANCE"}});
+        let check = |input: &Value, n: i64| view.preflight(input, 0, n * 60_000_000_000, n as u64);
+        let valid = check(&input, 4320).unwrap();
+        assert_eq!(valid["warmup_rows"], 19);
+        assert_eq!(valid["bar_count"], "4320");
+        assert!(check(&input, 20).is_ok());
+        assert_eq!(check(&input, 19), Err(Error::Conflict));
+        input["source"]["instrument_id"] = json!("ETHUSDT.BINANCE");
+        assert_eq!(check(&input, 4320), Err(Error::Conflict));
+        input["profile"] = json!(crate::runtime_generation::MINUTE_USDM_PROFILE);
+        input["source"]["instrument_id"] = json!(crate::integration::USDM_INSTRUMENT);
+        assert_eq!(check(&input, 4320), Err(Error::Conflict));
+    }
 
     fn sma_bindings([fast, slow]: [u32; 2]) -> TestBindings {
         let source = include_str!("../../examples/tb-lib/indicator/sma.json");
@@ -582,6 +649,17 @@ pub(super) mod tests {
             } else {
                 crate::runtime_generation::MINUTE_USDM_PROFILE
             };
+            let check = json!({"profile":profile,"source":{"instrument_id":instrument}});
+            let close = 1_700_000_100_000_000_000;
+            let minute = 60_000_000_000;
+            assert_eq!(
+                view.preflight(&check, close - 3 * minute, close, 3),
+                Err(Error::Conflict)
+            );
+            assert!(
+                view.preflight(&check, close - 2 * minute, close + minute, 3)
+                    .is_ok()
+            );
             let spec = json!({"profile":profile,"runtime_generation_fingerprint":"1".repeat(64),
                 "strategy_revision":query["strategy_revision_fingerprint"],
                 "strategy_fingerprint":definition.fingerprint()});

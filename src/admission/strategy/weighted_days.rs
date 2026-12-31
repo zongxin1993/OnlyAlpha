@@ -1,5 +1,34 @@
 // Binance 现货 2026-12-03 至 05 的官方分钟柱，使用受控的零手续费和整单限价模型。
 #[test]
+fn official_three_day_price_signals_spot() {
+    check_positive_signals_spot(crate::worker::minute::calculation::official_history::bind_price_signals);
+}
+
+#[test]
+fn official_three_day_bar_signals_spot(){
+    check_positive_signals_spot(crate::worker::minute::calculation::official_history::bind_bar_signals);
+}
+
+fn check_positive_signals_spot(bind:fn(&mut Value)){
+    use crate::worker::minute::{calculation::{self, official_history}, retained};
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    bind(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_weighted_orders(events, true, &[(6, 7, "BUY", "59900.00")], None);
+    }).unwrap();
+    let account = &result["economic_result"]["final_account"];
+    // 2500.25 - 59900 × 0.003，期末无挂单。
+    assert_eq!(account["cash"], "2320.55000000");
+    assert_eq!(account["reserved"], "0.00000000");
+    assert_eq!(account["asset_balances"]["BTC"]["available"], "0.00300000");
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
 fn official_three_day_weighted_spot() {
     use crate::worker::minute::{
         calculation::{self, official_history},

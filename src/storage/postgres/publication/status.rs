@@ -234,13 +234,14 @@ fn research_visible(
     Ok(subject.allows_research_sources(prepared_sources))
 }
 
-/// 在目录的控制快照内核对一份固定研究发布。正文仍需在退出快照后独立复核。
-pub(crate) async fn research_publication_visible(
+/// 在控制快照内按原发布核对授权。仅在来源仍可见时交付原请求的因子绑定。
+/// 发布正文仍需独立复核，不能从有效参数反推本次构建使用的覆盖值。
+pub(crate) async fn research_publication_inputs(
     control: &crate::storage::AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
     run: &CommandId,
     fingerprint: &str,
-) -> Result<bool> {
+) -> Result<Option<Value>> {
     let ns = control.semantic_store();
     let kind = RunCommandKind::Research;
     let status = control
@@ -252,13 +253,21 @@ pub(crate) async fn research_publication_visible(
         .map_err(access_error)?;
     request.check_stage(subject, &row).map_err(access_error)?;
     research_binding(subject, ns, run, &row, &receipt)?;
-    research_visible(
+    let input = &row.accepted["input"];
+    let visible = research_visible(
         subject,
         &status,
         fingerprint,
         source.try_get(1)?,
-        &row.accepted["input"]["sources"],
-    )
+        &input["sources"],
+    )?;
+    Ok(visible.then(|| {
+        json!({
+            "factor_confirmation_command_id":input["factor_confirmation_command_id"],
+            "factor_publication_command_id":input["factor_publication_command_id"],
+            "parameters":input["parameters"]
+        })
+    }))
 }
 
 async fn load(

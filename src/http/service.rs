@@ -33,6 +33,8 @@ impl Access {
     fn actor(&self) -> Result<Option<Actor<'_>>, Fault> {
         Ok(match self.scope {
             Scope::FactorOwner => Some(Actor::Owner),
+            Scope::FactorBuild => Some(Actor::BuildRequester),
+            Scope::StrategyAuthor => Some(Actor::StrategyAuthor),
             Scope::FactorProposer => Some(Actor::Proposer(self.key.as_ref().ok_or(Fault::DENIED)?)),
             Scope::Observe | Scope::Operate => None,
         })
@@ -55,6 +57,8 @@ enum Scope {
     Operate,
     FactorOwner,
     FactorProposer,
+    FactorBuild,
+    StrategyAuthor,
 }
 
 #[derive(Deserialize)]
@@ -92,7 +96,10 @@ fn grants(raw: &str) -> Result<BTreeMap<String, Access>, Fault> {
         }
         validate_pin(&c.token_sha256)?;
         if (matches!(c.access, Scope::FactorOwner) && c.mcp)
-            || (matches!(c.access, Scope::FactorOwner | Scope::FactorProposer) && !pins.is_empty())
+            || (matches!(
+                c.access,
+                Scope::FactorOwner | Scope::FactorProposer | Scope::FactorBuild
+            ) && !pins.is_empty())
         {
             return Err(Fault::INVALID);
         }
@@ -412,9 +419,21 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         }
     }
     .map_err(|e| {
+        if matches!(call.op, "request_factor_build" | "factor_build_status")
+            && e["code"] == "UNSUPPORTED_CERTIFICATION"
+        {
+            return Fault(422, "UNSUPPORTED_CERTIFICATION");
+        }
         if matches!(
             call.op,
             "read_factor_bases"
+                | "preflight_research"
+                | "preflight_backtest"
+                | "preview_strategy"
+                | "save_strategy_draft"
+                | "publish_strategy_revision"
+                | "observe_strategy_draft"
+                | "observe_strategy_revision"
                 | "observe_factor_proposal"
                 | "review_factor_proposal"
                 | "observe_factor_grant"
@@ -519,9 +538,29 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "list_market_data" => json!(decode::<MarketDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_factors" => json!(decode::<FactorDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
         "list_strategies" => json!(decode::<StrategyDirectory>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "describe_strategy" => {
+            json!(decode::<StrategyRequirements>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "preview_strategy" => json!(decode::<StrategyPreview>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "save_strategy_draft" => json!(decode::<StrategySaved>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "observe_strategy_draft" => {
+            json!(decode::<StrategyDraftStatus>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "publish_strategy_revision" | "observe_strategy_revision" => {
+            json!(decode::<StrategyPublished>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "request_factor_build" | "factor_build_status" => {
+            json!(decode::<FactorBuildStatus>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
         "observe_factor_ready" => json!(Certificate::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "issue_research_novelty" | "observe_research_novelty" => {
             json!(Novelty::deserialize(v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "preflight_research" => {
+            json!(decode::<ResearchPreflight>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "preflight_backtest" => {
+            json!(decode::<BacktestPreflight>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "prepare_research" => json!(ResearchPrepared {
             dataset_snapshot_fingerprint: field(

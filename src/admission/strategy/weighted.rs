@@ -69,27 +69,34 @@ pub(crate) fn blend_value(
         .transpose()
 }
 
-// 仅接受当前有独立金样认证的三类收盘信号，保留实际编译指令和依赖顺序。
-pub(super) fn nodes(expr: &FactorExpr) -> Result<Value> {
-    if !crate::factor_build::is_close_mean(expr)
-        && !matches!(
-            expr.canonical(),
-            "$close"
-                | "Sub(exact_rolling_mean($close, 3), $close)"
-                | "Sub(Mean($close, 3), $close)"
-        )
-    {
+// 复用构建器的认证范围。滞后周期与最少观测数相差一根，逐节点保留实际绑定周期。
+pub(in crate::admission) fn nodes(expr: &FactorExpr) -> Result<Value> {
+    if !crate::factor_build::supports_certification(expr) {
         return Err(Error::Conflict);
     }
     let mut nodes = Vec::new();
     for (index, instruction) in expr.instructions().iter().enumerate() {
         let node = match instruction {
-            Instruction::Input(field) if field == "close" => json!({"index":index,"field":field}),
-            Instruction::Op { kernel, inputs, .. } => {
+            Instruction::Input(field)
+                if matches!(field.as_str(), "open" | "high" | "low" | "close") =>
+            {
+                json!({"index":index,"field":field})
+            }
+            Instruction::Constant(value) => {
+                json!({"index":index,"constant":value.normalized().to_string()})
+            }
+            Instruction::Compare { op, lhs, rhs } => {
+                json!({"index":index,"comparison":op.code(),"inputs":[lhs,rhs]})
+            }
+            Instruction::Op {
+                kernel,
+                inputs,
+                parameters,
+            } => {
                 let mut op =
                     json!({"index":index,"type_id":kernel.operator().type_id(),"inputs":inputs});
-                if index == 1 {
-                    op["window"] = json!(expr.minimum_observations());
+                if let Some(period) = parameters.period {
+                    op["window"] = json!(period.get());
                 }
                 op
             }
@@ -369,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn blend_nodes_use_certified_close_graphs_only() {
+    fn blend_nodes_use_certified_graphs_only() {
         let close = nodes(&FactorExpr::compile("$close").unwrap()).unwrap();
         assert_eq!(close, json!([{"index":0,"field":"close"}]));
         let mean = nodes(&FactorExpr::compile("Mean($close, 4)").unwrap()).unwrap();

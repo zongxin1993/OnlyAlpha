@@ -4,7 +4,9 @@ use onlyalpha_json::Value;
 use tokio_postgres::{Row, Transaction, types::FromSql};
 
 use crate::{
-    factor_build::{BuildError, FactorParameter, PreparedBuild, ReadyFactorBinding, SOURCE_LIMIT},
+    factor_build::{
+        BuildError, BuildState, FactorParameter, PreparedBuild, ReadyFactorBinding, SOURCE_LIMIT,
+    },
     factor_confirmation::PublishedFactor,
     publication::Error as PublicationError,
     storage::{AuthoritySession, PostgresSettings},
@@ -21,7 +23,7 @@ const SELECT_READY: &str = "
            b.build_environment_fingerprint, b.program_fingerprint, b.certificate_fingerprint,
            p.source_sha256, p.payload, c.revision_fingerprint, c.program_fingerprint,
            c.source_sha256, c.parameters_fingerprint, c.parameters_payload, c.payload,
-           a.proof_fingerprint, a.payload
+           a.proof_fingerprint, a.payload, b.failure_code
     FROM public.private_factor_revision r
     JOIN public.factor_build_request b ON b.revision_fingerprint = r.revision_fingerprint
     LEFT JOIN public.factor_built_program p ON p.program_fingerprint = b.program_fingerprint
@@ -147,19 +149,19 @@ async fn publish(tx: &Transaction<'_>, build: &PreparedBuild) -> Result<BuildOut
     if value::<&str>(&request, 1)? != build.request.payload {
         return Err(BuildError::Corrupt);
     }
-    match value::<&str>(&request, 0)? {
-        "READY" => {
+    match request_state(
+        value(&request, 0)?,
+        value(&request, 2)?,
+        value(&request, 3)?,
+        &build.environment,
+    )? {
+        BuildState::Ready => {
             verify_ready(tx, build, context).await?;
             return Ok(BuildOutcome::Ready);
         }
-        "FAILED"
-            if value::<&str>(&request, 2)? == build.environment
-                && value::<&str>(&request, 3)? == "FACTOR_CERTIFICATION_FAILED" =>
-        {
-            return Ok(BuildOutcome::Failed);
-        }
-        "BUILDING" => {}
-        _ => return Err(BuildError::Corrupt),
+        BuildState::Failed => return Ok(BuildOutcome::Failed),
+        BuildState::Building => {}
+        BuildState::NotObserved => return Err(BuildError::Corrupt),
     }
 
     if let Err(error) = build.certify() {
@@ -294,6 +296,20 @@ pub(crate) async fn research_parameters(
         .await
 }
 
+pub(crate) async fn read_build_state(
+    settings: &PostgresSettings,
+    build: &PreparedBuild,
+) -> Result<BuildState, BuildError> {
+    AuthoritySession::connect_reader(settings)
+        .await?
+        .snapshot(async |authority| {
+            let tx = authority.sql();
+            let context = request_context(tx, build, false).await?;
+            verified_state(tx, build, context).await
+        })
+        .await
+}
+
 pub(crate) async fn read_ready_factor(
     settings: &PostgresSettings,
     build: &PreparedBuild,
@@ -337,8 +353,35 @@ async fn verify_ready(
     build: &PreparedBuild,
     context: &str,
 ) -> Result<(), BuildError> {
+    match verified_state(tx, build, context).await? {
+        BuildState::Ready => Ok(()),
+        _ => Err(BuildError::NotReady),
+    }
+}
+
+fn request_state(
+    state: &str,
+    environment: Option<&str>,
+    failure: Option<&str>,
+    expected: &str,
+) -> Result<BuildState, BuildError> {
+    match (state, environment, failure) {
+        ("BUILDING", None, None) => Ok(BuildState::Building),
+        ("FAILED", Some(env), Some("FACTOR_CERTIFICATION_FAILED")) if env == expected => {
+            Ok(BuildState::Failed)
+        }
+        ("READY", Some(env), None) if env == expected => Ok(BuildState::Ready),
+        _ => Err(BuildError::Corrupt),
+    }
+}
+
+async fn verified_state(
+    tx: &Transaction<'_>,
+    build: &PreparedBuild,
+    context: &str,
+) -> Result<BuildState, BuildError> {
     let binding = build.binding();
-    let actual = tx
+    let Some(actual) = tx
         .query_opt(
             SELECT_READY,
             &[
@@ -350,17 +393,23 @@ async fn verify_ready(
         )
         .await
         .map_err(|_| BuildError::Unavailable)?
-        .ok_or(BuildError::NotReady)?;
+    else {
+        return Ok(BuildState::NotObserved);
+    };
     if value::<&str>(&actual, 0)? != binding.factor_id()
         || value::<&str>(&actual, 1)? != binding.source_sha256()
         || value::<&str>(&actual, 3)? != build.request.payload
     {
         return Err(BuildError::Corrupt);
     }
-    match value::<&str>(&actual, 2)? {
-        "READY" => {}
-        "BUILDING" | "FAILED" => return Err(BuildError::NotReady),
-        _ => return Err(BuildError::Corrupt),
+    let state = request_state(
+        value(&actual, 2)?,
+        value(&actual, 4)?,
+        value(&actual, 17)?,
+        &build.environment,
+    )?;
+    if state != BuildState::Ready {
+        return Ok(state);
     }
     let exact = [
         build.environment.as_str(),
@@ -382,7 +431,32 @@ async fn verify_ready(
             return Err(BuildError::Corrupt);
         }
     }
-    Ok(())
+    Ok(BuildState::Ready)
+}
+
+#[test]
+fn build_observation_checks_environment_and_failure_identity() {
+    let inspect = |s, e, f| request_state(s, e, f, "current");
+    let failed = Some("FACTOR_CERTIFICATION_FAILED");
+    assert_eq!(inspect("BUILDING", None, None), Ok(BuildState::Building));
+    assert_eq!(
+        inspect("READY", Some("current"), None),
+        Ok(BuildState::Ready)
+    );
+    assert_eq!(
+        inspect("FAILED", Some("current"), failed),
+        Ok(BuildState::Failed)
+    );
+    for bad in [
+        inspect("BUILDING", Some("current"), None),
+        inspect("READY", Some("other"), None),
+        inspect("READY", Some("current"), failed),
+        inspect("FAILED", Some("other"), failed),
+        inspect("FAILED", Some("current"), Some("OTHER")),
+        inspect("FAILED", Some("current"), None),
+    ] {
+        assert_eq!(bad, Err(BuildError::Corrupt));
+    }
 }
 
 fn affected(count: u64) -> Result<(), BuildError> {

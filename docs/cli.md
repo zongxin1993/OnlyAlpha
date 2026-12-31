@@ -63,6 +63,27 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。`certification_supported` 表示当前构建器是否有覆盖该绑定的认证用例。为 false 时应联系构建方核对支持范围。为 true 时仍要用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
 
+### 申请构建与查回证书
+
+由部署方给因子所属主体单独配置 `access=factor_build` 凭据，`research_sources` 留空。启用 MCP 时这份凭据只能调用 `factor_build_status` 和 `request_factor_build`。普通读写、所有者和提案服务凭据均不能代为申请构建。
+
+1. 从本人因子目录和参数预检结果取得修订、原确认命令及原发布命令。用构建凭据向 `POST /v1/factors/builds/lookup` 或 MCP `factor_build_status` 发送以下结构。示例中的 UUID 和指纹需替换为同一份发布的实际值。
+
+```json
+{
+  "factor": {
+    "factor_confirmation_command_id": "cba193dd-caf1-4132-b358-fe19a36c659a",
+    "factor_publication_command_id": "27571d59-290f-41c1-ad0f-f9944b553e21",
+    "parameters": {"period": {"integer": "5"}}
+  },
+  "factor_revision_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "builder_artifact_fingerprint": null
+}
+```
+
+2. 首次查询用 null 发现当前构建工件。已有 READY 时复用证书。需要构建时，将返回的 `builder_artifact_fingerprint` 原样填回正文，显式调用 `POST /v1/factors/builds` 或 MCP `request_factor_build`。每份参数覆盖单独申请。
+3. 失联后用保留工件指纹的完整原请求查回。不要自动重发，也不要改用 null 查另一套环境。状态解释和失败处理见[构建申请](architecture/product-transport-contracts.md#因子构建申请)。准备研究仍按原发布和相同参数独立核对 READY。
+
 ### 查看研究分层与多因子相关性
 
 1. 通过 `research_run` 查到本人已完成的研究，保留 `run_id` 和 `publication_fingerprint`。将这两个字段直接传给 `POST /v1/research/analysis` 或 MCP `research_analysis`。先读开发段确定的四个边界，再核对样本外各档有效收益样本数、最高与最低档的收益差，以及相邻分钟的自相关和跨档比例。
@@ -92,15 +113,36 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 ]}
 ```
 
-2. 按样本段对照 `combination` 和每项的 `analysis`。使用通用权重策略时，调用 [save_research_blend](architecture/product-transport-contracts.md#保存与查询组合版本) 保存原请求成员和返回的配置指纹。首版另给唯一命令 UUID、组合 ID 和空父指纹。回执未知时用原 UUID 调 `observe_research_blend`。改权重先重新分析，再用新命令引用当前父版。按组合 ID 查历史并选定修订，交由本地操作员[绑定并发布策略](manual-backtest-strategy-validation.md#分钟权重组合)。
+2. 按样本段对照 `combination` 和每项的 `analysis`。使用通用权重策略时，调用 [save_research_blend](architecture/product-transport-contracts.md#保存与查询组合版本) 保存原请求成员和返回的配置指纹。首版另给唯一命令 UUID、组合 ID 和空父指纹。回执未知时用原 UUID 调 `observe_research_blend`。改权重先重新分析，再用新命令引用当前父版。按组合 ID 查历史并选定修订，用[策略作者凭据](architecture/product-transport-contracts.md#分钟策略编写与发布)生成策略草稿。部署管道的绑定方式见[分钟权重组合](manual-backtest-strategy-validation.md#分钟权重组合)。
 3. 保留原请求的 `components`，加上返回的 `configuration_fingerprint` 和本人策略的 `strategy_id`、`strategy_revision_fingerprint`，传给 `POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend`。
 4. 查看[差异与逐项核对结果](architecture/product-transport-contracts.md#组合查询与衔接)。匹配后将 `handoff` 中的两个策略字段用于手工回测准备，另选有权限的行情、资金和执行模型，按原流程确认。回测发布后使用 `handoff.research` 作为 `backtest_research` 的 `research`，核对实际行情、信号和成交。
+
+### 从组合生成分钟策略
+
+使用单独的 `strategy_author` 凭据。先用 `describe_strategy` 查询入口所需参数，再将下列示例中的组合修订指纹换成本人保存的实际值，向 `POST /v1/strategies/preview` 或 MCP `preview_strategy` 传入计划。
+
+```json
+{
+  "target": {"entry_point":"weighted_spot_strategy","market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE"},
+  "strategy_parameters": {
+    "target_quantity":{"decimal":"0.003"},
+    "buy_limit":{"decimal":"59900"},
+    "sell_limit":{"decimal":"59600"}
+  },
+  "factors": {},
+  "blend": {"blend_id":"private.blend.trend","revision_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+}
+```
+
+核对预热和成员。把原计划放入 `plan`，附上返回的 `preview_fingerprint`、`strategy_id`、唯一 `command_id` 和[两项保存基线](architecture/product-transport-contracts.md#分钟策略编写与发布)，调用 `save_strategy_draft`。核对草稿后用新命令调用 `publish_strategy_revision`。保存或发布响应丢失时，分别用 `observe_strategy_draft` 和 `observe_strategy_revision` 查回。
+
+发起研究或回测前，可用普通读取凭据把准备请求原样交给 [preflight_research 或 preflight_backtest](architecture/product-transport-contracts.md#研究与回测输入预检)。预检不占用命令 ID。
 
 ### 从研究核对策略
 
 1. 从策略目录选定一条修订，向 `POST /v1/strategies/inspect` 或 MCP `inspect_strategy` 传入 `strategy_id` 和 `strategy_revision_fingerprint`。按 `factors` 中的别名查看有效参数。例如同一 SMA 修订可以分别绑定 5 周期的 `fast` 和 20 周期的 `slow`。
 2. 保留这两个策略字段，增加 `research` 数组。每项填写 `alias`、本人研究的 `run_id` 和该 Run 已发布结果的 `publication_fingerprint`。定时策略只填 `close`，双均线同时填 `fast` 与 `slow`。调用 `POST /v1/strategies/compare-research` 或 MCP `compare_strategy_research`，查看[逐项核对结果](architecture/product-transport-contracts.md#策略详情与研究对照)。
-3. 决定手工回测时，将选定的策略 ID 和修订指纹填入原回测准备请求，单独选择获准的市场、行情、执行模型和资金。对照不会发起回测或授予资格。需要改稿时由授权的本地操作员[保存和查回私有策略](strategy.md#保存和查回私有策略)。
+3. 决定手工回测时，将选定的策略 ID 和修订指纹填入原回测准备请求，单独选择获准的市场、行情、执行模型和资金。对照不会发起回测或授予资格。需要改稿时按[保存和查回私有策略](strategy.md#保存和查回私有策略)核对基线。
 
 ### 查阅和对比回测
 

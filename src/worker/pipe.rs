@@ -11,6 +11,9 @@ mod spot_frames;
 pub(super) use frame::{INPUT, encode, read_frame};
 use frame::{VERSION, invalid, write_frame};
 pub(super) use spot::{DOCUMENT, EconomicDigests, PARTS, Transfer, TransferError};
+// 研究按整窗传输。每根至多四列 64 字节十进制文本、纳秒时间和 JSON 分隔符。
+// 回测分页仍沿用 INPUT 的 1 MiB 帧。
+pub(super) const RESEARCH_INPUT: usize = 10 << 20;
 pub(super) const RESEARCH_OUTPUT: usize = frame::OUTPUT;
 pub(super) const SPOT_HEADER: usize = spot_frames::META;
 pub(super) const SPOT_CHUNK: usize = spot_frames::CHUNK;
@@ -62,7 +65,7 @@ pub(super) const DESCRIPTOR: usize = 8 * 1024 * 1024;
 pub(super) fn request(scope: Value, input: Value) -> io::Result<Vec<u8>> {
     encode(
         &json!({"protocol":VERSION,"scope":scope,"input":input}),
-        INPUT,
+        RESEARCH_INPUT,
     )
 }
 
@@ -219,7 +222,7 @@ pub(super) fn child() -> io::Result<()> {
     let frame = read_frame(
         &mut input,
         if name == NAME {
-            INPUT
+            RESEARCH_INPUT
         } else {
             spot_frames::META
         },
@@ -241,7 +244,7 @@ pub(super) fn child() -> io::Result<()> {
         return spot::child(frame, &mut input, &mut out, image, name == VALIDATION_NAME);
     }
     verify_request(&frame)?;
-    let digest = sha256_hex(&encode(&frame, INPUT)?);
+    let digest = sha256_hex(&encode(&frame, RESEARCH_INPUT)?);
     frame::write_research_result(
         &mut out,
         &digest,
@@ -252,6 +255,34 @@ pub(super) fn child() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_window_frame_carries_all_prices_without_changing_backtest_chunks() {
+        let count = crate::research_dataset::MAX_ROWS;
+        let rows = (1..=count as i64)
+            .map(|i| {
+                json!([
+                    1_796_140_560_000_000_000i64 + i * 60_000_000_000,
+                    "65000.12000000",
+                    "65001.34000000",
+                    "64999.99000000",
+                    "65000.34000000"
+                ])
+            })
+            .collect::<Vec<_>>();
+        let raw = request(Value::Null, json!({"rows":rows})).unwrap();
+        assert!(raw.len() > INPUT);
+        assert_eq!(INPUT, 1 << 20);
+        let mut frame = vec![];
+        write_frame(&mut frame, &raw).unwrap();
+        assert!(read_frame(&mut frame.as_slice(), INPUT, true).is_err());
+        assert_eq!(
+            read_frame(&mut frame.as_slice(), RESEARCH_INPUT, true).unwrap()["input"]["rows"],
+            Value::Array(rows)
+        );
+        let oversized = ((RESEARCH_INPUT + 1) as u32).to_be_bytes();
+        assert!(read_frame(&mut oversized.as_slice(), RESEARCH_INPUT, true).is_err());
+    }
 
     #[test]
     fn streamed_completion_matches_the_original_protocol_across_chunk_boundaries() {

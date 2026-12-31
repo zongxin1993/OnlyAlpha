@@ -81,8 +81,8 @@ impl Contract {
                 json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false})
             }
         };
-        // 分段来源的 oneOf 分支还要展开 parts 中的 RevisionCut。
-        inline(&mut schema, schemas, 16)?;
+        // 保存草稿经 plan、因子别名和参数名两层映射，展开 Parameter 的 oneOf 到叶节点共 17 层。
+        inline(&mut schema, schemas, 17)?;
         // MCP 工具入参需要根对象类型。带标签的枚举仍逐个分支限制字段。
         if schema.get("oneOf").is_some() {
             schema["type"] = json!("object");
@@ -95,7 +95,16 @@ impl Contract {
                 ToolAnnotations::new()
                     .read_only(
                         Operation::parse(self.op, false).is_ok()
-                            || matches!(self.op, "observe_factor_proposal" | "read_factor_bases"),
+                            || matches!(
+                                self.op,
+                                "observe_factor_proposal"
+                                    | "read_factor_bases"
+                                    | "factor_build_status"
+                                    | "describe_strategy"
+                                    | "preview_strategy"
+                                    | "observe_strategy_draft"
+                                    | "observe_strategy_revision"
+                            ),
                     )
                     .open_world(false),
             ),
@@ -153,6 +162,12 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             list_strategies::CONTRACT,
             "分页列出本人已发布的策略修订、入口和绑定因子。首次 cursor 传 null。",
         ),
+        (describe_strategy::CONTRACT, "按分钟回测入口、市场和标的查询必需的参数及因子别名。"),
+        (preview_strategy::CONTRACT, "按本人因子或已保存的组合修订试装分钟策略，复核 READY、参数和预热，只返回绑定摘要，不写入。"),
+        (save_strategy_draft::CONTRACT, "凭预检指纹和原发布、草稿双指纹保存本人分钟策略。首次两个预期指纹均传 null。"),
+        (observe_strategy_draft::CONTRACT, "按策略 ID 和原保存命令核对当前状态及冻结参数，不交付内部草稿或源码。"),
+        (publish_strategy_revision::CONTRACT, "按原保存命令与草稿指纹发布不可变的回测策略修订，不启动交易。"),
+        (observe_strategy_revision::CONTRACT, "使用原发布请求查回结果，结果未知时不得改用新命令重发。"),
         (
             inspect_strategy::CONTRACT,
             "查询本人已发布的精确策略版本和每个因子别名绑定的有效参数、图指纹及预热行数。",
@@ -166,6 +181,16 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
             "传入本人已发布的策略版本、research_blend 的配置指纹及原成员清单，核对策略绑定和权重。仅返回差异或匹配的衔接信息，回测仍须独立准入。",
         ),
         (validate_factor::CONTRACT, "校验已确认因子的参数及证书。"),
+        (factor_build_status::CONTRACT, "按本人发布的修订及参数只读查询构建状态。首次查询工件指纹传 null，查回原申请时填写原指纹。未观察到记录不代表申请失败。"),
+        (request_factor_build::CONTRACT, "按指定工件申请构建本人已发布的因子和精确参数。答复丢失时用原请求调用 factor_build_status，不自动重发。"),
+        (
+            preflight_research::CONTRACT,
+            "按完整准备请求只读核对因子 READY、行情封印、运行版本和观察窗，返回预热及分段行数。不创建准备或作业。",
+        ),
+        (
+            preflight_backtest::CONTRACT,
+            "只读核对策略版本、来源授权、市场、分钟范围和运行版本。正式准备仍需验证行情原件和回测执行。",
+        ),
         (
             prepare_research::CONTRACT,
             "按冻结的行情来源和观察窗准备研究数据集。",

@@ -4,6 +4,8 @@ use onlyalpha_execution::digest;
 use onlyalpha_research_statistics::time_series as stats;
 use serde_json::json;
 pub use stats::Descriptive;
+/// 等分为开发和样本外两段的最大观察行数，仍需同时满足单段重采样预算。
+pub const MAX_STUDY_ROWS: usize = stats::MAX_ROWS * 2;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Sampling {
@@ -37,15 +39,15 @@ impl Study {
             return Err(error("RESEARCH_WINDOW"));
         }
         let n = width / bar;
-        // 两段分别统计。单段最多 4,096 项，奇数行时后段多一项。
-        if !(4..=8192).contains(&n)
+        // 两段分别统计。奇数行时后段多一项。
+        if !(4..=MAX_STUDY_ROWS as i64).contains(&n)
             || horizon == 0
             || horizon >= n as usize / 2
             || sampling.expected_block_length <= horizon
             || sampling.expected_block_length > 4096
             || !(400..=8192).contains(&sampling.replicates)
             || !(8000..=9900).contains(&sampling.confidence_bps)
-            || (n as usize).div_ceil(2) * sampling.replicates > 8_388_608
+            || (n as usize).div_ceil(2) * sampling.replicates > stats::MAX_WORK
         {
             return Err(error("RESEARCH_STUDY_BUDGET"));
         }

@@ -319,6 +319,58 @@ record!(InspectStrategy {
     strategy_id: String,
     strategy_revision_fingerprint: String,
 });
+record!(StrategyTarget {
+    entry_point: String,
+    market: Market,
+    instrument_id: String,
+});
+record!(StrategyRequirements {
+    entry_point:String, required_parameters:BTreeMap<String,String>,
+    factor_aliases:Vec<String>, requires_saved_blend:bool,
+});
+record!(StrategyPlan {
+    target:StrategyTarget,
+    /// 数量与限价用 decimal，开平仓纳秒用 integer。权重从组合原版本取得。
+    strategy_parameters:BTreeMap<String,Parameter>,
+    /// 双均线给 fast 和 slow，定时策略给 close，组合传空对象。
+    factors:BTreeMap<String,Factor>,
+    blend:Option<InspectResearchBlend>,
+});
+record!(StrategyPreview {
+    preview_fingerprint:String, definition_fingerprint:String, warmup_rows:u32,
+    factors:Vec<StrategyFactorBinding>, strategy_parameters:BTreeMap<String,Parameter>,
+});
+record!(SaveStrategyDraft {
+    command_id:String, strategy_id:String,
+    expected_revision_fingerprint:Option<String>, expected_draft_fingerprint:Option<String>,
+    preview_fingerprint:String, plan:StrategyPlan,
+});
+record!(StrategySaved {
+    strategy_id: String,
+    draft_fingerprint: String
+});
+record!(StrategyDraftLookup {
+    strategy_id: String,
+    command_id: String
+});
+record!(StrategyDraftStatus {
+    strategy_id:String, command_id:String, draft_fingerprint:String,
+    current_revision_fingerprint:Option<String>, current_draft_fingerprint:String,
+    is_current_draft:bool, is_unpublished_current_draft:bool,
+    entry_point:String, definition_fingerprint:String, strategy_parameters:BTreeMap<String,Parameter>,
+    factor_revisions:Vec<StrategyFactor>, blend:Option<InspectResearchBlend>,
+});
+record!(PublishStrategy {
+    command_id: String,
+    strategy_id: String,
+    save_command_id: String,
+    draft_fingerprint: String,
+});
+record!(StrategyPublished {
+    strategy_id: String,
+    strategy_revision_fingerprint: String,
+    definition_fingerprint: String,
+});
 record!(StrategyFactorBinding {
     alias: String,
     factor_id: String,
@@ -404,6 +456,35 @@ record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
 });
+record!(FactorBuildRequest {
+    factor: Factor,
+    factor_revision_fingerprint: String,
+    /// 从构建查询取得的工件指纹，升级后不得沿用原请求在新环境发起构建。
+    builder_artifact_fingerprint: String,
+});
+record!(FactorBuildLookup {
+    factor: Factor,
+    factor_revision_fingerprint: String,
+    /// 首次发现传 null，查回原操作时传原工件指纹。
+    builder_artifact_fingerprint: Option<String>,
+});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum BuildPhase {
+    NotObserved,
+    Building,
+    Ready,
+    Failed,
+}
+record!(FactorBuildStatus {
+    state: BuildPhase,
+    factor_revision_fingerprint: String,
+    builder_artifact_fingerprint: String,
+    requested_parameters_fingerprint: String,
+    parameters_fingerprint: String,
+    failure_code: Option<String>,
+    certificate: Option<Certificate>,
+});
 record!(InspectFactor {
     factor_id:String, factor_revision_fingerprint:String, parameters:BTreeMap<String,Parameter>,
 });
@@ -473,6 +554,25 @@ record!(Research {
     /// 观察窗 UTC 纳秒，不含终点。
     observations_end_ns:String,
     forecast_bars:u32,sampling:Sampling,runtime_generation_fingerprint:String,
+});
+record!(ResearchPreflight {
+    factor_revision_fingerprint: String,
+    graph_fingerprint: String,
+    source_count: u32,
+    warmup_rows: u32,
+    input_rows: u32,
+    observation_rows: u32,
+    development_rows: u32,
+    out_of_sample_rows: u32,
+    forecast_bars: u32,
+});
+record!(BacktestPreflight {
+    profile: String,
+    instrument_id: String,
+    entry_point: String,
+    definition_fingerprint: String,
+    bar_count: String,
+    warmup_rows: u32,
 });
 record!(ResearchPrepared {
     dataset_snapshot_fingerprint: String,
@@ -1286,6 +1386,94 @@ impl Input for Factor {
             "factor_publication_command_id":self.factor_publication_command_id,
             "parameters":parameters(self.parameters)?}),
         )
+    }
+}
+fn strategy_identity(id: &str, command: &str) -> Result<(), Fault> {
+    crate::admission::strategy_id(&json!(id)).map_err(|_| Fault::INVALID)?;
+    validate_id(command)
+}
+impl Input for StrategyTarget {
+    fn record(self) -> Result<Value, Fault> {
+        let market = match self.market {
+            Market::BinanceSpot => "SPOT",
+            Market::BinanceUsdm => "USDM",
+        };
+        let v = json!({"entry_point":self.entry_point,"market":market,"instrument_id":self.instrument_id});
+        crate::admission::strategy_requirements(&v).map_err(|_| Fault::INVALID)?;
+        Ok(v)
+    }
+}
+impl Input for StrategyPlan {
+    fn record(self) -> Result<Value, Fault> {
+        let target = self.target.record()?;
+        let mut factors = json!({});
+        for (alias, source) in self.factors {
+            factors[alias] = source.record()?;
+        }
+        let blend = self.blend.map(Input::record).transpose()?;
+        let record = json!({"target":target,"strategy_parameters":self.strategy_parameters,"factors":factors,"blend":blend});
+        crate::admission::validate_strategy_plan(&record).map_err(|_| Fault::INVALID)?;
+        Ok(record)
+    }
+}
+impl Input for SaveStrategyDraft {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_identity(&self.strategy_id, &self.command_id)?;
+        validate_pin(&self.preview_fingerprint)?;
+        for pin in [
+            &self.expected_revision_fingerprint,
+            &self.expected_draft_fingerprint,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            validate_pin(pin)?;
+        }
+        if self.expected_revision_fingerprint.is_some() && self.expected_draft_fingerprint.is_none()
+        {
+            return Err(Fault::INVALID);
+        }
+        let mut record = json!(self);
+        record["plan"] = self.plan.record()?;
+        Ok(record)
+    }
+}
+impl Input for StrategyDraftLookup {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_identity(&self.strategy_id, &self.command_id)?;
+        Ok(json!(self))
+    }
+}
+impl Input for PublishStrategy {
+    fn record(self) -> Result<Value, Fault> {
+        strategy_identity(&self.strategy_id, &self.command_id)?;
+        validate_id(&self.save_command_id)?;
+        validate_pin(&self.draft_fingerprint)?;
+        if self.save_command_id == self.command_id {
+            return Err(Fault::INVALID);
+        }
+        Ok(json!(self))
+    }
+}
+impl Input for FactorBuildRequest {
+    fn record(self) -> Result<Value, Fault> {
+        FactorBuildLookup {
+            factor: self.factor,
+            factor_revision_fingerprint: self.factor_revision_fingerprint,
+            builder_artifact_fingerprint: Some(self.builder_artifact_fingerprint),
+        }
+        .record()
+    }
+}
+impl Input for FactorBuildLookup {
+    fn record(self) -> Result<Value, Fault> {
+        validate_pin(&self.factor_revision_fingerprint)?;
+        if let Some(artifact) = &self.builder_artifact_fingerprint {
+            validate_pin(artifact)?;
+        }
+        Ok(json!({"factor":self.factor.record()?,
+            "factor_revision_fingerprint":self.factor_revision_fingerprint,
+            "builder_artifact_fingerprint":self.builder_artifact_fingerprint}))
     }
 }
 impl Input for InspectFactor {

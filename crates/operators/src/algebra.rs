@@ -141,6 +141,42 @@ pub struct Kernel {
     parameters: Parameters,
     intermediate: bool,
 }
+
+/// EMA 的连续向量页。保存内核的原始窗口与递推值，避免从已量化的输出反推状态。
+#[derive(Clone)]
+pub struct ExponentialFilterPages {
+    kernel: Kernel,
+    state: Incremental,
+}
+
+impl ExponentialFilterPages {
+    /// 仅允许已绑定的指数滤波器。其他算子的工作量可能依赖前页预热状态。
+    pub fn new(kernel: Kernel) -> Result<Self> {
+        if kernel.operator() != Operator::ExponentialFilter {
+            return Err(Error::InvalidParameters);
+        }
+        let state = Incremental::new(&kernel)?.ok_or(Error::InvalidParameters)?;
+        Ok(Self { kernel, state })
+    }
+
+    /// 单页按普通向量的输入、工作量及精度规则求值。失败时仍停留在上一页末尾。
+    pub fn evaluate(&mut self, columns: &[Vec<Cell>]) -> Result<Vec<Cell>> {
+        let n = self.kernel.validate_columns(columns)?;
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        if self.kernel.vector_work(n) > MAX_WINDOW_WORK {
+            return Err(Error::BudgetExceeded);
+        }
+        let mut next = self.state.clone();
+        let values = self
+            .kernel
+            .incremental_values(columns, n, &mut next, || Ok(()))?;
+        self.state = next;
+        Ok(values)
+    }
+}
+
 impl Kernel {
     pub fn new(operator: Operator, parameters: Parameters) -> Result<Self> {
         Ok(Self {
@@ -427,18 +463,7 @@ impl Kernel {
                 return Ok(Vec::new());
             }
             let mut state = Incremental::new(self)?.expect("incremental operator");
-            let mut output = Vec::with_capacity(n);
-            let mut row = Vec::with_capacity(columns.len());
-            for index in 0..n {
-                check()?;
-                row.extend(columns.iter().map(|column| &column[index]));
-                let (value, update) = state.prepare(&row)?;
-                let value = self.format_cell(value)?;
-                state.commit(update);
-                output.push(value);
-                row.clear();
-            }
-            return Ok(output);
+            return self.incremental_values(columns, n, &mut state, check);
         }
         if let Some(mut recurrence) = RecurrenceState::new(self) {
             let mut out = Vec::with_capacity(n);
@@ -457,6 +482,26 @@ impl Kernel {
                 self.at(columns, i)
             })
             .collect()
+    }
+    fn incremental_values(
+        &self,
+        columns: &[Vec<Cell>],
+        n: usize,
+        state: &mut Incremental,
+        mut check: impl FnMut() -> Result<()>,
+    ) -> Result<Vec<Cell>> {
+        let mut output = Vec::with_capacity(n);
+        let mut row = Vec::with_capacity(columns.len());
+        for index in 0..n {
+            check()?;
+            row.extend(columns.iter().map(|column| &column[index]));
+            let (value, update) = state.prepare(&row)?;
+            let value = self.format_cell(value)?;
+            state.commit(update);
+            output.push(value);
+            row.clear();
+        }
+        Ok(output)
     }
     fn at(&self, c: &[Vec<Cell>], i: usize) -> Result<Cell> {
         use Operator::*;

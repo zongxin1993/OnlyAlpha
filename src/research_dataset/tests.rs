@@ -318,8 +318,11 @@ fn full_scopes_reject_gaps_overlaps_rule_changes_and_shared_budget_overflow() {
         Err(Error::BudgetExceeded)
     );
     let mut large = second.scope().clone();
-    large["end_ns"] = json!(time(MAX_ROWS as i64 + 1));
     let mut wide = window;
+    large["end_ns"] = json!(time(MAX_ROWS as i64));
+    wide.observations_end_ns = time(MAX_ROWS as i64 + 1);
+    wide.validate_scopes(&[first.scope(), &large]).unwrap();
+    large["end_ns"] = json!(time(MAX_ROWS as i64 + 1));
     wide.observations_end_ns = time(MAX_ROWS as i64 + 2);
     assert_eq!(
         wide.validate_scopes(&[first.scope(), &large]),
