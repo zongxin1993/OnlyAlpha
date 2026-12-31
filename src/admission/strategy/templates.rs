@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 14] = [
+const CATALOG: [(&str, &str); 16] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -17,6 +17,8 @@ const CATALOG: [(&str, &str); 14] = [
     ("breakout_risk", "唐奇安突破与 ATR 移动止损"),
     ("ema_daily", "EMA 趋势与日内风险限制"),
     ("macd_session", "MACD 跨午夜开仓与连亏暂停"),
+    ("partial_profit", "分钟动量与两档止盈"),
+    ("partial_trailing", "分钟动量与减仓后移动保护"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -64,6 +66,14 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
     let term = |alias: &str, op: &str, right: Value| json!({"left":{"factor":alias},"op":op,"right":right});
     let gt = |a: &str, b: &str| term(a, "GT", json!({"factor":b}));
     match id {
+        "partial_profit" | "partial_trailing" => {
+            add("price", "$close", None);
+            let previous = json!({"previous":"price"});
+            params["conditions"] = json!({
+                "entry":{"mode":"ALL","items":[term("price","GT",previous.clone())]},
+                "exit":{"mode":"ALL","items":[term("price","LT",previous)],"confirm_bars":3}
+            });
+        }
         "average" => {
             add("fast", "ema", Some(5));
             add("slow", "ema", Some(20));
@@ -139,7 +149,23 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         }
     }
     let integer = |n: i64| json!({"integer":n.to_string()});
-    if matches!(variant, "ema_daily" | "macd_session") {
+    if matches!(variant, "partial_profit" | "partial_trailing") {
+        params["buy_offset_bps"] = integer(0);
+        params["sell_offset_bps"] = integer(-1);
+        params["partial_take_profit_bps"] = integer(5);
+        params["partial_close_bps"] = integer(5000);
+        params["breakeven_after_partial"] = integer(1);
+        params["stop_loss_bps"] = integer(100);
+        params["max_holding_bars"] = integer(30);
+        params["max_daily_entries"] = integer(1);
+        params["cooldown_bars"] = integer(2);
+        if variant == "partial_profit" {
+            params["take_profit_bps"] = integer(15);
+        } else {
+            params["trailing_stop_bps"] = integer(5);
+            params["trailing_after_partial"] = integer(1);
+        }
+    } else if matches!(variant, "ema_daily" | "macd_session") {
         params["max_daily_entries"] = integer(1);
         params["max_holding_bars"] = integer(30);
         if variant == "ema_daily" {

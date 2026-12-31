@@ -6,7 +6,7 @@ class ConditionalSpotStrategy(Strategy):
     def on_bar(self, ctx):
         # 日内限制、连亏暂停和时段撤单由宿主在收到意图后统一处理。
         enter, leave = ctx.evaluate_conditions()
-        if ctx.open_orders:
+        if ctx.open_orders and not ctx.should_observe_exit():
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1
                     and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
                 return ctx.cancel_entry()

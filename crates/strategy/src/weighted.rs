@@ -170,7 +170,7 @@ impl LongAction {
     }
 }
 
-/// 缺值、持平或有在途委托时维持。每次只允许从空仓开多或按实际仓位平多。
+/// 从空仓开多或按实际仓位平多。首档减仓在途时透传清仓信号，由订单时钟先撤单。
 pub fn long_when(
     ctx: &InstrumentContext<'_>,
     open: bool,
@@ -198,7 +198,7 @@ pub fn long_when(
     if open && close {
         return Err(StrategyError::InvalidInput("conflicting long signals"));
     }
-    if !ctx.open_orders.is_empty() {
+    if !ctx.open_orders.is_empty() && !(close && ctx.should_observe_exit()) {
         return Ok(LongAction::Hold);
     }
     Ok(match position {
@@ -375,6 +375,7 @@ pub fn long_action<E>(
     )?;
     let Some(inputs) = inputs.filter(|_| {
         ctx.open_orders.is_empty()
+            || ctx.should_observe_exit()
             || matches!(
                 ctx.params.get("cancel_on_reverse"),
                 Some(StrategyParameter::Integer(1))

@@ -44,7 +44,9 @@ fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<LongAction>
     {
         return Ok(LongAction::CancelEntry);
     }
-    if ctx.factors.get("close")?.is_none() || !ctx.open_orders.is_empty() {
+    if ctx.factors.get("close")?.is_none()
+        || (!ctx.open_orders.is_empty() && !ctx.should_observe_exit())
+    {
         return Ok(LongAction::Hold);
     }
     if ctx.time.as_of == &OnlyTimestamp::from_unix_nanos((*open).into()) && ctx.position.is_none() {

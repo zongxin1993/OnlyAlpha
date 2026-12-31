@@ -187,6 +187,8 @@ struct CallbackBook<'a> {
     held_since: Option<usize>,
     cancelling: bool,
     long: Option<&'a Value>,
+    // 本轮仍保留首次买入成交作为成本原件，首档减仓后另记剩余数量。
+    remaining: Option<OnlyDecimal>,
 }
 
 impl<'a> CallbackBook<'a> {
@@ -212,7 +214,25 @@ impl<'a> CallbackBook<'a> {
                 )?;
                 self.long = match (text(request, "side")?, self.long) {
                     ("BUY", None) => Some(fill),
-                    ("SELL", Some(_)) => None,
+                    ("SELL", Some(buy)) => {
+                        let before = self
+                            .remaining
+                            .take()
+                            .unwrap_or(decimal(&buy["quantity"], "value")?);
+                        let sold = decimal(&fill["quantity"], "value")?;
+                        require(
+                            sold <= before && !sold.is_zero() && !sold.is_negative(),
+                            "MINUTE_POSITION_QUANTITY",
+                        )?;
+                        if sold == before {
+                            None
+                        } else {
+                            self.remaining = Some(checked(
+                                onlyalpha_domain::numeric::only_subtract(&before, &sold),
+                            )?);
+                            Some(buy)
+                        }
+                    }
                     _ => return Err("MINUTE_POSITION_DIRECTION".into()),
                 };
             }
@@ -241,7 +261,8 @@ impl<'a> CallbackBook<'a> {
 
     fn check(&self, row: &Value, snapshot: &Value, instrument: &str) -> Result<()> {
         let positions = if let Some(fill) = self.long {
-            let quantity = canonical_decimal(&decimal(&fill["quantity"], "value")?)
+            let initial = decimal(&fill["quantity"], "value")?;
+            let quantity = canonical_decimal(self.remaining.as_ref().unwrap_or(&initial))
                 .ok_or("MINUTE_POSITION_QUANTITY")?;
             json!([{"instrument":instrument,"side":"LONG","quantity":quantity,
                     "average_cost":decimal(&fill["price"],"value")?.to_string()}])
@@ -367,7 +388,8 @@ fn mean_target(
     Ok(match (read(0)?, read(1)?) {
         (Some(fast), Some(slow))
             if fast > slow
-                && run.model["quantity"].is_object()
+                && (run.model["quantity"].is_object()
+                    || run.definition.params().contains_key("partial_close_bps"))
                 && array(&row["account"], "positions")?.is_empty()
                 && !array(row, "open_orders")?.is_empty() =>
         {
@@ -471,21 +493,25 @@ fn check_observations(
         .iter()
         .filter(|input| input.get("op").is_some_and(|op| op == "FUNDING"))
         .peekable();
-    let relative_rules =
-        if !spot || run.model.get("offsets_bps").is_some() || run.model["quantity"].is_object() {
-            Some(checked(
-                onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
-                    &run.model["limit_rules"],
-                ),
-            )?)
-        } else {
-            None
-        };
+    let relative_rules = if !spot
+        || management.partial.is_some()
+        || run.model.get("offsets_bps").is_some()
+        || run.model["quantity"].is_object()
+    {
+        Some(checked(
+            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                &run.model["limit_rules"],
+            ),
+        )?)
+    } else {
+        None
+    };
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
     let mut entry_atr = None;
     let mut peak: Option<OnlyDecimal> = None;
+    let mut deferred_exit = None;
     let mut cooldown = 0;
     let mut previous = None;
     let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
@@ -692,25 +718,68 @@ fn check_observations(
             };
             (open, close, reason, target, false)
         };
+        let mut partial_quantity = None;
+        let mut pending_partial = false;
         if let Some(fill) = book.long {
             let visible = bar.bar().close().value();
             if management.needs_peak() && peak.as_ref().is_none_or(|p| visible > p) {
                 peak = Some(visible.clone());
             }
             let held = index - *book.held_since.get_or_insert(index);
-            if book.pending.is_none()
-                && let Some(exit) = checked(management.exit_reason(
-                    checked(i64::try_from(held))?,
-                    Some((&decimal(&fill["price"], "value")?, visible)),
-                    peak.as_ref(),
-                    entry_atr.as_ref(),
-                ))?
+            let cost = decimal(&fill["price"], "value")?;
+            let original = decimal(&fill["quantity"], "value")?;
+            let held_quantity = book.remaining.as_ref().unwrap_or(&original);
+            if let Some(pending) = book.pending {
+                pending_partial = management.partial.is_some()
+                    && pending["request"]["side"] == "SELL"
+                    && decimal(&pending["request"]["quantity"], "value")? < *held_quantity;
+            }
+            let exit = checked(
+                management
+                    .for_position(book.remaining.is_some())
+                    .exit_reason(
+                        checked(i64::try_from(held))?,
+                        Some((&cost, visible)),
+                        peak.as_ref(),
+                        entry_atr.as_ref(),
+                    ),
+            )?;
+            if pending_partial {
+                deferred_exit = exit.or(reverse.then_some("signal-exit"));
+                reason = "partial-pending";
+                target = None;
+                blocked = false;
+            } else if book.pending.is_none()
+                && let Some(exit) = deferred_exit.take().or(exit)
             {
                 reason = exit;
                 close = true;
                 target = spot.then(|| "0".to_string());
+            } else if book.pending.is_none()
+                && !close
+                && book.remaining.is_none()
+                && let Some(partial) = management.partial
+                && visible >= &checked(partial.line(&cost))?
+            {
+                let rules = relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?;
+                let split =
+                    checked(partial.split(&original, &expected_limit(run, row, false)?, rules))?;
+                target = None;
+                if let Some(split) = split {
+                    if spot {
+                        target = Some(
+                            canonical_decimal(&split.remaining).ok_or("MINUTE_TARGET_QUANTITY")?,
+                        );
+                    }
+                    close = true;
+                    reason = "partial-take-profit";
+                    partial_quantity = Some(split.sell);
+                } else {
+                    reason = "partial-below-minimum";
+                }
             }
         } else {
+            deferred_exit = None;
             peak = None;
             if book.held_since.take().is_some() {
                 cooldown = management.cooldown_bars.unwrap_or_default();
@@ -727,6 +796,8 @@ fn check_observations(
             let waited = checked(i64::try_from(index - book.pending_at))?;
             let cancel = if management.max_pending_bars.is_some_and(|n| waited >= n) {
                 Some("pending-timeout")
+            } else if pending_partial && deferred_exit.is_some() {
+                Some("partial-exit-cancel")
             } else if entry_block.is_some() && pending["request"]["side"] == "BUY" {
                 Some("risk-entry-cancel")
             } else if management.cancel_on_reverse && reverse && pending["request"]["side"] == "BUY"
@@ -787,6 +858,12 @@ fn check_observations(
         }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
+        let intended_quantity = || {
+            partial_quantity
+                .clone()
+                .map(Ok)
+                .unwrap_or_else(|| expected_quantity(run, row))
+        };
         if let Some(rules) = &relative_rules
             && (open || close)
         {
@@ -796,7 +873,7 @@ fn check_observations(
                 *spec.price_precision(),
             ))?;
             let quantity = checked(onlyalpha_domain::value::OnlyQuantity::new(
-                expected_quantity(run, row)?,
+                intended_quantity()?,
                 *spec.quantity_precision(),
             ))?;
             let time = checked(timestamp(at).to_datetime_exact())?;
@@ -848,7 +925,13 @@ fn check_observations(
                 original["op"] == "ADMIT" && original["time"] == at,
                 "MINUTE_MISSING_ADMISSION",
             )?;
-            check_intent(run, row, &original["payload"]["request"], open)?;
+            check_intent(
+                run,
+                row,
+                &original["payload"]["request"],
+                open,
+                &intended_quantity()?,
+            )?;
             book.pending_at = index;
             book.pending = Some(&original["payload"]);
             prefix += 1;
@@ -872,7 +955,7 @@ fn check_observations(
                 enums::{OnlyOrderType, OnlyTimeInForce},
                 strategy::OrderIntent,
             };
-            let quantity = expected_quantity(run, row)?;
+            let quantity = intended_quantity()?;
             let id = run.instrument.specification().instrument_id().clone();
             // 合约意图按领域构造器规范化量价，现货意图保留价格网格精度及目标差额。
             let intent = if spot {
@@ -1025,7 +1108,13 @@ fn expected_execution(spot: bool, open: bool, side: OnlyOrderSide) -> Result<Onl
     ))
 }
 
-fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Result<()> {
+fn check_intent(
+    run: &Run<'_>,
+    row: &Value,
+    request: &Value,
+    open: bool,
+    intended_quantity: &OnlyDecimal,
+) -> Result<()> {
     let order = checked(OnlyOrderRequest::from_record(request))?;
     let spot = run.policy.is_some();
     let side = if open {
@@ -1065,7 +1154,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
             && order.order_type().as_str() == "LIMIT"
             && order.time_in_force().as_str() == "GTC"
             && *price == expected_price
-            && *quantity == expected_quantity(run, row)?
+            && quantity == intended_quantity
             && row["intent"]
                 == json!({"instrument":instrument,"side":side.as_str(),"type":"LIMIT",
                 "time_in_force":"GTC","price":price.to_string(),"quantity":quantity.to_string(),

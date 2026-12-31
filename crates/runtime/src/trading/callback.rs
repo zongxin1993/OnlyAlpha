@@ -108,11 +108,17 @@ impl<'a> InstrumentCallback<'a> {
         })
     }
 
-    pub(super) fn with_order_management(mut self) -> Result<Self> {
+    pub(super) fn with_order_management(
+        mut self,
+        mode: onlyalpha_strategy::management::ExitMode,
+    ) -> Result<Self> {
         let rules = onlyalpha_strategy::management::Management::parse(self.definition().params())
             .map_err(boundary)?;
         if rules != Default::default() {
-            self.management = Some((rules, Default::default()));
+            self.management = Some((
+                rules,
+                std::cell::RefCell::new(onlyalpha_strategy::management::OrderClock::new(mode)),
+            ));
         }
         Ok(self)
     }

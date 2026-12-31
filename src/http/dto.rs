@@ -1199,7 +1199,11 @@ record!(EntryControl{
     active_rules:Vec<String>,started_rules:Vec<String>,ended_rules:Vec<String>,
     paused_since_ns:Option<String>,resumed:bool,blocked:bool,cancel_requested:bool,
 });
+record!(PartialExitState {
+    initial_quantity:String,reduced_quantity:String,trigger_price:String,filled_ns:Option<String>,
+});
 record!(PositionManagement{
+    partial_exit:Option<PartialExitState>,
     entry_control:Option<EntryControl>,
     equity:String,close:String,position_quantity:String,average_cost:Option<String>,held_bars:Option<u64>,
     peak_close:Option<String>,stop_loss:Option<String>,take_profit:Option<String>,trailing_stop:Option<String>,
@@ -1253,6 +1257,8 @@ pub(super) enum SignalFilter {
     EntryRisk,
     EntryBlocked,
     EntryResumed,
+    PartialTakeProfit,
+    PartialExitCancel,
 }
 record!(BacktestSignalsQuery{
     run_id:String,publication_fingerprint:String,
@@ -1314,7 +1320,7 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
-    entry_control_ns:Option<String>,
+    entry_control_ns:Option<String>,partial_exit_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
@@ -1335,7 +1341,7 @@ record!(EntryControlTotals {
     blocked_entries: String,
     cancel_requests: String,
 });
-record!(StrategyRisk{overall:RiskOutcomes,max_consecutive_losses:String,by_exit:Vec<ExitRisk>,entry_control:EntryControlTotals});
+record!(StrategyRisk{overall:RiskOutcomes,max_consecutive_losses:String,by_exit:Vec<ExitRisk>,entry_control:EntryControlTotals,partial_exit_count:String});
 record!(BacktestComparison {
     left_risk:Option<StrategyRisk>,right_risk:Option<StrategyRisk>,
     configuration_changes:ConfigurationChanges,
@@ -1388,7 +1394,7 @@ record!(RoundRisk{
     initial_stop:Option<String>,effective_stop:Option<String>,breakeven_stop:Option<String>,trailing_stop:Option<String>,
     breakeven_activated_ns:Option<String>,trailing_activated_ns:Option<String>,risk_multiple:Option<String>,excess_loss:Option<String>,
 });
-record!(OpenRoundDetail{entry:TradeLeg,average_cost:String,last_close:Option<String>,floating_pnl:Option<String>,held_bars:Option<u64>,risk:RoundRisk});
+record!(OpenRoundDetail{entry:TradeLeg,partial_exit:Option<TradeLeg>,average_cost:String,last_close:Option<String>,floating_pnl:Option<String>,held_bars:Option<u64>,risk:RoundRisk});
 record!(BacktestOpenPosition {
     detail:Option<OpenRoundDetail>,
     opened_ns: String,
@@ -1403,7 +1409,7 @@ record!(TradeLeg {
 });
 record!(CycleAttribution{
     risk:RoundRisk,
-    entry:TradeLeg,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
+    entry:TradeLeg,partial_exit:Option<TradeLeg>,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
     funding:Option<String>,pnl_after_funding:String,return_rate:String,
 });
 record!(BacktestCycle {

@@ -83,6 +83,7 @@ pub(crate) struct Trace {
     sizing: Vec<Point>,
     protection: Vec<Point>,
     entry_control: Vec<Point>,
+    partial_exit: Vec<Point>,
     pub(crate) risk: Value,
     fees: Vec<Point>,
     nav: Vec<Point>,
@@ -90,7 +91,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(8)
+            .checked_mul(9)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -118,6 +119,7 @@ impl Trace {
             sizing: Vec::with_capacity(bars),
             protection: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
+            partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
             fees: Vec::with_capacity(fills),
         })
@@ -136,6 +138,23 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        let partial = &state["partial_exit"];
+        if !partial.is_null() {
+            self.partial_exit.push(point(
+                at,
+                &json!([
+                    partial,
+                    row["reason"].as_str().filter(|r| r.starts_with("partial-")),
+                    (row["reason"] == "partial-take-profit").then(|| {
+                        [
+                            &row["target_quantity"],
+                            &row["order_quantity"],
+                            &row["limit_price"],
+                        ]
+                    })
+                ]),
+            ));
+        }
         let control = &state["entry_control"];
         // 比较实际生效的开仓限制，未触发的配置只出现在参数差异中。
         if !control["paused_since_ns"].is_null() {
@@ -334,6 +353,7 @@ impl Trace {
         let position = position_difference(&self.positions, &other.positions);
         Ok(
             json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
+            "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -374,6 +394,42 @@ fn sizing_keeps_spot_targets_rejected_before_the_order() {
     assert_eq!(d["sizing_ns"], "7");
     assert!(d["order_ns"].is_null());
 }
+#[cfg(test)]
+#[test]
+fn partial_signal_compares_price_and_blocked_spot_target_at_submission() {
+    let trace = |limit: Option<&str>, target: &str| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"3","reason":"partial-take-profit",
+        "management":{"partial_exit":{"initial_quantity":"3","reduced_quantity":"0"}},
+        "limit_price":limit,"order_quantity":limit.map(|_|"1"),"target_quantity":target,
+        "unfilled_reason":limit.is_none().then_some("SPOT_LIMIT_RULES")}),
+            false,
+        )
+        .unwrap();
+        t
+    };
+    let repriced = trace(Some("99"), "2")
+        .compare(&trace(Some("100"), "2"))
+        .unwrap();
+    assert_eq!(repriced["partial_exit_ns"], "3");
+    let rejected = trace(None, "2").compare(&trace(None, "1")).unwrap();
+    assert_eq!(rejected["partial_exit_ns"], "3");
+}
+
+#[cfg(test)]
+#[test]
+fn partial_exit_tracks_visible_state_before_the_next_decision() {
+    let (mut left, mut right) = (Trace::sample(), Trace::sample());
+    for (trace, qty) in [(&mut left, "0"), (&mut right, "1")] {
+        trace.decision(json!({"timestamp_ns":"9","reason":"hold",
+            "management":{"partial_exit":{"trigger_price":"105","initial_quantity":"3","reduced_quantity":qty}}}),false).unwrap();
+    }
+    let difference = left.compare(&right).unwrap();
+    assert_eq!(difference["partial_exit_ns"], "9");
+    assert!(difference["signal_ns"].is_null() && difference["order_ns"].is_null());
+}
+
 #[cfg(test)]
 #[test]
 fn first_pause_can_precede_a_changed_order_or_signal() {

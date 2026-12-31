@@ -760,6 +760,12 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_partial_terminal_usdm() {
+        check_managed_usdm("partial_take_profit_bps", |request| {
+            calculation::official_history::bind_managed(request, "partial_take_profit_bps")
+        });
+    }
+    #[test]
     fn official_three_day_window_cancel_usdm() {
         check_managed_usdm("entry_end_minute", |request| {
             calculation::official_history::bind_managed(request, "entry_end_minute")
@@ -808,6 +814,7 @@ mod tests {
             match condition {
                 "max_holding_bars" | "stop_loss_bps" => "0.11890000",
                 "take_profit_bps" => "0.11800000",
+                "partial_take_profit_bps" => "0.04300000",
                 _ => "0.00000000",
             }
         );
@@ -938,12 +945,26 @@ mod tests {
     fn official_three_day_macd_session_usdm() {
         check_protected_usdm("macd_session")
     }
+    #[test]
+    fn official_three_day_partial_profit_usdm() {
+        check_protected_usdm("partial_profit")
+    }
+    #[test]
+    fn official_three_day_partial_trailing_usdm() {
+        check_protected_usdm("partial_trailing")
+    }
+    #[test]
+    fn official_three_day_partial_cancel_usdm() {
+        check_protected_usdm("partial_cancel")
+    }
     fn check_protected_usdm(name: &str) {
         let (result, projected) = weighted_usdm(
             "59900",
             "59000",
             |r| calculation::official_history::bind_compound(r, name),
-            if matches!(name, "ema_daily" | "macd_session") {
+            if name.starts_with("partial_") {
+                calculation::official_history::check_partial
+            } else if matches!(name, "ema_daily" | "macd_session") {
                 calculation::official_history::check_daily
             } else {
                 calculation::official_history::check_compound

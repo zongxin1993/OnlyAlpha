@@ -6,6 +6,7 @@ pub mod entry;
 pub mod freeze;
 pub mod limits;
 pub mod management;
+pub mod partial;
 mod record;
 pub mod sizing;
 pub mod weekly_momentum_top10;

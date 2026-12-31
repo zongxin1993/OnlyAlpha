@@ -12,7 +12,7 @@ class WeightedUsdmStrategy(Strategy):
         reverse = ctx.params.get("signal_direction", 1) == -1
         enter = signal < opening if reverse else signal > opening
         exit_long = signal > closing if reverse else signal < closing
-        if ctx.open_orders:
+        if ctx.open_orders and not ctx.should_observe_exit():
             if (exit_long and ctx.params.get("cancel_on_reverse", 0) == 1
                     and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
                 return ctx.cancel_entry()

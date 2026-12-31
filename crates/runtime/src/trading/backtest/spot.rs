@@ -89,9 +89,11 @@ impl SpotLimitPolicy {
 
     // 动态目标按回调买价换算。公开库入口也必须确保该价格就是下单价格。
     fn check_sizing(&self, params: &BTreeMap<String, StrategyParameter>) -> Result<(), Error> {
-        if !params
-            .get("target_quantity")
-            .is_some_and(StrategyParameter::dynamic_size)
+        // 首档和余仓的名义额也使用策略限价校验，固定量同样必须与执行价同源。
+        if !params.contains_key("partial_close_bps")
+            && !params
+                .get("target_quantity")
+                .is_some_and(StrategyParameter::dynamic_size)
         {
             return Ok(());
         }
@@ -517,7 +519,8 @@ impl OnlyAlphaRuntime {
             .as_u64()
             .and_then(|p| u8::try_from(p).ok())
             .ok_or_else(|| err("SPOT_QUANTITY_PRECISION"))?;
-        let callback = InstrumentCallback::new(strategy, factors)?.with_order_management()?;
+        let callback = InstrumentCallback::new(strategy, factors)?
+            .with_order_management(onlyalpha_strategy::management::ExitMode::SpotTarget)?;
         let venue = MemoryBacktestVenue::new(
             configuration,
             panel,

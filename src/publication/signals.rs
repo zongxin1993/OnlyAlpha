@@ -183,6 +183,8 @@ impl Totals {
             "PENDING_TIMEOUT" => row["lifecycle"]["terminal_reason"] == "pending-timeout",
             "REVERSE_ENTRY" => row["lifecycle"]["terminal_reason"] == "reverse-entry",
             "TAKE_PROFIT" => row["reason"] == "take-profit",
+            "PARTIAL_TAKE_PROFIT" => row["reason"] == "partial-take-profit",
+            "PARTIAL_EXIT_CANCEL" => row["lifecycle"]["terminal_reason"] == "partial-exit-cancel",
             "STOP_LOSS" => row["reason"] == "stop-loss",
             "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
@@ -209,6 +211,7 @@ impl Totals {
                         row["reason"].as_str(),
                         Some(
                             "take-profit"
+                                | "partial-take-profit"
                                 | "stop-loss"
                                 | "breakeven-stop"
                                 | "trailing-stop"
@@ -399,7 +402,10 @@ fn lifecycle(
             row["timestamp_ns"] == cancel
                 && matches!(
                     reason,
-                    "pending-timeout" | "reverse-entry" | "risk-entry-cancel"
+                    "pending-timeout"
+                        | "reverse-entry"
+                        | "risk-entry-cancel"
+                        | "partial-exit-cancel"
                 )
                 && row["open_orders"][0]["request_id"] == snapshot["request_id"]["value"],
         )?;
@@ -442,6 +448,8 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
+    initial_quantity: Option<OnlyDecimal>,
+    reduced_at: Option<i64>,
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     peak: Option<OnlyDecimal>,
@@ -461,6 +469,8 @@ impl HoldingTrace {
         let positions = array(&row["account"]["positions"])?;
         let (quantity, cost) = match positions {
             [] => {
+                self.initial_quantity = None;
+                self.reduced_at = None;
                 if self.held.take().is_some() {
                     self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
@@ -485,6 +495,21 @@ impl HoldingTrace {
             _ => return Err(Error::Integrity),
         };
         let show = |n: &OnlyDecimal| n.as_big_decimal().normalized().to_plain_string();
+        let partial_exit = if let (Some(plan), Some(cost)) = (rules.partial, cost.as_ref()) {
+            let held = decimal(&positions[0]["quantity"])?;
+            let initial = self.initial_quantity.get_or_insert_with(|| held.clone());
+            let sold = onlyalpha_domain::numeric::only_subtract(initial, &held)
+                .map_err(|_| Error::Integrity)?;
+            ensure(!sold.is_negative())?;
+            if !sold.is_zero() && self.reduced_at.is_none() {
+                self.reduced_at = Some(row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?);
+            }
+            json!({"initial_quantity":show(initial),"reduced_quantity":show(&sold),
+                "trigger_price":show(&plan.line(cost).map_err(|_|Error::Integrity)?),
+                "filled_ns":self.reduced_at.map(|n|n.to_string())})
+        } else {
+            Value::Null
+        };
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let state = self
@@ -515,7 +540,13 @@ impl HoldingTrace {
         }
         let levels = cost
             .as_ref()
-            .map(|v| rules.protection(v, self.peak.as_ref(), self.entry_atr.as_ref()))
+            .map(|v| {
+                rules.for_position(self.reduced_at.is_some()).protection(
+                    v,
+                    self.peak.as_ref(),
+                    self.entry_atr.as_ref(),
+                )
+            })
             .transpose()
             .map_err(|_| Error::Integrity)?
             .unwrap_or_default();
@@ -583,7 +614,7 @@ impl HoldingTrace {
             None
         };
         Ok(
-            json!({"entry_control":entry_control,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+            json!({"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
@@ -696,6 +727,9 @@ fn minute(
                         json!("ENTRY_BLOCKED")
                     }
                     Some("risk-entry-cancel") => json!("RISK_ENTRY_CANCEL"),
+                    Some("partial-below-minimum") => json!("PARTIAL_BELOW_MINIMUM"),
+                    Some("partial-pending") => json!("PENDING_ORDER"),
+                    Some("partial-exit-cancel") => json!("PARTIAL_EXIT_CANCEL"),
                     Some("cooldown") => json!("COOLDOWN"),
                     Some("condition-hold") if pending => json!("PENDING_ORDER"),
                     Some("condition-hold")

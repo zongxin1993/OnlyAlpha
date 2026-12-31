@@ -711,6 +711,12 @@
               "null"
             ]
           },
+          "partial_exit_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "position": {
             "oneOf": [
               {
@@ -776,6 +782,7 @@
           "fee_ns",
           "nav_ns",
           "order_ns",
+          "partial_exit_ns",
           "position",
           "position_ns",
           "protection_ns",
@@ -2646,6 +2653,16 @@
           "min_float_pnl": {
             "type": "string"
           },
+          "partial_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TradeLeg"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "pnl_after_funding": {
             "type": "string"
           },
@@ -2662,6 +2679,7 @@
           "funding",
           "max_float_pnl",
           "min_float_pnl",
+          "partial_exit",
           "pnl_after_funding",
           "return_rate",
           "risk"
@@ -3940,6 +3958,16 @@
               "null"
             ]
           },
+          "partial_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TradeLeg"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "risk": {
             "$ref": "#/components/schemas/RoundRisk"
           }
@@ -3950,6 +3978,7 @@
           "floating_pnl",
           "held_bars",
           "last_close",
+          "partial_exit",
           "risk"
         ],
         "type": "object"
@@ -4147,6 +4176,33 @@
           }
         ]
       },
+      "PartialExitState": {
+        "additionalProperties": false,
+        "properties": {
+          "filled_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "initial_quantity": {
+            "type": "string"
+          },
+          "reduced_quantity": {
+            "type": "string"
+          },
+          "trigger_price": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "filled_ns",
+          "initial_quantity",
+          "reduced_quantity",
+          "trigger_price"
+        ],
+        "type": "object"
+      },
       "PointView": {
         "additionalProperties": false,
         "properties": {
@@ -4247,6 +4303,16 @@
               "null"
             ]
           },
+          "partial_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PartialExitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "peak_close": {
             "type": [
               "string",
@@ -4310,6 +4376,7 @@
           "equity",
           "held_bars",
           "max_position_bps",
+          "partial_exit",
           "peak_close",
           "planned_risk",
           "planned_stop",
@@ -5909,7 +5976,9 @@
           "SIGNAL_EXIT",
           "ENTRY_RISK",
           "ENTRY_BLOCKED",
-          "ENTRY_RESUMED"
+          "ENTRY_RESUMED",
+          "PARTIAL_TAKE_PROFIT",
+          "PARTIAL_EXIT_CANCEL"
         ],
         "type": "string"
       },
@@ -7101,13 +7170,17 @@
           },
           "overall": {
             "$ref": "#/components/schemas/RiskOutcomes"
+          },
+          "partial_exit_count": {
+            "type": "string"
           }
         },
         "required": [
           "by_exit",
           "entry_control",
           "max_consecutive_losses",
-          "overall"
+          "overall",
+          "partial_exit_count"
         ],
         "type": "object"
       },
