@@ -327,7 +327,9 @@ record!(StrategyTarget {
 record!(StrategyRequirements {
     entry_point:String, required_parameters:BTreeMap<String,String>,
     factor_aliases:Vec<String>, requires_saved_blend:bool,
-    /// 组合策略可选。整组同时给出，signal_direction 为 1 或 -1。
+    /// 两个相对价格参数同时替代 buy_limit 与 sell_limit，单位为有符号基点。
+    relative_limit_parameters:BTreeMap<String,String>,
+    /// 单因子可选方向。组合策略的三个可选参数整组给出，方向为 1 或 -1。
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     optional_parameters:Option<BTreeMap<String,String>>,
@@ -336,7 +338,7 @@ record!(StrategyPlan {
     target:StrategyTarget,
     /// 数量与限价用 decimal，开平仓纳秒用 integer。权重从组合原版本取得。
     strategy_parameters:BTreeMap<String,Parameter>,
-    /// 双均线给 fast 和 slow，定时策略给 close，组合传空对象。
+    /// 双均线给 fast 和 slow，定时策略给 close，单因子给 signal，组合传空对象。
     factors:BTreeMap<String,Factor>,
     blend:Option<InspectResearchBlend>,
 });
@@ -361,6 +363,17 @@ record!(StrategyEdit {
     status: StrategyDraftStatus,
     plan: StrategyPlan
 });
+record!(StrategyHistoryQuery {
+    strategy_id:String,
+    #[schema(minimum=1,maximum=32)]
+    limit:u32,
+    cursor:Option<String>,
+});
+record!(StrategyHistoryEntry{
+    strategy_id:String, strategy_revision_fingerprint:String, parent_revision_fingerprint:Option<String>,
+    entry_point:String, definition_fingerprint:String,editable:bool,blend:Option<InspectResearchBlend>,
+});
+record!(StrategyHistory{items:Vec<StrategyHistoryEntry>,next_cursor:Option<String>});
 record!(StrategyRevisionPair {
     strategy_id: String,
     left_revision_fingerprint: String,
@@ -422,6 +435,11 @@ record!(ResearchPublication {
     alias: String,
     run_id: String,
     publication_fingerprint: String,
+});
+record!(StrategyFromResearch {
+    target:StrategyTarget,
+    strategy_parameters:BTreeMap<String, Parameter>,
+    research:Vec<ResearchPublication>,
 });
 record!(CompareStrategyResearch {
     strategy_id: String,
@@ -1069,11 +1087,50 @@ record!(BacktestSignalRow {
     action:Option<String>,
     order_id:Option<String>,
     order_status:Option<String>,
+    /// 下单或待撮合的原数量。没有方向时为空。
+    order_quantity:Option<String>,
+    /// 仅限价单有值。
+    limit_price:Option<String>,
+    /// 从信号收盘至实际成交入账的纳秒数。未成交时为空。
+    wait_ns:Option<String>,
     /// 成交时为空。无委托时结合策略 reason 读取，其余取已核对的委托终态。
     unfilled_reason:Option<String>,
     trades:Vec<BacktestTrade>,
 });
-report_page!(BacktestSignalsQuery, BacktestSignals, BacktestSignalRow);
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum SignalFilter {
+    All,
+    Open,
+    Close,
+    Filled,
+    Unfilled,
+    NoOrder,
+}
+record!(BacktestSignalsQuery{
+    run_id:String,publication_fingerprint:String,
+    #[schema(minimum=1,maximum=128)]
+    limit:u32,
+    #[schema(pattern="^[1-9][0-9]*[.][0-9a-f]{64}$")]
+    cursor:Option<String>,
+    /// 缺省 ALL。OPEN 和 CLOSE 按方向筛选，UNFILLED 只含已触发但未成交的信号。
+    #[serde(skip_serializing_if="Option::is_none")]
+    #[schema(nullable=false)]
+    filter:Option<SignalFilter>,
+});
+record!(SignalSummary{
+    bar_count:String, trigger_count:String, no_order_count:String,
+    open_count:String, close_count:String, order_count:String, filled_count:String, expired_count:String,
+    /// 两项比率均以实际委托数为分母，没有委托时为空。
+    fill_rate:Option<String>, expiry_rate:Option<String>,
+    unfilled_reasons:BTreeMap<String,String>,
+});
+record!(BacktestSignals{
+    run_id:String,publication_fingerprint:String,attempt_id:String,market:Market,instrument_id:String,currency:String,
+    total:String,offset:String,next_cursor:Option<String>,items:Vec<BacktestSignalRow>,
+    /// 发布全窗口的汇总，筛选条件只改变 total 和分页结果。
+    summary:SignalSummary,
+});
 record!(CompareBacktests {
     left: BacktestPublication,
     right: BacktestPublication,
@@ -1435,6 +1492,13 @@ impl Input for StrategyTarget {
         Ok(v)
     }
 }
+impl Input for StrategyFromResearch {
+    fn record(self) -> Result<Value, Fault> {
+        let record = json!({"target":self.target.record()?,"strategy_parameters":self.strategy_parameters,"research":self.research});
+        crate::admission::validate_research_strategy(&record).map_err(|_| Fault::INVALID)?;
+        Ok(record)
+    }
+}
 impl Input for StrategyPlan {
     fn record(self) -> Result<Value, Fault> {
         let target = self.target.record()?;
@@ -1473,6 +1537,14 @@ impl Input for SaveStrategyDraft {
 impl Input for CurrentStrategyDraft {
     fn record(self) -> Result<Value, Fault> {
         crate::admission::strategy_id(&json!(self.strategy_id)).map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
+impl Input for StrategyHistoryQuery {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::strategy_id(&json!(self.strategy_id)).map_err(|_| Fault::INVALID)?;
+        crate::admission::directory::page_arguments(self.limit, self.cursor.as_deref())
+            .map_err(|_| Fault::INVALID)?;
         Ok(json!(self))
     }
 }

@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use onlyalpha_calculation::factor_expr::FactorAsset;
 use onlyalpha_json::{Value, json};
 use tokio_postgres::Transaction;
 
@@ -289,22 +288,15 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
     if source.len() > 16_384 || !label(asset_name, 64) {
         return Err(Error::Invalid);
     }
-    let asset = FactorAsset::from_json(&format!("{asset_name}.json"), source)
-        .map_err(|_| Error::Invalid)?;
-    let compiled = if crate::factor_build::imports_true_range(&asset) {
-        crate::factor_build::bind_parameterized(
-            &asset,
-            &super::publication_fields(),
-            &Default::default(),
-        )
-        .map_err(|_| Error::Invalid)?
-        .expr()
-        .clone()
-    } else {
-        asset
-            .compile_with_allowed_fields(&super::publication_fields())
-            .map_err(|_| Error::Invalid)?
-    };
+    let (asset, declaration) =
+        crate::factor_build::DeclaredAsset::read(asset_name, source).map_err(|_| Error::Invalid)?;
+    let (compiled, _) = crate::factor_build::bind(
+        &asset,
+        &declaration,
+        &super::publication_fields(),
+        &Default::default(),
+    )
+    .map_err(|_| Error::Invalid)?;
     if !compiled.supports_single_series_events() || compiled.inputs().is_empty() {
         return Err(Error::Invalid);
     }
@@ -335,7 +327,7 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
         typed.origin.session_id.as_str(),
     )?;
     let draft = json!({
-        "schema_version":1,"factor_id":id,"base_revision_fingerprint":typed.expected_revision_fingerprint,"asset_name":asset.name(),
+        "schema_version":1,"factor_id":id,"base_revision_fingerprint":typed.expected_revision_fingerprint,"asset_name":asset_name,
         "source_text":source,"source_sha256":digest(source.as_bytes()),"canonical_expression":compiled.canonical(),
         "expression_fingerprint":compiled.fingerprint(),"allowed_inputs":compiled.inputs().iter().collect::<Vec<_>>(),
         "hypothesis":typed.hypothesis,
@@ -686,6 +678,16 @@ mod tests {
             first["preview"]["draft"].get("base_revision_fingerprint"),
             Some(&Value::Null)
         );
+        for (file, source) in crate::factor_build::macd::MEMBERS {
+            let mut member = initial.clone();
+            member["candidate"]["asset_name"] = json!(file.strip_suffix(".json").unwrap());
+            member["candidate"]["source_text"] = json!(source);
+            let pinned = snapshot_body(&grant, &command, &member).unwrap();
+            assert_eq!(pinned["preview"]["draft"]["source_text"], source);
+            member["candidate"]["source_text"] =
+                json!(source.replace("onlyalpha.talib.indicators", "different"));
+            assert!(snapshot_body(&grant, &command, &member).is_err());
+        }
         initial["expected_revision_fingerprint"] = Value::Null;
         assert_eq!(
             snapshot_body(&grant, &command, &initial),

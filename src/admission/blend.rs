@@ -614,7 +614,7 @@ fn verify_config(saved: &Value, verified: &Value) -> Result<()> {
     Ok(())
 }
 
-async fn original_inputs(
+pub(super) async fn original_inputs(
     authority: &AuthorityTransaction<'_, '_>,
     subject: &AuthenticatedSubject,
     run: &CommandId,

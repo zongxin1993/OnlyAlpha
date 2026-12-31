@@ -197,6 +197,11 @@ impl WasmCallbackStrategy {
         &self,
         context: &InstrumentContext<'_>,
     ) -> Result<CallOutcome<InstrumentDecision>> {
+        if context.limit_basis.is_some() {
+            return Err(Error::InvalidHostInput(
+                "limit basis is not part of the WASM callback contract".into(),
+            ));
+        }
         self.definition
             .validate_context(
                 StrategySchedule::InstrumentBarClose,

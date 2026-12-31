@@ -88,6 +88,10 @@ struct ValidateCallback<'a> {
     callback: InstrumentCallback<'a>,
     window: Window<'a>,
     rows: RefCell<CallbackRows>,
+    basis: Option<(
+        &'a OnlyDecimal,
+        RefCell<onlyalpha_runtime::trading::backtest::MinuteReplayCursor<'a>>,
+    )>,
 }
 
 impl ValidateCallback<'_> {
@@ -97,6 +101,7 @@ impl ValidateCallback<'_> {
         instrument: &OnlyInstrumentId,
         open: bool,
         decision: &InstrumentDecision,
+        basis: Option<onlyalpha_strategy::limits::LimitBasis<'_>>,
     ) -> RuntimeResult<Value> {
         let params = self.callback.definition().params();
         if !open {
@@ -126,7 +131,15 @@ impl ValidateCallback<'_> {
             || execution.position_side() != OnlyPositionSide::Long
             || execution.position_mode() != OnlyPositionMode::Netting
             || quantity != decimal("quantity")?
-            || limit != decimal("buy_limit")?
+            || *limit
+                != match basis {
+                    Some(b) => onlyalpha_strategy::limits::CloseOffsets::from_params(params)
+                        .map_err(|_| mismatch())?
+                        .ok_or_else(mismatch)?
+                        .price(OnlyOrderSide::Buy, b)
+                        .map_err(|_| mismatch())?,
+                    None => decimal("buy_limit")?.clone(),
+                }
         {
             return Err(mismatch());
         }
@@ -147,7 +160,20 @@ impl StrategyPort for ValidateCallback<'_> {
         let mut rows = self.rows.borrow_mut();
         let factors = self.callback.factor_values(values, rows.count + 1)?;
         let at = account.timestamp();
-        let decision = self.callback.on_bar(
+        let price = if let Some((tick, cursor)) = &self.basis {
+            let mut cursor = cursor.borrow_mut();
+            let input = cursor.get(rows.count)?;
+            if &input.visible_ns() != at.unix_nanos() {
+                return Err(mismatch());
+            }
+            Some((input.bar().close().value().clone(), *tick))
+        } else {
+            None
+        };
+        let basis = price
+            .as_ref()
+            .map(|(close, tick)| onlyalpha_strategy::limits::LimitBasis { close, tick });
+        let decision = self.callback.on_bar_with_limits(
             DecisionTime {
                 as_of: at,
                 visible_until: at,
@@ -157,6 +183,7 @@ impl StrategyPort for ValidateCallback<'_> {
             &factors,
             account,
             &[],
+            basis,
         )?;
         let action = match self.window {
             Window::Average(target) | Window::MinuteAverage(target) => {
@@ -179,6 +206,7 @@ impl StrategyPort for ValidateCallback<'_> {
                     instrument,
                     at == &OnlyTimestamp::from_unix_nanos((*open).into()),
                     &decision,
+                    basis,
                 )?
             }
             Window::ContractAverage => {
@@ -192,16 +220,22 @@ impl StrategyPort for ValidateCallback<'_> {
                 if decision.reason() != if open { "average-open" } else { "average-hold" } {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision)?
+                self.minute_action(instrument, open, &decision, basis)?
             }
             Window::MinuteThreshold => {
                 let [signal] = values else {
                     return Err(mismatch());
                 };
-                let (limit, _) =
+                let bounds =
                     onlyalpha_strategy::weighted::thresholds(self.callback.definition().params())
                         .map_err(|_| mismatch())?;
-                let open = signal.value().is_some_and(|v| v > limit);
+                let open = signal.value().is_some_and(|v| {
+                    if bounds.reverse {
+                        v < bounds.open
+                    } else {
+                        v > bounds.open
+                    }
+                });
                 if decision.reason()
                     != if open {
                         "threshold-open"
@@ -211,7 +245,7 @@ impl StrategyPort for ValidateCallback<'_> {
                 {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision)?
+                self.minute_action(instrument, open, &decision, basis)?
             }
             Window::MinuteBlend => {
                 let signals = values
@@ -233,7 +267,7 @@ impl StrategyPort for ValidateCallback<'_> {
                 if decision.reason() != if open { "blend-open" } else { "blend-hold" } {
                     return Err(mismatch());
                 }
-                self.minute_action(instrument, open, &decision)?
+                self.minute_action(instrument, open, &decision, basis)?
             }
         };
         rows.push(json!([
@@ -275,6 +309,7 @@ impl Run {
             &self.factors,
             self.broker.initial_cash().amount(),
             Window::Average(self.quantity.value()),
+            None,
         )
     }
 }
@@ -284,8 +319,23 @@ pub(crate) fn validate_minute(
     strategy: &NativeInstrumentStrategy,
     factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
+    model: &Value,
 ) -> Result<Value> {
     let mut source = checked(replay.verification_replay())?;
+    let tick = if strategy
+        .definition()
+        .params()
+        .contains_key("buy_offset_bps")
+    {
+        Some(checked(
+            model["policy"]["price_tick"]
+                .as_str()
+                .ok_or(Error::Invalid)?
+                .parse(),
+        )?)
+    } else {
+        None
+    };
     validate_window(
         replay,
         &mut source,
@@ -317,6 +367,7 @@ pub(crate) fn validate_minute(
         } else {
             Window::Minute
         },
+        tick.as_ref(),
     )
 }
 
@@ -486,6 +537,7 @@ fn validate_window(
     factors: &[FrozenFactor],
     initial_cash: &OnlyDecimal,
     window: Window<'_>,
+    tick: Option<&OnlyDecimal>,
 ) -> Result<Value> {
     let n = replay.len();
     let minima = factors
@@ -572,6 +624,7 @@ fn validate_window(
         Err(_) => return Err(Error::Invalid),
     };
     let strategy = ValidateCallback {
+        basis: tick.map(|tick| (tick, RefCell::new(replay.cursor()))),
         callback: checked(InstrumentCallback::new(native, factors))?,
         window,
         rows: RefCell::new(CallbackRows::new()),

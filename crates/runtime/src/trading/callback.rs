@@ -153,6 +153,18 @@ impl<'a> InstrumentCallback<'a> {
         account: &ReadonlyAccountState,
         open_orders: &[OpenOrder],
     ) -> Result<InstrumentDecision> {
+        self.on_bar_with_limits(time, instrument, factors, account, open_orders, None)
+    }
+
+    pub fn on_bar_with_limits(
+        &self,
+        time: DecisionTime<'_>,
+        instrument: &OnlyInstrumentId,
+        factors: &StrategyFactors,
+        account: &ReadonlyAccountState,
+        open_orders: &[OpenOrder],
+        limit_basis: Option<onlyalpha_strategy::limits::LimitBasis<'_>>,
+    ) -> Result<InstrumentDecision> {
         let definition = self.definition();
         definition
             .validate_context(
@@ -170,6 +182,7 @@ impl<'a> InstrumentCallback<'a> {
             return Err(error("CALLBACK_CONTEXT"));
         }
         let context = InstrumentContext {
+            limit_basis,
             time,
             instrument,
             factors,

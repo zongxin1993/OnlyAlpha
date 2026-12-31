@@ -188,6 +188,25 @@ impl FactorAsset {
 }
 
 impl BoundFactorAsset {
+    /// 组内单个标量保留完整组指纹、成员名与生效参数，不能凭原公式冒充组内绑定。
+    pub fn from_group_member(group: &super::BoundFactorGroup, name: &str) -> Result<Self> {
+        let expr = group
+            .members()
+            .iter()
+            .find(|m| m.name() == name)
+            .ok_or_else(|| err("FACTOR_GROUP_MEMBER_SET_MISMATCH"))?
+            .expr();
+        let record = json!({"domain":"onlyalpha.factor_expr.group_member","schema_version":1,
+            "group_fingerprint":group.fingerprint(),"name":name,"parameters":group.record()["parameters"],"expression_fingerprint":expr.fingerprint()});
+        let mut dag = (*expr.dag).clone();
+        dag.fingerprint = hash(&record);
+        Ok(Self {
+            name: name.to_owned(),
+            record,
+            expr: FactorExpr { dag: Arc::new(dag) },
+        })
+    }
+
     pub fn name(&self) -> &str {
         &self.name
     }

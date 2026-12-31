@@ -719,6 +719,14 @@ impl Session {
                 policy,
                 &input.record()["payload"]["request"],
                 &at,
+                self.spot_market
+                    .as_ref()
+                    .ok_or_else(|| error("MEMORY_SPOT_LIMIT_TIME"))?
+                    .inputs
+                    .records()[self.spot_market_count - 1]
+                    .bar()
+                    .close()
+                    .value(),
             )?;
         }
         if input.record().get("broker_record").is_some() {

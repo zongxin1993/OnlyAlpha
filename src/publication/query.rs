@@ -230,6 +230,10 @@ impl BacktestRead {
         super::daily::report(&self.members, &self.statistics, offset, limit)
     }
 
+    pub(crate) fn signal_report(&self, filter: &str, offset: usize, limit: usize) -> Result<Value> {
+        super::signals::report(&self.members, &self.statistics, filter, offset, limit)
+    }
+
     pub(crate) fn signals(&self, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
         super::signals::rows(&self.members, &self.statistics, range)
     }

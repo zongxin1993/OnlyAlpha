@@ -30,14 +30,19 @@ use onlyalpha_strategy::callback::{
     CallbackStrategy, DecisionTime, InstrumentDecision, NativeInstrumentStrategy, OpenOrder,
     StrategyFactor, StrategyFactors,
 };
+use onlyalpha_strategy::limits::{CloseOffsets, LimitBasis};
 use serde_json::{Value, json};
 use std::{cell::Cell, collections::BTreeMap, rc::Rc};
 
 /// 买卖方向分别定价。生效时间、数量步长及名义金额仍在实际下单时验证。
 pub struct SpotLimitPolicy {
     rules: OnlyStaticLimitRules,
-    buy: OnlyPrice,
-    sell: OnlyPrice,
+    precision: u8,
+    pricing: Pricing,
+}
+enum Pricing {
+    Fixed(OnlyPrice, OnlyPrice),
+    Relative(CloseOffsets),
 }
 
 impl SpotLimitPolicy {
@@ -59,25 +64,64 @@ impl SpotLimitPolicy {
                 return Err(err("SPOT_LIMIT_PRICE"));
             }
         }
-        Ok(Self { rules, buy, sell })
+        Ok(Self {
+            rules,
+            precision: buy.precision(),
+            pricing: Pricing::Fixed(buy, sell),
+        })
+    }
+
+    pub fn relative(
+        rules: OnlyStaticLimitRules,
+        precision: u8,
+        offsets: CloseOffsets,
+    ) -> Result<Self, Error> {
+        if rules.multiplier() != &boundary("1".parse())? {
+            return Err(err("SPOT_LIMIT_POLICY"));
+        }
+        boundary(OnlyPrice::new(rules.price_tick().clone(), precision))?;
+        Ok(Self {
+            rules,
+            precision,
+            pricing: Pricing::Relative(offsets),
+        })
     }
 
     pub fn record(&self) -> Value {
-        json!({"schema_version":1,"buy":self.buy.to_record(),"sell":self.sell.to_record(),
-            "rules":self.rules.to_record()})
+        match &self.pricing {
+            Pricing::Fixed(buy, sell) => {
+                json!({"schema_version":1,"buy":buy.to_record(),"sell":sell.to_record(),"rules":self.rules.to_record()})
+            }
+            Pricing::Relative(offsets) => {
+                json!({"schema_version":2,"offsets_bps":offsets.basis_points(),"precision":self.precision,"rules":self.rules.to_record()})
+            }
+        }
     }
 
-    fn price(&self, side: OnlyOrderSide) -> &OnlyPrice {
-        match side {
-            OnlyOrderSide::Buy => &self.buy,
-            OnlyOrderSide::Sell => &self.sell,
+    fn price(&self, side: OnlyOrderSide, close: &OnlyDecimal) -> Result<OnlyPrice, Error> {
+        match &self.pricing {
+            Pricing::Fixed(buy, sell) => Ok(match side {
+                OnlyOrderSide::Buy => buy,
+                OnlyOrderSide::Sell => sell,
+            }
+            .clone()),
+            Pricing::Relative(offsets) => boundary(OnlyPrice::new(
+                boundary(offsets.price(
+                    side,
+                    LimitBasis {
+                        close,
+                        tick: self.rules.price_tick(),
+                    },
+                ))?,
+                self.precision,
+            )),
         }
     }
 
     /// 规则过期或不可用属于冻结证据错误。有效规则下的差额不满足约束只阻断本拍。
     fn permits(
         &self,
-        side: OnlyOrderSide,
+        price: &OnlyPrice,
         quantity: &OnlyQuantity,
         at: &OnlyTimestamp,
     ) -> Result<bool, Error> {
@@ -88,7 +132,7 @@ impl SpotLimitPolicy {
         {
             return Err(err("SPOT_LIMIT_RULES"));
         }
-        boundary(self.rules.validates_at(self.price(side), quantity, time))
+        boundary(self.rules.validates_at(price, quantity, time))
     }
 
     // 现场准入和冷读共用同一检查，不能只凭检查点自身的摘要接受改价。
@@ -96,20 +140,45 @@ impl SpotLimitPolicy {
         policy: &Value,
         request: &Value,
         at: &OnlyTimestamp,
+        close: &OnlyDecimal,
     ) -> Result<(), Error> {
         let invalid = || err("SPOT_LIMIT_ADMISSION");
         let order = boundary(OnlyOrderRequest::from_record(request))?;
         let rules = boundary(OnlyStaticLimitRules::from_record(&policy["rules"]))?;
-        let expected = match order.side() {
-            OnlyOrderSide::Buy => &policy["buy"],
-            OnlyOrderSide::Sell => &policy["sell"],
+        let bound = match policy["schema_version"].as_u64() {
+            Some(1) => Self::new(
+                rules,
+                boundary(OnlyPrice::from_record(&policy["buy"]))?,
+                boundary(OnlyPrice::from_record(&policy["sell"]))?,
+            )?,
+            Some(2) => {
+                let offsets = &policy["offsets_bps"];
+                let precision = policy["precision"]
+                    .as_u64()
+                    .and_then(|n| u8::try_from(n).ok())
+                    .ok_or_else(invalid)?;
+                Self::relative(
+                    rules,
+                    precision,
+                    boundary(CloseOffsets::new(
+                        offsets[0].as_i64().ok_or_else(invalid)?,
+                        offsets[1].as_i64().ok_or_else(invalid)?,
+                    ))?,
+                )?
+            }
+            _ => return Err(invalid()),
         };
+        if &bound.record() != policy {
+            return Err(invalid());
+        }
+        let rules = &bound.rules;
+        let expected = bound.price(*order.side(), close)?;
         let price = order.price().as_ref().ok_or_else(invalid)?;
         let quantity = order.quantity().as_ref().ok_or_else(invalid)?;
         if order.instrument_id() != rules.instrument_id()
             || *order.order_type() != OnlyOrderType::Limit
             || *order.time_in_force() != OnlyTimeInForce::Gtc
-            || price.to_record() != *expected
+            || price.to_record() != expected.to_record()
             || !boundary(rules.validates_at(price, quantity, boundary(at.to_datetime_exact())?))?
         {
             return Err(invalid());
@@ -215,21 +284,26 @@ impl StrategyPort for SpotStrategy<'_> {
             {
                 (Some("CALLBACK_FACTOR_UNAVAILABLE"), None)
             }
-            CashTarget::Change(side, quantity) if !self.policy.permits(side, &quantity, at)? => {
-                (Some("SPOT_LIMIT_RULES"), None)
+            CashTarget::Change(side, quantity) => {
+                let close = self.replay.inputs().records()[row].bar().close().value();
+                let price = self.policy.price(side, close)?;
+                if !self.policy.permits(&price, &quantity, at)? {
+                    (Some("SPOT_LIMIT_RULES"), None)
+                } else {
+                    (
+                        None,
+                        Some(boundary(OrderIntent::new(
+                            instrument.clone(),
+                            side,
+                            OnlyOrderType::Limit,
+                            quantity.value().clone(),
+                            Some(price.value().clone()),
+                            OnlyTimeInForce::Gtc,
+                            &decision_identity,
+                        ))?),
+                    )
+                }
             }
-            CashTarget::Change(side, quantity) => (
-                None,
-                Some(boundary(OrderIntent::new(
-                    instrument.clone(),
-                    side,
-                    OnlyOrderType::Limit,
-                    quantity.value().clone(),
-                    Some(self.policy.price(side).value().clone()),
-                    OnlyTimeInForce::Gtc,
-                    &decision_identity,
-                ))?),
-            ),
         };
         let observation = SpotLimitDecision {
             at: at.clone(),
@@ -395,7 +469,7 @@ impl OnlyAlphaRuntime {
         let spec = &config["instruments"][0];
         if binding.record() != expected.record()
             || spec["id"] != instrument.to_string()
-            || spec["price_precision"] != policy.buy.precision()
+            || spec["price_precision"] != policy.precision
             || policy.rules.instrument_id() != instrument
             || calendar.venue_id() != instrument.venue()
             || *strategy.definition().input() != replay.strategy_input(calendar)?
@@ -429,7 +503,17 @@ impl OnlyAlphaRuntime {
                     .clone(),
                 precision,
             ))?;
-            let price = policy.price(intent.side());
+            let row = panel
+                .timestamps()
+                .binary_search(at)
+                .map_err(|_| err("SPOT_STRATEGY_TIME"))?;
+            let price = policy.price(
+                intent.side(),
+                replay.inputs().records()[row].bar().close().value(),
+            )?;
+            if intent.limit_price() != Some(price.value()) {
+                return Err(err("SPOT_LIMIT_ADMISSION"));
+            }
             let order = boundary(OnlyOrderRequest::new(OnlyOrderRequestInput {
                 request_id: boundary(intent.reason_code().parse())?,
                 instrument_id: intent.instrument().clone(),
@@ -441,7 +525,7 @@ impl OnlyAlphaRuntime {
                 time_in_force: intent.time_in_force(),
                 account_id: Some(account.clone()),
                 offset: OnlyOffset::None,
-                price: Some(price.clone()),
+                price: Some(price),
                 stop_price: None,
                 expire_time: None,
                 tags: Vec::new(),

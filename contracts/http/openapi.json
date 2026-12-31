@@ -1344,7 +1344,21 @@
             },
             "type": "object"
           },
+          "limit_price": {
+            "description": "仅限价单有值。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "order_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order_quantity": {
+            "description": "下单或待撮合的原数量。没有方向时为空。",
             "type": [
               "string",
               "null"
@@ -1380,18 +1394,28 @@
               "string",
               "null"
             ]
+          },
+          "wait_ns": {
+            "description": "从信号收盘至实际成交入账的纳秒数。未成交时为空。",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "action",
           "factors",
+          "limit_price",
           "order_id",
+          "order_quantity",
           "order_status",
           "reason",
           "target_quantity",
           "timestamp_ns",
           "trades",
-          "unfilled_reason"
+          "unfilled_reason",
+          "wait_ns"
         ],
         "type": "object"
       },
@@ -1431,6 +1455,10 @@
           "run_id": {
             "type": "string"
           },
+          "summary": {
+            "$ref": "#/components/schemas/SignalSummary",
+            "description": "发布全窗口的汇总，筛选条件只改变 total 和分页结果。"
+          },
           "total": {
             "type": "string"
           }
@@ -1445,6 +1473,7 @@
           "offset",
           "publication_fingerprint",
           "run_id",
+          "summary",
           "total"
         ],
         "type": "object"
@@ -1453,12 +1482,15 @@
         "additionalProperties": false,
         "properties": {
           "cursor": {
-            "description": "首次显式传 null。后续原样传回该发布、查询和页长对应的 next_cursor。",
             "pattern": "^[1-9][0-9]*[.][0-9a-f]{64}$",
             "type": [
               "string",
               "null"
             ]
+          },
+          "filter": {
+            "$ref": "#/components/schemas/SignalFilter",
+            "description": "缺省 ALL。OPEN 和 CLOSE 按方向筛选，UNFILLED 只含已触发但未成交的信号。"
           },
           "limit": {
             "format": "int32",
@@ -4533,6 +4565,17 @@
         ],
         "type": "object"
       },
+      "SignalFilter": {
+        "enum": [
+          "ALL",
+          "OPEN",
+          "CLOSE",
+          "FILLED",
+          "UNFILLED",
+          "NO_ORDER"
+        ],
+        "type": "string"
+      },
       "SignalSample": {
         "additionalProperties": false,
         "properties": {
@@ -4602,6 +4645,71 @@
           "start_ns",
           "transition_rate",
           "transitions"
+        ],
+        "type": "object"
+      },
+      "SignalSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "bar_count": {
+            "type": "string"
+          },
+          "close_count": {
+            "type": "string"
+          },
+          "expired_count": {
+            "type": "string"
+          },
+          "expiry_rate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "fill_rate": {
+            "description": "两项比率均以实际委托数为分母，没有委托时为空。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filled_count": {
+            "type": "string"
+          },
+          "no_order_count": {
+            "type": "string"
+          },
+          "open_count": {
+            "type": "string"
+          },
+          "order_count": {
+            "type": "string"
+          },
+          "trigger_count": {
+            "type": "string"
+          },
+          "unfilled_reasons": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "bar_count",
+          "close_count",
+          "expired_count",
+          "expiry_rate",
+          "fill_rate",
+          "filled_count",
+          "no_order_count",
+          "open_count",
+          "order_count",
+          "trigger_count",
+          "unfilled_reasons"
         ],
         "type": "object"
       },
@@ -5186,6 +5294,129 @@
         ],
         "type": "object"
       },
+      "StrategyFromResearch": {
+        "additionalProperties": false,
+        "properties": {
+          "research": {
+            "items": {
+              "$ref": "#/components/schemas/ResearchPublication"
+            },
+            "type": "array"
+          },
+          "strategy_parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Parameter"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "target": {
+            "$ref": "#/components/schemas/StrategyTarget"
+          }
+        },
+        "required": [
+          "research",
+          "strategy_parameters",
+          "target"
+        ],
+        "type": "object"
+      },
+      "StrategyHistory": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StrategyHistoryEntry"
+            },
+            "type": "array"
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items",
+          "next_cursor"
+        ],
+        "type": "object"
+      },
+      "StrategyHistoryEntry": {
+        "additionalProperties": false,
+        "properties": {
+          "blend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InspectResearchBlend"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "definition_fingerprint": {
+            "type": "string"
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "entry_point": {
+            "type": "string"
+          },
+          "parent_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blend",
+          "definition_fingerprint",
+          "editable",
+          "entry_point",
+          "parent_revision_fingerprint",
+          "strategy_id",
+          "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "StrategyHistoryQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "maximum": 32,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "strategy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "cursor",
+          "limit",
+          "strategy_id"
+        ],
+        "type": "object"
+      },
       "StrategyInspection": {
         "additionalProperties": false,
         "properties": {
@@ -5245,7 +5476,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Factor"
             },
-            "description": "双均线给 fast 和 slow，定时策略给 close，组合传空对象。",
+            "description": "双均线给 fast 和 slow，定时策略给 close，单因子给 signal，组合传空对象。",
             "propertyNames": {
               "type": "string"
             },
@@ -5348,7 +5579,17 @@
             "additionalProperties": {
               "type": "string"
             },
-            "description": "组合策略可选。整组同时给出，signal_direction 为 1 或 -1。",
+            "description": "单因子可选方向。组合策略的三个可选参数整组给出，方向为 1 或 -1。",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "relative_limit_parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "两个相对价格参数同时替代 buy_limit 与 sell_limit，单位为有符号基点。",
             "propertyNames": {
               "type": "string"
             },
@@ -5370,6 +5611,7 @@
         "required": [
           "entry_point",
           "factor_aliases",
+          "relative_limit_parameters",
           "required_parameters",
           "requires_saved_blend"
         ],
@@ -14115,6 +14357,127 @@
         ]
       }
     },
+    "/v1/strategies/from-research": {
+      "post": {
+        "operationId": "strategy_from_research",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyFromResearch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/strategies/inspect": {
       "post": {
         "operationId": "inspect_strategy",
@@ -14618,6 +14981,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StrategyPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/publications/history": {
+      "post": {
+        "operationId": "strategy_revision_history",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyHistoryQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyHistory"
                 }
               }
             }

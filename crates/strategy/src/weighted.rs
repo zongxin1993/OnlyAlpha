@@ -132,7 +132,7 @@ impl LongAction {
                 OnlyPositionEffect::Open,
                 OnlyExposureConstraint::None,
                 decimal("quantity")?,
-                decimal("buy_limit")?,
+                ctx.limit_price(OnlyOrderSide::Buy)?,
                 open,
             ),
             LongAction::Close(actual) => (
@@ -140,7 +140,7 @@ impl LongAction {
                 OnlyPositionEffect::Close,
                 OnlyExposureConstraint::ReduceOnly,
                 actual,
-                decimal("sell_limit")?,
+                ctx.limit_price(OnlyOrderSide::Sell)?,
                 close,
             ),
             LongAction::Hold => return InstrumentDecision::hold(hold),
@@ -193,63 +193,65 @@ pub fn long_when(
     })
 }
 
-/// 两个阈值均用因子自身的计量单位。等于任一边界时不触发交易。
-pub fn thresholds(
-    params: &BTreeMap<String, StrategyParameter>,
-) -> StrategyResult<(&OnlyDecimal, &OnlyDecimal)> {
-    match (params.get("open_threshold"), params.get("close_threshold")) {
-        (Some(StrategyParameter::Decimal(open)), Some(StrategyParameter::Decimal(close)))
-            if open >= close =>
-        {
-            Ok((open, close))
-        }
-        _ => Err(StrategyError::InvalidInput(
-            "ordered decimal thresholds required",
-        )),
-    }
-}
-
-/// 组合不显式配置时按零轴决策。反向组合在下阈值开多、上阈值平多。
-pub struct BlendThresholds<'a> {
+/// 使用信号本身的单位。正向在上阈值开多，反向在下阈值开多。
+pub struct SignalThresholds<'a> {
     pub open: &'a OnlyDecimal,
     pub close: &'a OnlyDecimal,
     pub reverse: bool,
 }
 
+impl SignalThresholds<'_> {
+    fn compare(&self, value: &OnlyDecimal) -> (bool, bool) {
+        if self.reverse {
+            (value < self.open, value > self.close)
+        } else {
+            (value > self.open, value < self.close)
+        }
+    }
+}
+
+pub fn thresholds(
+    params: &BTreeMap<String, StrategyParameter>,
+) -> StrategyResult<SignalThresholds<'_>> {
+    let invalid = StrategyError::InvalidDefinition("invalid thresholds or signal direction");
+    let (Some(StrategyParameter::Decimal(open)), Some(StrategyParameter::Decimal(close))) =
+        (params.get("open_threshold"), params.get("close_threshold"))
+    else {
+        return Err(invalid);
+    };
+    let reverse = match params.get("signal_direction") {
+        None | Some(StrategyParameter::Integer(1)) if open >= close => false,
+        Some(StrategyParameter::Integer(-1)) if open <= close => true,
+        _ => return Err(invalid),
+    };
+    Ok(SignalThresholds {
+        open,
+        close,
+        reverse,
+    })
+}
+
+/// 组合可省略整组参数，此时按零轴决策。
 pub fn blend_thresholds(
     params: &BTreeMap<String, StrategyParameter>,
-) -> StrategyResult<Option<BlendThresholds<'_>>> {
-    match (
-        params.get("open_threshold"),
-        params.get("close_threshold"),
-        params.get("signal_direction"),
-    ) {
-        (None, None, None) => Ok(None),
-        (
-            Some(StrategyParameter::Decimal(open)),
-            Some(StrategyParameter::Decimal(close)),
-            Some(StrategyParameter::Integer(dir)),
-        ) if (*dir == 1 && open >= close) || (*dir == -1 && open <= close) => {
-            Ok(Some(BlendThresholds {
-                open,
-                close,
-                reverse: *dir == -1,
-            }))
-        }
-        _ => Err(StrategyError::InvalidDefinition(
-            "invalid blend thresholds or signal direction",
-        )),
+) -> StrategyResult<Option<SignalThresholds<'_>>> {
+    if params.contains_key("signal_direction") {
+        thresholds(params).map(Some)
+    } else if params.contains_key("open_threshold") || params.contains_key("close_threshold") {
+        Err(StrategyError::InvalidDefinition("missing blend direction"))
+    } else {
+        Ok(None)
     }
 }
 
 pub fn threshold_action(ctx: &InstrumentContext<'_>) -> StrategyResult<LongAction> {
-    let signal = ctx.factors.get("signal")?;
-    let (open, close) = thresholds(ctx.params)?;
-    long_when(
-        ctx,
-        signal.is_some_and(|v| v > open),
-        signal.is_some_and(|v| v < close),
-    )
+    let bounds = thresholds(ctx.params)?;
+    let (open, close) = ctx
+        .factors
+        .get("signal")?
+        .map(|v| bounds.compare(v))
+        .unwrap_or_default();
+    long_when(ctx, open, close)
 }
 
 /// 只使用当前可见值。组合计算失败不能作为零值处理。
@@ -277,8 +279,7 @@ pub fn long_action<E>(
         .map_err(|_| StrategyError::InvalidInput("invalid weighted signal"))?
         .parse()?;
     let (open, close) = match bounds {
-        Some(b) if b.reverse => (&signal < b.open, &signal > b.close),
-        Some(b) => (&signal > b.open, &signal < b.close),
+        Some(b) => b.compare(&signal),
         None => (
             !signal.is_zero() && !signal.is_negative(),
             signal.is_negative(),
@@ -357,6 +358,7 @@ mod tests {
             remaining_quantity: None,
         }];
         let mut ctx = InstrumentContext {
+            limit_basis: None,
             time: DecisionTime {
                 as_of: &time,
                 visible_until: &time,
@@ -450,6 +452,7 @@ mod tests {
             });
             let factors = StrategyFactors::new(BTreeMap::from([("signal".into(), value)]));
             threshold_action(&InstrumentContext {
+                limit_basis: None,
                 time: DecisionTime {
                     as_of: &at,
                     visible_until: &at,
@@ -482,5 +485,21 @@ mod tests {
         );
         assert!(matches!(decide(Some("3"), false, true), LongAction::Hold));
         assert!(matches!(decide(Some("-2"), true, true), LongAction::Hold));
+        let mut inverse = params.clone();
+        inverse.insert("signal_direction".into(), StrategyParameter::Integer(-1));
+        assert!(thresholds(&inverse).is_err());
+        inverse.insert(
+            "open_threshold".into(),
+            StrategyParameter::Decimal("-2".parse().unwrap()),
+        );
+        let low = thresholds(&inverse).unwrap();
+        for (v, expected) in [
+            ("-3", (true, false)),
+            ("-2", (false, false)),
+            ("-1", (false, false)),
+            ("0", (false, true)),
+        ] {
+            assert_eq!(low.compare(&v.parse().unwrap()), expected);
+        }
     }
 }

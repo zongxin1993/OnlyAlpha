@@ -134,7 +134,149 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["definition"]["params"]["signal_direction"]["integer"] == -1 {
+    if matches!(
+        input["definition"]["params"]["buy_offset_bps"]["integer"].as_i64(),
+        Some(1000 | 1_087_000)
+    ) {
+        let report = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        assert_eq!(report["total"], "1");
+        let row = &report["items"][0];
+        assert_eq!(*row, rows[if perpetual { 2874 } else { 0 }]);
+        assert_eq!(row["order_status"], "REJECTED");
+        assert_eq!(row["unfilled_reason"], "EXECUTION_RISK_DENIED");
+        if perpetual {
+            assert_eq!(row["order_quantity"], "0.002");
+            assert_eq!(row["limit_price"], "4962762.1");
+        }
+        assert!(row["order_id"].is_null() && row["wait_ns"].is_null());
+        assert_eq!(report["summary"]["order_count"], "0");
+        assert!(report["summary"]["fill_rate"].is_null());
+        assert_eq!(fills, 0);
+    } else if input["definition"]["params"]["buy_offset_bps"]["integer"] == -5000 {
+        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        assert_eq!(page["total"], "1");
+        assert_eq!(page["items"][0], rows[if perpetual { 2874 } else { 0 }]);
+        assert_eq!(
+            page["summary"]["unfilled_reasons"],
+            json!({"LIMIT_EXPIRED":"1"})
+        );
+        assert_eq!(page["summary"]["expiry_rate"], "1");
+        assert!(page["items"][0]["wait_ns"].is_null());
+        assert_eq!(fills, 0);
+    } else if input["definition"]["params"]["buy_offset_bps"]["integer"] == -9600 {
+        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        assert_eq!(page["total"], "24");
+        assert_eq!(page["items"][0], rows[105]);
+        assert_eq!(
+            page["summary"]["unfilled_reasons"],
+            json!({"EXECUTION_MARKET_LIMIT_RULES":"24"})
+        );
+        assert_eq!(page["summary"]["order_count"], "0");
+        assert!(page["summary"]["fill_rate"].is_null());
+        assert_eq!(rows[105]["action"], "BUY");
+        assert_eq!(rows[105]["order_status"], "REJECTED");
+        assert!(rows[105]["order_id"].is_null() && rows[105]["wait_ns"].is_null());
+        assert_eq!(
+            amount(&rows[105]["limit_price"]).unwrap(),
+            "2382.40".parse::<BigDecimal>().unwrap()
+        );
+        assert_eq!(fills, 0);
+    } else if input["minute"]["model"]["policy"]["maximum_notional"] == "175" {
+        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        assert_eq!(page["total"], "61");
+        assert_eq!(page["items"][0], rows[5]);
+        assert_eq!(
+            page["summary"]["unfilled_reasons"],
+            json!({"SPOT_LIMIT_RULES":"61"})
+        );
+        assert_eq!(page["summary"]["order_count"], "1");
+        assert!(rows[5]["order_id"].is_null());
+        assert_eq!(rows[321]["order_status"], "FILLED");
+        assert_eq!(fills, 1);
+    } else if input["definition"]["params"]
+        .get("buy_offset_bps")
+        .is_some()
+    {
+        assert_eq!(fills, 3);
+        let opens = signals::report(&members, &stats, "OPEN", 0, 1).unwrap();
+        let next = signals::report(&members, &stats, "OPEN", 1, 1).unwrap();
+        let closes = signals::report(&members, &stats, "CLOSE", 0, 1).unwrap();
+        assert_eq!(opens["total"], "2");
+        assert_eq!(closes["total"], "1");
+        assert_eq!(opens["items"][0], rows[5]);
+        assert_eq!(next["items"][0], rows[if perpetual { 264 } else { 275 }]);
+        assert_eq!(closes["items"][0], rows[if perpetual { 102 } else { 101 }]);
+        for page in [&opens, &next, &closes] {
+            let row = &page["items"][0];
+            assert_eq!(row["wait_ns"], "60000000000");
+            assert_eq!(
+                amount(&row["order_quantity"]).unwrap(),
+                amount(&row["trades"][0]["quantity"]).unwrap()
+            );
+            assert_eq!(
+                amount(&row["limit_price"]).unwrap(),
+                amount(&row["trades"][0]["price"]).unwrap()
+            );
+            assert_eq!(
+                page["summary"],
+                json!({"bar_count":"4320","open_count":"2","close_count":"1",
+                "trigger_count":"3","order_count":"3","filled_count":"3","expired_count":"0","no_order_count":"4317",
+                "fill_rate":"1","expiry_rate":"0","unfilled_reasons":{}})
+            );
+        }
+    } else if input["factors"].get("macd_bar").is_some() {
+        assert_eq!(fills, 1);
+        assert!(
+            rows[..33]
+                .iter()
+                .all(|r| r["factors"]["macd_dif"].is_null())
+        );
+        let first = &rows[33]["factors"];
+        assert!(first["macd_gold_cross"].is_null() && first["macd_dead_cross"].is_null());
+        // 首个慢线种子取前 26 根均值，快线同时取末 12 根。随后用 9 个 DIF 的均值独立核算 DEA。
+        let (dif, dea, bar) = if perpetual {
+            ("47.855511588527", "47.559401480589", "0.296110107938")
+        } else {
+            ("45.982731035148", "46.034265402513", "-0.051534367366")
+        };
+        for (name, value) in [("macd_dif", dif), ("macd_dea", dea), ("macd_bar", bar)] {
+            assert_eq!(first[name], value);
+        }
+        assert_eq!(rows[34]["action"], "BUY");
+        assert_eq!(
+            rows[34]["trades"][0]["applied_ns"],
+            rows[35]["timestamp_ns"]
+        );
+        crate::admission::check_price_rows(&rows, perpetual);
+        for pair in rows[33..].windows(2) {
+            let before = text(&pair[0]["factors"]["macd_bar"])
+                .unwrap()
+                .parse::<BigDecimal>()
+                .unwrap();
+            let curr = &pair[1]["factors"];
+            let after = text(&curr["macd_bar"])
+                .unwrap()
+                .parse::<BigDecimal>()
+                .unwrap();
+            let zero = BigDecimal::from(0);
+            assert_eq!(
+                curr["macd_gold_cross"],
+                if before <= zero && after > zero {
+                    "1"
+                } else {
+                    "0"
+                }
+            );
+            assert_eq!(
+                curr["macd_dead_cross"],
+                if before >= zero && after < zero {
+                    "1"
+                } else {
+                    "0"
+                }
+            );
+        }
+    } else if input["definition"]["params"]["signal_direction"]["integer"] == -1 {
         // 用整数分按 3:2:-5 加权独立核算。首次越过 -2，随后反向越过 2。
         let (buy, sell) = if perpetual { (50, 51) } else { (57, 62) };
         assert_eq!(rows[buy - 1]["action"], "BUY");

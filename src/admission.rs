@@ -30,7 +30,9 @@ pub(crate) use backtest::validate_input as validate_backtest_input;
 pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_manual_decision};
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
-pub(crate) use strategy::{strategy_id, strategy_requirements, validate_strategy_plan};
+pub(crate) use strategy::{
+    strategy_id, strategy_requirements, validate_research_strategy, validate_strategy_plan,
+};
 mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
@@ -64,17 +66,15 @@ pub(crate) fn bind_frozen_asset(
         .as_str()
         .filter(|raw| raw.len() <= crate::factor_build::SOURCE_LIMIT)
         .ok_or(AdmissionError::Invalid)?;
-    let declared = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
-        &format!("{}.json", backtest::text(&asset["name"])?),
-        raw,
-    )
-    .map_err(|_| AdmissionError::Invalid)?;
-    crate::factor_build::bind_parameterized(
-        &declared,
-        &crate::factor_confirmation::publication_fields(),
-        &operator::parse_parameters(&asset["parameters"])?,
-    )
-    .map_err(|_| AdmissionError::Invalid)
+    let (declared, _) =
+        crate::factor_build::DeclaredAsset::read(backtest::text(&asset["name"])?, raw)
+            .map_err(|_| AdmissionError::Invalid)?;
+    declared
+        .bound(
+            &crate::factor_confirmation::publication_fields(),
+            &operator::parse_parameters(&asset["parameters"])?,
+        )
+        .map_err(|_| AdmissionError::Invalid)
 }
 
 /// 发布端和读取端均按冻结时的角色、轴、行数和数值约定核对描述符。

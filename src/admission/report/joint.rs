@@ -96,9 +96,15 @@ fn join(
             points.push(json!({"alias":alias,"backtest_value":actual,"research_value":research,"same_value":same}));
         }
         row["factors"] = Value::Array(points);
-        row.as_object_mut()
-            .ok_or(Error::Corrupt)?
-            .remove("unfilled_reason");
+        let fields = row.as_object_mut().ok_or(Error::Corrupt)?;
+        for key in [
+            "unfilled_reason",
+            "order_quantity",
+            "limit_price",
+            "wait_ns",
+        ] {
+            fields.remove(key);
+        }
     }
     Ok(
         json!({"all_matched":aligned.values().all(|(_,matched)|*matched),

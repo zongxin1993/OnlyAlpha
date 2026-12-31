@@ -363,6 +363,15 @@ fn check_observations(
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
+    let relative_rules = if run.model.get("offsets_bps").is_some() {
+        Some(checked(
+            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                &run.model["limit_rules"],
+            ),
+        )?)
+    } else {
+        None
+    };
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
@@ -445,10 +454,11 @@ fn check_observations(
                 let value = factor_value(run, &row["factors"], 0, index + 1)?;
                 let open = decimal(run.model, "open_threshold")?;
                 let close = decimal(run.model, "close_threshold")?;
-                (
-                    value.as_ref().is_some_and(|v| *v > open),
-                    value.as_ref().is_some_and(|v| *v < close),
-                )
+                match value.as_ref() {
+                    Some(v) if run.model["signal_direction"] == -1 => (*v < open, *v > close),
+                    Some(v) => (*v > open, *v < close),
+                    None => (false, false),
+                }
             } else if blend {
                 blend_direction(run, row, index + 1)?
             } else {
@@ -489,8 +499,39 @@ fn check_observations(
             (open, close, reason, target, false)
         };
         let mut decision = json!({"reason":reason,"target_quantity":target});
-        if mean {
-            decision["blocked"] = json!(blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT"));
+        let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
+        if let Some(rules) = &relative_rules
+            && (open || close)
+        {
+            let spec = run.instrument.specification();
+            let price = checked(onlyalpha_domain::value::OnlyPrice::new(
+                expected_limit(run, row, open)?,
+                *spec.price_precision(),
+            ))?;
+            let quantity = checked(onlyalpha_domain::value::OnlyQuantity::new(
+                decimal(run.model, "quantity")?,
+                *spec.quantity_precision(),
+            ))?;
+            let time = checked(timestamp(at).to_datetime_exact())?;
+            require(
+                *rules.tradable()
+                    && time >= *rules.effective_from()
+                    && rules.effective_to().is_none_or(|end| time < end),
+                "MINUTE_LIMIT_RULES",
+            )?;
+            if !checked(rules.validates_at(&price, &quantity, time))? {
+                block = Some(if spot {
+                    "SPOT_LIMIT_RULES"
+                } else {
+                    "EXECUTION_MARKET_LIMIT_RULES"
+                });
+            }
+        }
+        if block.is_none() && open && !row["decision"]["blocked"].is_null() {
+            block = Some(verify_open_rejection(run, row)?);
+        }
+        if mean || block.is_some() {
+            decision["blocked"] = json!(block);
         }
         if spot {
             decision["identity"] = json!(digest(&json!([
@@ -502,7 +543,7 @@ fn check_observations(
             ])));
         }
         require(row["decision"] == decision, "MINUTE_RETAINED_DECISION")?;
-        if open || close {
+        if (open || close) && block.is_none() {
             let original = inputs.get(prefix).ok_or("MINUTE_MISSING_ADMISSION")?;
             require(
                 original["op"] == "ADMIT" && original["time"] == at,
@@ -511,11 +552,57 @@ fn check_observations(
             check_intent(run, row, &original["payload"]["request"], open)?;
             book.pending = Some(&original["payload"]);
             prefix += 1;
+        } else if matches!(
+            block,
+            Some(
+                "EXECUTION_MARKET_LIMIT_RULES"
+                    | "EXECUTION_RISK_DENIED"
+                    | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+            )
+        ) {
+            // 准入拒绝只留策略原意图，不得补造受理单或从后续委托归因。
+            let side = if open {
+                OnlyOrderSide::Buy
+            } else {
+                OnlyOrderSide::Sell
+            };
+            let price = expected_limit(run, row, open)?;
+            use onlyalpha_domain::{
+                enums::{OnlyOrderType, OnlyTimeInForce},
+                strategy::OrderIntent,
+            };
+            let quantity = decimal(run.model, "quantity")?;
+            let id = run.instrument.specification().instrument_id().clone();
+            // 合约意图按领域构造器规范化量价，现货意图保留价格网格精度及目标差额。
+            let intent = if spot {
+                checked(OrderIntent::new(
+                    id,
+                    side,
+                    OnlyOrderType::Limit,
+                    quantity,
+                    Some(price),
+                    OnlyTimeInForce::Gtc,
+                    text(&decision, "identity")?,
+                ))?
+            } else {
+                checked(OrderIntent::contract_limit(
+                    id,
+                    expected_execution(false, open, side)?,
+                    quantity,
+                    price,
+                    OnlyTimeInForce::Gtc,
+                    reason,
+                ))?
+            };
+            require(
+                row["intent"] == execution::intent_record(&intent),
+                "MINUTE_REJECTED_INTENT",
+            )?;
         } else {
             require(row["intent"].is_null(), "MINUTE_HOLD_INTENT")?;
         }
     }
-    if mean || blend || threshold || contract_mean {
+    if !run.probe {
         for input in &inputs[prefix..] {
             if !spot && input.is_number() {
                 continue;
@@ -546,6 +633,88 @@ fn check_observations(
     )
 }
 
+// 只证明空仓且无挂单时当前模型的资金不足。不能据此推断其他风控拒绝。
+fn verify_open_rejection(run: &Run<'_>, row: &Value) -> Result<&'static str> {
+    use bigdecimal::{BigDecimal, RoundingMode};
+    let price = expected_limit(run, row, true)?;
+    let quantity = decimal(run.model, "quantity")?;
+    let notional = price.as_big_decimal() * quantity.as_big_decimal();
+    let available = decimal(&row["account"], "cash_available")?;
+    let needed = if run.policy.is_some() {
+        notional
+    } else {
+        // 模型由 Run::assemble 用冻结输入重建，当前线性永续仅一个保证金档位，乘数为一。
+        let [tier] = array(&run.model["policy"], "margin_segments")? else {
+            return Err("MINUTE_MARGIN_SEGMENT".into());
+        };
+        let upper = decimal(tier, "upper_bound")?;
+        if &notional > upper.as_big_decimal() {
+            return Ok("EXECUTION_MARGIN_NOTIONAL_DOMAIN");
+        }
+        let margin = &notional * decimal(tier, "initial_slope")?.as_big_decimal()
+            + decimal(tier, "initial_intercept")?.as_big_decimal();
+        // 与执行层的开仓预留口径一致。冻结目录只有一档，券商零佣金，
+        // TAKER 费率高于 MAKER。先对整单费用取整，再乘最大可能成交笔数。
+        let precision = i64::from(*run.instrument.specification().quantity_precision());
+        let quanta = quantity.as_big_decimal() * BigDecimal::new(1.into(), -precision);
+        let count = quanta
+            .normalized()
+            .to_plain_string()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=4096).contains(n))
+            .ok_or("MINUTE_FEE_BOUND")?;
+        let fee = &notional * decimal(run.model, "fee_rate")?.as_big_decimal();
+        margin.with_scale_round(8, RoundingMode::HalfEven)
+            + fee.with_scale_round(8, RoundingMode::HalfEven) * BigDecimal::from(count)
+    };
+    require(
+        &needed > available.as_big_decimal(),
+        "MINUTE_UNPROVEN_REJECTION",
+    )?;
+    Ok("EXECUTION_RISK_DENIED")
+}
+
+fn expected_limit(run: &Run<'_>, row: &Value, open: bool) -> Result<OnlyDecimal> {
+    let side = if open {
+        OnlyOrderSide::Buy
+    } else {
+        OnlyOrderSide::Sell
+    };
+    let expected_price = match checked(onlyalpha_strategy::limits::CloseOffsets::from_params(
+        run.definition.params(),
+    ))? {
+        None => decimal(run.model, if open { "buy_limit" } else { "sell_limit" })?,
+        Some(offsets) => checked(offsets.price(
+            side,
+            onlyalpha_strategy::limits::LimitBasis {
+                close: &decimal(row, "close")?,
+                tick: &decimal(&run.model["policy"], "price_tick")?,
+            },
+        ))?,
+    };
+    Ok(expected_price)
+}
+
+fn expected_execution(spot: bool, open: bool, side: OnlyOrderSide) -> Result<OnlyExecutionIntent> {
+    checked(OnlyExecutionIntent::new(
+        side,
+        OnlyPositionSide::Long,
+        if open {
+            OnlyPositionEffect::Open
+        } else {
+            OnlyPositionEffect::Close
+        },
+        OnlyCloseScope::Any,
+        if spot || open {
+            OnlyExposureConstraint::None
+        } else {
+            OnlyExposureConstraint::ReduceOnly
+        },
+        OnlyPositionMode::Netting,
+    ))
+}
+
 fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Result<()> {
     let order = checked(OnlyOrderRequest::from_record(request))?;
     let spot = run.policy.is_some();
@@ -561,23 +730,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
     } else {
         OnlyOffset::Close
     };
-    let execution = checked(OnlyExecutionIntent::new(
-        side,
-        OnlyPositionSide::Long,
-        if open {
-            OnlyPositionEffect::Open
-        } else {
-            OnlyPositionEffect::Close
-        },
-        OnlyCloseScope::Any,
-        if spot || open {
-            OnlyExposureConstraint::None
-        } else {
-            OnlyExposureConstraint::ReduceOnly
-        },
-        OnlyPositionMode::Netting,
-    ))?
-    .to_record();
+    let execution = expected_execution(spot, open, side)?.to_record();
     let reason = if spot {
         let id = text(&row["decision"], "identity")?;
         require(order.request_id().value() == id, "MINUTE_TARGET_IDENTITY")?;
@@ -592,6 +745,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
     };
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let price = order.price().as_ref().ok_or("MINUTE_LIMIT")?.value();
+    let expected_price = expected_limit(run, row, open)?;
     let quantity = order.quantity().as_ref().ok_or("MINUTE_QUANTITY")?.value();
     require(
         *order.side() == side
@@ -600,7 +754,7 @@ fn check_intent(run: &Run<'_>, row: &Value, request: &Value, open: bool) -> Resu
             && order.instrument_id().to_string() == instrument
             && order.order_type().as_str() == "LIMIT"
             && order.time_in_force().as_str() == "GTC"
-            && *price == decimal(run.model, if open { "buy_limit" } else { "sell_limit" })?
+            && *price == expected_price
             && *quantity == decimal(run.model, "quantity")?
             && row["intent"]
                 == json!({"instrument":instrument,"side":side.as_str(),"type":"LIMIT",

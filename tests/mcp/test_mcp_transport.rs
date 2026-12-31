@@ -411,6 +411,12 @@ async fn negotiates_and_filters_the_actual_catalog() {
                 "^[1-9][0-9]*[.][0-9a-f]{64}$"
             );
         }
+        if name == "backtest_signals" {
+            assert_eq!(
+                properties["filter"]["enum"],
+                json!(["ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER"])
+            );
+        }
         if matches!(name, "compare_backtests" | "compare_research") {
             for side in ["left", "right"] {
                 assert_eq!(properties[side]["additionalProperties"], false);
@@ -470,7 +476,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     check_build_tools(&mut host, &read, &write).await;
     let author = Agent::connect(host.address, super::tests::STRATEGY).await;
     let tools = author.0.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 10);
+    assert_eq!(tools.len(), 12);
     for (_, op, wire, record, reply) in super::tests::author_examples() {
         let tool = tools.iter().find(|t| t.name == op).unwrap();
         let readonly = !matches!(op, "save_strategy_draft" | "publish_strategy_revision");

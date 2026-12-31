@@ -238,6 +238,44 @@ fn signal_minimum(nodes: &[Value]) -> Result<u64> {
     };
     ensure(close["field"] == "close")?;
     let op = |node: &Value| Operator::from_type_id(node["type_id"].as_str()?);
+    // MACD 的三个 EMA 分别以收盘价、自身慢线种子及 DIF 为输入。
+    // 周期只用于重建候选组。每个节点和边都必须与某个已认证的单一成员一致。
+    if rest.len() > 2 {
+        use crate::factor_build::{FactorParameter, macd};
+        let mut parameters = std::collections::BTreeMap::new();
+        for node in rest
+            .iter()
+            .filter(|n| op(n) == Some(Operator::ExponentialFilter))
+        {
+            let inputs = node["inputs"].as_array().ok_or(Error::Corrupt)?;
+            let key = if inputs.first() != Some(&json!(0)) {
+                "signal_period"
+            } else if inputs.get(1) == inputs.first() {
+                "slow_period"
+            } else {
+                "fast_period"
+            };
+            let period = FactorParameter::Integer(node["window"].as_u64().ok_or(Error::Corrupt)?);
+            ensure(parameters.insert(key.to_owned(), period).is_none())?;
+        }
+        ensure(parameters.len() == 3)?;
+        let group = macd::group(
+            &std::collections::BTreeSet::from(["close".into()]),
+            &parameters,
+        )
+        .map_err(|_| Error::Corrupt)?;
+        for member in group.members() {
+            let expr = member.expr();
+            if strategy::blend_nodes(expr)
+                .map_err(|_| Error::Corrupt)?
+                .as_array()
+                .is_some_and(|v| v.as_slice() == nodes)
+            {
+                return Ok(expr.minimum_observations() as u64);
+            }
+        }
+        return Err(Error::Corrupt);
+    }
     let window = match rest {
         [] => return Ok(1),
         [filter]
@@ -1062,6 +1100,34 @@ pub(crate) async fn verify_manual_decision(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn macd_graphs_reopen_original_periods_and_reject_changed_inputs() {
+        use crate::factor_build::{FactorParameter, macd};
+        for (fast, slow, signal) in [(12, 26, 9), (3, 7, 4)] {
+            let params = [
+                ("fast_period", fast),
+                ("slow_period", slow),
+                ("signal_period", signal),
+            ]
+            .map(|(k, n)| (k.to_owned(), FactorParameter::Integer(n)))
+            .into();
+            let group = macd::group(&["close".into()].into(), &params).unwrap();
+            for member in group.members() {
+                let mut record = strategy::blend_nodes(member.expr()).unwrap();
+                let nodes = record.as_array_mut().unwrap();
+                let expected = slow + signal - 1 + u64::from(member.name().ends_with("_cross"));
+                assert_eq!(
+                    signal_minimum(nodes).unwrap(),
+                    expected,
+                    "{}",
+                    member.name()
+                );
+                nodes.last_mut().unwrap()["inputs"][0] = json!(999);
+                assert!(signal_minimum(nodes).is_err());
+            }
+        }
+    }
+
     #[test]
     fn bar_graphs_bind_fields_edges_and_minimum() {
         for ((name, source), minimum) in crate::factor_build::BAR_ASSETS

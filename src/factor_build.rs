@@ -1,6 +1,7 @@
 //! Backend authority for certifying a published, immutable factor revision.
 
 mod certification;
+pub(crate) mod macd;
 
 pub(crate) const BAR_ASSETS: [(&str, &str); 3] = [
     ("bop", include_str!("../examples/tb-lib/indicator/bop.json")),
@@ -421,21 +422,47 @@ impl Record {
     }
 }
 
+pub(crate) enum DeclaredAsset {
+    Standalone(FactorAsset),
+    Macd(String),
+}
+
+impl DeclaredAsset {
+    pub(crate) fn read(name: &str, source: &str) -> Result<(Self, Value), BuildError> {
+        if let Some(declaration) = macd::declaration(name, source)? {
+            return Ok((Self::Macd(name.into()), declaration));
+        }
+        let asset = FactorAsset::from_json(&format!("{name}.json"), source)
+            .map_err(|_| BuildError::Corrupt)?;
+        Ok((
+            Self::Standalone(asset),
+            parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?,
+        ))
+    }
+
+    pub(crate) fn bound(
+        &self,
+        allowed: &BTreeSet<String>,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<BoundFactorAsset, BuildError> {
+        match self {
+            Self::Standalone(asset) => bind_parameterized(asset, allowed, overrides),
+            Self::Macd(name) => macd::bind_member(name, allowed, overrides),
+        }
+    }
+}
+
 fn published_asset(
     factor: &PublishedFactor,
     source: &str,
-) -> Result<(FactorAsset, Value), BuildError> {
+) -> Result<(DeclaredAsset, Value), BuildError> {
     if source != factor.source_text()
         || source.len() > SOURCE_LIMIT
         || sha256_hex(source.as_bytes()) != factor.source_sha256()
     {
         return Err(BuildError::Corrupt);
     }
-    let asset = FactorAsset::from_json(&format!("{}.json", factor.asset_name()), source)
-        .map_err(|_| BuildError::Corrupt)?;
-    let declaration =
-        parse_record(source.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt)?;
-    Ok((asset, declaration))
+    DeclaredAsset::read(factor.asset_name(), source)
 }
 
 pub(crate) struct ParameterPreview {
@@ -537,9 +564,9 @@ impl PreparedBuild {
         .fingerprint;
         let interface = json!({
             "contract": "ONLYALPHA_SINGLE_SERIES_FACTOR_INTERFACE_V1",
-            "factor_set": asset.factor_set(),
-            "factor_set_version": asset.factor_set_version(),
-            "name": asset.name(),
+            "factor_set": declaration["factor_set"],
+            "factor_set_version": declaration["factor_set_version"],
+            "name": factor.asset_name(),
             "parameters": declaration.get("parameters").cloned().unwrap_or_else(|| json!({})),
             "inputs": default_expr.inputs(),
             "output": "SIGNAL",
@@ -677,8 +704,8 @@ fn strategy_digest(expr: &FactorExpr, bound_asset: bool) -> String {
     }
 }
 
-fn bind(
-    asset: &FactorAsset,
+pub(crate) fn bind(
+    asset: &DeclaredAsset,
     declaration: &Value,
     allowed: &BTreeSet<String>,
     overrides: &BTreeMap<String, FactorParameter>,
@@ -687,12 +714,15 @@ fn bind(
         if !overrides.is_empty() {
             return Err(BuildError::InvalidParameters);
         }
+        let DeclaredAsset::Standalone(asset) = asset else {
+            return Err(BuildError::Corrupt);
+        };
         return asset
             .compile_with_allowed_fields(allowed)
             .map(|expr| (expr, json!({})))
             .map_err(|_| BuildError::UnsupportedCertification);
     }
-    let bound = bind_parameterized(asset, allowed, overrides)?;
+    let bound = asset.bound(allowed, overrides)?;
     Ok((bound.expr().clone(), bound.record()["parameters"].clone()))
 }
 

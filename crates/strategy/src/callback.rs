@@ -434,6 +434,8 @@ impl<'a> From<&'a ReadonlyAccountState> for AccountSummary<'a> {
 }
 
 pub struct InstrumentContext<'a> {
+    /// 原生合约回调的相对限价基准。仅从当前已闭合成交柱及绑定市场规则取得。
+    pub limit_basis: Option<crate::limits::LimitBasis<'a>>,
     pub time: DecisionTime<'a>,
     pub instrument: &'a OnlyInstrumentId,
     pub factors: &'a StrategyFactors,

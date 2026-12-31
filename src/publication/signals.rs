@@ -9,46 +9,212 @@ use onlyalpha_json::{Value, json, record_fields};
 use std::{collections::BTreeMap, ops::Range};
 
 pub(super) fn rows(members: &[Member], stats: &Value, range: Range<usize>) -> Result<Vec<Value>> {
+    let mut out = Vec::new();
+    visit(members, stats, range, |row| {
+        out.push(row);
+        Ok(())
+    })?;
+    Ok(out)
+}
+
+// 整窗筛选与联合研究共用相同的事实投影。只留收盘时间和待关联成交，逐行交给调用方。
+pub(super) fn visit(
+    members: &[Member],
+    stats: &Value,
+    range: Range<usize>,
+    mut output: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
     let count = |key: &str| {
         text(&stats[key])?
             .parse::<usize>()
             .map_err(|_| Error::Integrity)
     };
     let bars = count("bar_count")?;
-    ensure(range.start <= range.end && range.end <= bars)?;
-    if range.is_empty() {
-        return Ok(Vec::new());
+    ensure(range.start <= range.end && range.end <= bars && bars > 0)?;
+    let profile = stats.get("profile").map(text).transpose()?;
+    let mut times = Vec::new();
+    pages::visit_closes(
+        content(members, "close_curve")?,
+        profile.is_some(),
+        bars,
+        range.clone(),
+        |at, _| {
+            times.push(at);
+            Ok(())
+        },
+    )?;
+    let mut times = times.into_iter();
+    // 三种模型均为整单。页外和跨日成交也只按订单身份关联。
+    let mut trades = BTreeMap::new();
+    for trade in pages::rows(members, stats, true, 0..count("trade_count")?)? {
+        let id = text(&trade["order_id"])?.to_owned();
+        ensure(trades.insert(id, trade).is_none())?;
     }
-    let mut signals = match stats.get("profile").map(text).transpose()? {
-        Some(profile @ (MINUTE_SPOT_PROFILE | MINUTE_USDM_PROFILE)) => {
-            minute(members, bars, range.clone(), profile == MINUTE_SPOT_PROFILE)?
-        }
-        None => next_open(content(members, "execution_facts")?, bars, range.clone())?,
-        _ => return Err(Error::Integrity),
-    };
-    ensure(signals.len() == range.len())?;
-    let mut orders = BTreeMap::new();
-    for (index, (signal, close)) in signals
-        .iter()
-        .zip(pages::rows(members, stats, false, range)?)
-        .enumerate()
-    {
-        ensure(signal.row["timestamp_ns"] == close["timestamp_ns"])?;
+    let mut orders = std::collections::BTreeSet::new();
+    let mut accept = |mut signal: Signal| {
+        let at = times.next().ok_or(Error::MissingEvidence)?;
+        ensure(text(&signal.row["timestamp_ns"])?.parse::<i64>() == Ok(at))?;
         if !signal.row["order_id"].is_null() {
             let order = text(&signal.row["order_id"])?;
-            ensure(orders.insert(order.to_owned(), index).is_none())?;
-        }
-    }
-    // 现有三种执行模型均为整单，成交可能跨越页尾甚至日界。一次批量打开原件，
-    // 逐项核对订单、成交身份、方向和数量，绝不用相邻的回报时间推断关联。
-    if !orders.is_empty() {
-        for trade in pages::rows(members, stats, true, 0..count("trade_count")?)? {
-            if let Some(&index) = orders.get(text(&trade["order_id"])?) {
-                signals[index].attach(trade)?;
+            ensure(orders.insert(order.to_owned()))?;
+            if let Some(trade) = trades.remove(order) {
+                signal.attach(trade)?;
             }
         }
+        let mut row = signal.finish()?;
+        explain(&mut row)?;
+        output(row)
+    };
+    match profile {
+        Some(profile @ (MINUTE_SPOT_PROFILE | MINUTE_USDM_PROFILE)) => minute(
+            members,
+            bars,
+            range.clone(),
+            profile == MINUTE_SPOT_PROFILE,
+            &mut accept,
+        )?,
+        None => next_open(
+            content(members, "execution_facts")?,
+            bars,
+            range.clone(),
+            &mut accept,
+        )?,
+        _ => return Err(Error::Integrity),
     }
-    signals.into_iter().map(Signal::finish).collect()
+    ensure(times.next().is_none() && (range.len() != bars || trades.is_empty()))
+}
+
+fn explain(row: &mut Value) -> Result<()> {
+    let status = row.get("order_status").ok_or(Error::MissingEvidence)?;
+    let trades = row["trades"].as_array().ok_or(Error::Integrity)?;
+    row["unfilled_reason"] = match (status.as_str(), trades.len()) {
+        (Some("FILLED"), 1) => Value::Null,
+        (None, 0) if status.is_null() && row["action"].is_null() && row["order_id"].is_null() => {
+            row.get("unfilled_reason")
+                .cloned()
+                .unwrap_or_else(|| json!("NO_ORDER"))
+        }
+        (Some("EXPIRED"), 0) => json!("LIMIT_EXPIRED"),
+        (Some("CANCELLED"), 0) if row["order_id"].is_null() => json!("INPUT_EXHAUSTED"),
+        (Some("REJECTED"), 0) if row["order_id"].is_null() => row
+            .get("unfilled_reason")
+            .cloned()
+            .ok_or(Error::MissingEvidence)?,
+        (Some(code @ ("CANCELLED" | "REJECTED" | "FAILED")), 0) => json!(code),
+        _ => return Err(Error::Integrity),
+    };
+    Ok(())
+}
+
+// 触发按一次有方向的信号或明确冲突计数；只有取得订单身份才计入委托分母。
+#[derive(Default)]
+struct Totals {
+    bars: usize,
+    triggered: usize,
+    orders: usize,
+    opens: usize,
+    closes: usize,
+    expired: usize,
+    reasons: BTreeMap<String, usize>,
+}
+
+impl Totals {
+    fn observe(&mut self, row: &Value, filter: &str) -> Result<bool> {
+        self.bars += 1;
+        let filled = row["order_status"] == "FILLED";
+        let triggered = !row["action"].is_null()
+            || matches!(
+                row["unfilled_reason"].as_str(),
+                Some("CALLBACK_OPEN_ORDER_CONFLICT" | "SPOT_LIMIT_RULES")
+            );
+        let unfilled = triggered && !filled;
+        if triggered {
+            self.triggered += 1;
+        }
+        if !row["order_id"].is_null() {
+            self.orders += 1;
+        }
+        if filled {
+            match text(&row["action"])? {
+                "BUY" => self.opens += 1,
+                "SELL" => self.closes += 1,
+                _ => return Err(Error::Integrity),
+            }
+        }
+        if unfilled {
+            if row["order_status"] == "EXPIRED" {
+                self.expired += 1;
+            }
+            *self
+                .reasons
+                .entry(text(&row["unfilled_reason"])?.to_owned())
+                .or_default() += 1;
+        }
+        Ok(match filter {
+            "ALL" => true,
+            "OPEN" => row["action"] == "BUY",
+            "CLOSE" => row["action"] == "SELL",
+            "UNFILLED" => unfilled,
+            "FILLED" => filled,
+            "NO_ORDER" => !triggered,
+            _ => return Err(Error::Integrity),
+        })
+    }
+
+    fn summary(&self) -> Result<Value> {
+        use bigdecimal::{BigDecimal, RoundingMode};
+        let filled = self.opens + self.closes;
+        ensure(filled + self.expired <= self.orders && self.orders <= self.triggered)?;
+        let rate = |n: usize| {
+            (self.orders > 0).then(|| {
+                (BigDecimal::from(n as u64) / BigDecimal::from(self.orders as u64))
+                    .with_scale_round(12, RoundingMode::HalfEven)
+                    .normalized()
+                    .to_plain_string()
+            })
+        };
+        let reasons = self
+            .reasons
+            .iter()
+            .map(|(k, n)| (k, n.to_string()))
+            .collect::<BTreeMap<_, _>>();
+        Ok(
+            json!({"bar_count":self.bars.to_string(),"trigger_count":self.triggered.to_string(),"no_order_count":(self.bars-self.triggered).to_string(),
+            "open_count":self.opens.to_string(),"close_count":self.closes.to_string(),"order_count":self.orders.to_string(),
+            "filled_count":filled.to_string(),"expired_count":self.expired.to_string(),"fill_rate":rate(filled),"expiry_rate":rate(self.expired),
+            "unfilled_reasons":reasons}),
+        )
+    }
+}
+
+pub(super) fn report(
+    members: &[Member],
+    stats: &Value,
+    filter: &str,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let bars = text(&stats["bar_count"])?
+        .parse()
+        .map_err(|_| Error::Integrity)?;
+    let mut items = Vec::new();
+    let mut matched = 0;
+    let mut totals = Totals::default();
+    visit(members, stats, 0..bars, |row| {
+        if totals.observe(&row, filter)? {
+            if matched >= offset && items.len() < limit {
+                items.push(row);
+            }
+            matched += 1;
+        }
+        Ok(())
+    })?;
+    ensure(totals.bars == bars)?;
+    Ok(
+        json!({"run_id":stats["run_id"],"publication_fingerprint":stats["publication_fingerprint"],
+        "attempt_id":stats["attempt_id"],"market":stats["market"],"instrument_id":stats["instrument_id"],
+        "currency":stats["currency"],"total":matched.to_string(),"items":items,"summary":totals.summary()?}),
+    )
 }
 
 struct Signal {
@@ -68,6 +234,7 @@ impl Signal {
             "timestamp_ns": at.to_string(), "factors": factors,
             "reason": text(&decision["reason"])?, "target_quantity": target,
             "action": null, "order_id": null, "order_status": null, "trades": [],
+            "order_quantity":null,"limit_price":null,"wait_ns":null,
         });
         Ok(Self {
             row,
@@ -101,6 +268,12 @@ impl Signal {
                 && trade["side"] == self.row["action"]
                 && decimal(&trade["quantity"])? == quantity,
         )?;
+        let nanos = |v: &Value| text(v)?.parse::<i64>().map_err(|_| Error::Integrity);
+        let wait = nanos(&trade["applied_ns"])?
+            .checked_sub(nanos(&self.row["timestamp_ns"])?)
+            .filter(|n| *n >= 0)
+            .ok_or(Error::Integrity)?;
+        self.row["wait_ns"] = json!(wait.to_string());
         self.row["trades"] = Value::Array(vec![trade]);
         Ok(())
     }
@@ -111,7 +284,13 @@ impl Signal {
     }
 }
 
-fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> Result<Vec<Signal>> {
+fn minute(
+    members: &[Member],
+    bars: usize,
+    range: Range<usize>,
+    spot: bool,
+    mut accept: impl FnMut(Signal) -> Result<()>,
+) -> Result<()> {
     let envelope = fields(content(members, "causal_evidence")?, 5)?;
     let cause = fields(required(&envelope, "body")?, 3)?;
     // 原件已经独立复演。这里仅读取原冻结绑定，不能从待投影行反推别名。
@@ -135,7 +314,7 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
     }
     crate::worker::minute::pages::range(array(&observations)?, bars, range)
         .map_err(|_| Error::Integrity)?
-        .map(|item| {
+        .map(|item| -> Result<Signal> {
             let row = item.map_err(|_| Error::Integrity)?;
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let factors = if let Some(values) = row.get("factors") {
@@ -161,9 +340,37 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
             if intent.is_null() {
                 ensure(order.is_none())?;
                 if !row["decision"]["blocked"].is_null() {
-                    ensure(spot && row["decision"]["blocked"] == "CALLBACK_OPEN_ORDER_CONFLICT")?;
+                    ensure(
+                        spot && matches!(
+                            row["decision"]["blocked"].as_str(),
+                            Some("CALLBACK_OPEN_ORDER_CONFLICT" | "SPOT_LIMIT_RULES")
+                        ),
+                    )?;
                     signal.row["unfilled_reason"] = row["decision"]["blocked"].clone();
                 }
+                return Ok(signal);
+            }
+            if !row["decision"]["blocked"].is_null() {
+                ensure(
+                    order.is_none()
+                        && matches!(
+                            (spot, row["decision"]["blocked"].as_str()),
+                            (_, Some("EXECUTION_RISK_DENIED"))
+                                | (
+                                    false,
+                                    Some(
+                                        "EXECUTION_MARKET_LIMIT_RULES"
+                                            | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+                                    )
+                                )
+                        ),
+                )?;
+                signal.action(&intent["side"], &json!("REJECTED"))?;
+                decimal(&intent["quantity"])?;
+                decimal(&intent["price"])?;
+                signal.row["order_quantity"] = intent["quantity"].clone();
+                signal.row["limit_price"] = intent["price"].clone();
+                signal.row["unfilled_reason"] = row["decision"]["blocked"].clone();
                 return Ok(signal);
             }
             let order = order.ok_or(Error::MissingEvidence)?;
@@ -183,6 +390,8 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
                     && decimal(&intent["price"])? == decimal(&order["price"]["value"])?,
             )?;
             signal.action(&intent["side"], &order["status"])?;
+            signal.row["order_quantity"] = intent["quantity"].clone();
+            signal.row["limit_price"] = intent["price"].clone();
             let id = &order["order_id"]["value"];
             if order["status"] == "FILLED" {
                 signal.fill(id, &order["last_trade_id"]["value"], &intent["quantity"])?;
@@ -192,10 +401,15 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
             }
             Ok(signal)
         })
-        .collect()
+        .try_for_each(|item| accept(item?))
 }
 
-fn next_open(raw: &str, bars: usize, range: Range<usize>) -> Result<Vec<Signal>> {
+fn next_open(
+    raw: &str,
+    bars: usize,
+    range: Range<usize>,
+    mut accept: impl FnMut(Signal) -> Result<()>,
+) -> Result<()> {
     let facts = parse(raw)?;
     let mut axis = array(&facts)?
         .iter()
@@ -203,7 +417,6 @@ fn next_open(raw: &str, bars: usize, range: Range<usize>) -> Result<Vec<Signal>>
     ensure(axis.next().is_some_and(|event| {
         event["family"] == "OPEN" && event["body"]["status"] == "NO_PENDING"
     }))?;
-    let mut rows = Vec::with_capacity(range.len());
     for index in 0..range.end {
         let event = axis.next().ok_or(Error::MissingEvidence)?;
         let next = axis.next().ok_or(Error::MissingEvidence)?;
@@ -215,10 +428,10 @@ fn next_open(raw: &str, bars: usize, range: Range<usize>) -> Result<Vec<Signal>>
                 && next["family"] == if last { "END" } else { "OPEN" },
         )?;
         if index >= range.start {
-            rows.push(next_open_signal(bar, &next["body"], last)?);
+            accept(next_open_signal(bar, &next["body"], last)?)?;
         }
     }
-    Ok(rows)
+    Ok(())
 }
 
 fn next_open_signal(bar: &Value, outcome: &Value, last: bool) -> Result<Signal> {
@@ -261,6 +474,8 @@ fn next_open_signal(bar: &Value, outcome: &Value, last: bool) -> Result<Signal> 
             let result = if last { &outcome["signal"] } else { outcome };
             ensure(result["signal"] == *pending)?;
             row.action(&pending["side"], &result["status"])?;
+            decimal(&pending["quantity"]["value"])?;
+            row.row["order_quantity"] = pending["quantity"]["value"].clone();
             match (last, text(&result["status"])?) {
                 (false, "FILLED") => row.fill(
                     &result["order"],
@@ -339,13 +554,74 @@ mod tests {
         assert_eq!(
             page[2],
             json!({"timestamp_ns":"129","factors":{"fast":"19","slow":"18"},
-            "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[]})
+            "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[],"unfilled_reason":"LIMIT_EXPIRED","limit_price":"18","order_quantity":"1","wait_ns":null})
         );
+        let members = [
+            member("causal_evidence", &envelope),
+            member(
+                "economic_result",
+                &json!({"orders":[{"snapshot":order}],"trades":[]}),
+            ),
+            member("close_curve", &curve),
+        ];
+        let first = report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let second = report(&members, &stats, "UNFILLED", 1, 1).unwrap();
+        assert_eq!(first["total"], "2");
+        assert_eq!(first["items"][0], page[0]);
+        assert_eq!(second["items"][0], page[2]);
+        assert_eq!(second["summary"], first["summary"]);
+        assert_eq!(
+            second["summary"],
+            json!({"bar_count":"129","trigger_count":"2","order_count":"1",
+            "filled_count":"0","open_count":"0","close_count":"0","expired_count":"1",
+            "fill_rate":"0","expiry_rate":"1","no_order_count":"127",
+            "unfilled_reasons":{"CALLBACK_OPEN_ORDER_CONFLICT":"1","LIMIT_EXPIRED":"1"}})
+        );
+        let none = report(&members, &stats, "CLOSE", 0, 1).unwrap();
+        assert_eq!(none["total"], "0");
+        assert_eq!(none["items"], json!([]));
+        assert_eq!(none["summary"], first["summary"]);
         order["request_id"]["value"] = json!("other");
         assert!(read(&order).is_err());
         order["request_id"]["value"] = json!("a");
         order["created_at"]["unix_nanos"] = json!(128);
         assert!(read(&order).is_err());
+    }
+
+    #[test]
+    fn empty_rates_and_order_denominator_distinguish_no_signal_and_rejections() {
+        let mut totals = Totals::default();
+        assert!(totals.summary().unwrap()["fill_rate"].is_null());
+        for status in ["FILLED", "UNKNOWN"] {
+            assert!(explain(&mut json!({"order_status":status,"trades":[]})).is_err());
+        }
+        for (status, reason) in [
+            ("REJECTED", "INSUFFICIENT_FUNDS"),
+            ("CANCELLED", "INPUT_EXHAUSTED"),
+        ] {
+            let mut row = json!({"order_status":status,"order_id":null,"action":"BUY","unfilled_reason":reason,"trades":[]});
+            explain(&mut row).unwrap();
+            assert_eq!(row["unfilled_reason"], reason);
+            assert!(totals.observe(&row, "UNFILLED").unwrap());
+        }
+        assert!(totals.summary().unwrap()["expiry_rate"].is_null());
+        for (side, filter) in [("BUY", "OPEN"), ("SELL", "CLOSE")] {
+            assert!(
+                totals
+                    .observe(
+                        &json!({"order_status":"FILLED","order_id":side,"action":side}),
+                        filter
+                    )
+                    .unwrap()
+            );
+        }
+        assert!(totals.observe(&json!({"order_status":"EXPIRED","order_id":"c","action":"BUY","unfilled_reason":"LIMIT_EXPIRED"}),"OPEN").unwrap());
+        let result = totals.summary().unwrap();
+        assert_eq!(result["fill_rate"], "0.666666666667");
+        assert_eq!(result["expiry_rate"], "0.333333333333");
+        assert_eq!(result["trigger_count"], "5");
+        assert_eq!(result["open_count"], "1");
+        assert_eq!(result["close_count"], "1");
     }
 
     #[test]
@@ -363,7 +639,15 @@ mod tests {
             ),
             member("economic_result", &json!({"orders":[{"snapshot":order}]})),
         ];
-        let read = || minute(&members, 1, 0..1, false).unwrap().pop().unwrap();
+        let read = || {
+            let mut out = None;
+            minute(&members, 1, 0..1, false, |s| {
+                out = Some(s);
+                Ok(())
+            })
+            .unwrap();
+            out.unwrap()
+        };
         assert!(read().finish().is_err());
         let mut fill = json!({"order_id":"o","trade_id":"wrong","side":"BUY","quantity":"1.000","applied_ns":"40"});
         assert!(read().attach(fill.clone()).is_err());
@@ -373,7 +657,7 @@ mod tests {
         assert_eq!(
             signal.finish().unwrap(),
             json!({"timestamp_ns":"1","factors":{"close":"20"},
-            "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill]})
+            "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill],"limit_price":"21","order_quantity":"1","wait_ns":"39"})
         );
     }
 
@@ -389,9 +673,17 @@ mod tests {
             {"family":"OPEN","body":{"status":"NO_PENDING"}},{"family":"BAR","body":bar},
             {"family":"EXECUTION"},{"family":"OPEN","body":{"status":"FILLED","signal":pending,"order":"o","trade":"t"}}
         ]);
-        let read = |facts: &Value| next_open(&compact_text(facts), 2, 0..1);
+        let read = |facts: &Value| {
+            let mut out = Vec::new();
+            next_open(&compact_text(facts), 2, 0..1, |s| {
+                out.push(s);
+                Ok(())
+            })
+            .map(|_| out)
+        };
         let mut row = read(&facts).unwrap().pop().unwrap();
-        let trade = json!({"order_id":"o","trade_id":"t","quantity":"1","side":"BUY"});
+        let trade =
+            json!({"order_id":"o","trade_id":"t","quantity":"1","side":"BUY","applied_ns":"12"});
         row.attach(trade.clone()).unwrap();
         assert!(row.attach(trade).is_err());
         assert_eq!(row.finish().unwrap()["order_id"], "o");

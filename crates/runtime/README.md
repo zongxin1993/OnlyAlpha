@@ -31,6 +31,8 @@
 
 ## 公开接口
 
+[单标的回调](src/trading/callback.rs)的 `on_bar_with_limits` 可将已闭合成交柱的收盘价和价格步长交给原生合约策略。现货由[限价政策](src/trading/backtest/spot.rs)在目标转委托时按相同基点规则定价。相对限价缺少当前收盘数据或违反价格规则时不能发单。
+
 [`Session::restore_minute_spot_prefix`](src/trading/spot_replay.rs) 通过 `SpotRecovery` 接收原券商绑定及其摘要、容量、V2 现货检查点及其摘要，另接收已冻结的分钟行情、终点和执行输入页。连续估值只在券商日志位置不变时共用步骤描述，恢复时按全局行号逐条消费，核对原始行情、执行顺序和最终状态。丢行、换序或摘要不符时拒绝恢复。
 
 [`SingleInstrumentReplay::try_for_window`](src/trading/backtest/inputs.rs) 接受按原顺序逐根解码的冻结柱。读取错误、缺口、数量不符、时序或窗口不符都会拒绝整个输入。回放保留一份类型化行情和因子面板，来源与版本在同一窗口内共享。

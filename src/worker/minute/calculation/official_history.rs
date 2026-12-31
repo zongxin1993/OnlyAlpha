@@ -153,6 +153,120 @@ pub(crate) fn bind_price_signals(request: &mut Value) {
 }
 
 // 第六根才有完整均值，两个市场均从下一根撮合。
+pub(crate) fn bind_relative(request: &mut Value) {
+    relative_signal(request, false)
+}
+
+pub(crate) fn bind_rejected_usdm(request: &mut Value) {
+    relative_signal(request, true)
+}
+
+fn relative_signal(request: &mut Value, reject: bool) {
+    use super::StrategyParameter::{Decimal, Integer};
+    let entry = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_THRESHOLD_ENTRY
+    } else {
+        crate::admission::USDM_THRESHOLD_ENTRY
+    };
+    let expr = onlyalpha_calculation::factor_expr::FactorExpr::compile("Mean($close, 6)").unwrap();
+    let records = json!({"signal":{"expression":expr.canonical(),"revision":sha256_hex(expr.canonical().as_bytes())}});
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [
+            (
+                "open_threshold".into(),
+                Decimal((if reject { "59500" } else { "59100" }).parse().unwrap()),
+            ),
+            ("close_threshold".into(), Decimal("59450".parse().unwrap())),
+            (
+                "signal_direction".into(),
+                Integer(if reject { 1 } else { -1 }),
+            ),
+            (
+                "buy_offset_bps".into(),
+                Integer(if reject { -9600 } else { 20 }),
+            ),
+            ("sell_offset_bps".into(), Integer(-20)),
+        ],
+    );
+}
+
+pub(crate) fn bind_timed_relative(request: &mut Value) {
+    timed_offsets(request, -5000)
+}
+
+pub(crate) fn bind_timed_insufficient(request: &mut Value) {
+    if request["profile"] == super::SPOT {
+        request["model"]["initial_cash"] = json!("120.00000000");
+        timed_offsets(request, 1000)
+    } else {
+        // 信号收盘 45239.4，买入限价 4962762.1。0.002 BTC 单次计费只需
+        // 997.5151821 USDT，按两笔可能成交预留需 1002.4779442，余额 1000。
+        timed_offsets(request, 1_087_000)
+    }
+}
+
+fn timed_offsets(request: &mut Value, buy: i64) {
+    let definition = &mut request["definition"];
+    let params = definition["params"].as_object_mut().unwrap();
+    params.remove("buy_limit");
+    params.remove("sell_limit");
+    params.insert("buy_offset_bps".into(), json!({"integer":buy}));
+    params.insert("sell_offset_bps".into(), json!({"integer":0}));
+    request["model"] = super::run_model(
+        request["profile"].as_str().unwrap(),
+        &request["model"]["source_rules"],
+        &request["definition"],
+        Some(&request["model"]["initial_cash"]),
+        request["start_ns"].as_i64().unwrap(),
+        request["end_ns"].as_i64().unwrap(),
+    )
+    .unwrap();
+}
+
+pub(crate) fn bind_macd(request: &mut Value) {
+    use super::StrategyParameter::{Decimal, Integer};
+    use crate::{
+        factor_build::{PreparedBuild, macd},
+        factor_confirmation::PublishedFactor,
+    };
+    let mut records = json!({});
+    let mut parameters = vec![
+        ("open_threshold".into(), Decimal("-100000".parse().unwrap())),
+        (
+            "close_threshold".into(),
+            Decimal("-200000".parse().unwrap()),
+        ),
+        ("signal_direction".into(), Integer(1)),
+    ];
+    for (file, source) in macd::MEMBERS {
+        let name = file.strip_suffix(".json").unwrap();
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &Default::default(),
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        records[name] = json!({"asset":{"name":name,"source":source,"parameters":{}},
+            "revision":published.revision_fingerprint(),"expression":plan.expression().canonical()});
+        parameters.push((
+            format!("weight_q18_{name}"),
+            Integer(200_000_000_000_000_000),
+        ));
+    }
+    let entry = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_BLEND_ENTRY
+    } else {
+        crate::admission::USDM_BLEND_ENTRY
+    };
+    bind_strategy(request, entry, records, parameters);
+}
+
 pub(crate) fn bind_threshold(request: &mut Value) {
     use super::StrategyParameter::Decimal;
     use crate::admission::{SPOT_THRESHOLD_ENTRY, USDM_THRESHOLD_ENTRY};
@@ -289,6 +403,10 @@ fn bind_strategy(
         );
     }
     params.extend(parameters);
+    if params.contains_key("buy_offset_bps") {
+        params.remove("buy_limit");
+        params.remove("sell_limit");
+    }
     let factors = crate::admission::minute_factors(entry, &records, 4320).unwrap();
     let manifest = super::registry_for_executable(super::executable_fingerprint().unwrap())
         .unwrap()
@@ -347,11 +465,18 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         &callback,
         &factors,
         &model["initial_cash"].as_str().unwrap().parse().unwrap(),
+        model,
     )
     .unwrap();
-    if request["factors"].as_object().unwrap().len() == 2 {
+    if request["definition"]["params"].get("open_at_ns").is_some() {
+        assert_eq!(report["minimum_observations"], json!([1]));
+        assert_eq!(report["complete_rows"], 4320);
+    } else if request["factors"].as_object().unwrap().len() == 2 {
         assert_eq!(report["minimum_observations"], json!([5, 20]));
         assert_eq!(report["complete_rows"], 4301);
+    } else if request["factors"].get("macd_bar").is_some() {
+        assert_eq!(report["minimum_observations"], json!([34, 34, 35, 34, 35]));
+        assert_eq!(report["complete_rows"], 4286);
     } else if request["factors"].get("signal").is_some() {
         assert_eq!(report["minimum_observations"], json!([6]));
         assert_eq!(report["complete_rows"], 4315);

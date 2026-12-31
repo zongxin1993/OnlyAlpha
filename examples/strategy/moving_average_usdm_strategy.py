@@ -12,13 +12,13 @@ class MovingAverageUsdmStrategy(Strategy):
         if fast > slow and ctx.position is None:
             return ctx.contract_limit(
                 side="BUY", position_side="LONG", effect="OPEN", reduce_only=False,
-                quantity=ctx.params["quantity"], price=ctx.params["buy_limit"],
+                quantity=ctx.params["quantity"], price=ctx.limit_price("BUY"),
                 time_in_force="GTC", position_mode="NETTING", reason="average-open",
             )
         if fast < slow and ctx.position is not None:
             return ctx.contract_limit(
                 side="SELL", position_side="LONG", effect="CLOSE", reduce_only=True,
-                quantity=ctx.position.quantity, price=ctx.params["sell_limit"],
+                quantity=ctx.position.quantity, price=ctx.limit_price("SELL"),
                 time_in_force="GTC", position_mode="NETTING", reason="average-close",
             )
         return ctx.hold(reason="average-hold")

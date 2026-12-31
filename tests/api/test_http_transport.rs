@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 75);
+    assert_eq!(paths.len(), 77);
     for (path, item) in paths {
         // 正式入口统一核对下方的权限、请求体和错误响应。
         assert!(path.starts_with("/v1/"));
@@ -100,6 +100,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("/v1/strategies/describe", "describe_strategy", "StrategyTarget", "StrategyRequirements"),
         ("/v1/strategies/preview", "preview_strategy", "StrategyPlan", "StrategyPreview"),
         ("/v1/strategies/drafts", "save_strategy_draft", "SaveStrategyDraft", "StrategySaved"),
+        ("/v1/strategies/from-research", "strategy_from_research", "StrategyFromResearch", "StrategyPlan"),
+        ("/v1/strategies/publications/history", "strategy_revision_history", "StrategyHistoryQuery", "StrategyHistory"),
         ("/v1/strategies/drafts/list", "list_strategy_drafts", "DirectoryQuery", "StrategyDraftDirectory"),
         ("/v1/strategies/drafts/current", "current_strategy_draft", "CurrentStrategyDraft", "StrategyEdit"),
         ("/v1/strategies/publications/copy", "copy_strategy_revision", "InspectStrategy", "StrategyPlan"),
@@ -405,7 +407,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(schema["additionalProperties"], false, "{name}");
         assert_eq!(
             schema["properties"].as_object().unwrap().len(),
-            expected.len() + usize::from(name == "StrategyInspection"),
+            expected.len() + usize::from(matches!(name, "StrategyInspection" | "BacktestSignalsQuery")),
             "{name}"
         );
         assert_eq!(required.len(), expected.len(), "{name}");
@@ -888,21 +890,20 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert_eq!(props["limit"]["maximum"], 128);
         assert_eq!(props["cursor"]["pattern"], "^[1-9][0-9]*[.][0-9a-f]{64}$");
         assert_eq!(props["cursor"]["type"], json!(["string", "null"]));
-        fields(
-            page,
-            &[
-                "run_id",
-                "publication_fingerprint",
-                "attempt_id",
-                "market",
-                "instrument_id",
-                "currency",
-                "total",
-                "offset",
-                "next_cursor",
-                "items",
-            ],
-        );
+        let mut keys = vec![
+            "run_id", "publication_fingerprint", "attempt_id", "market", "instrument_id",
+            "currency", "total", "offset", "next_cursor", "items",
+        ];
+        if page == "BacktestSignals" {
+            keys.push("summary");
+            assert_eq!(props["filter"]["$ref"], "#/components/schemas/SignalFilter");
+            fields("SignalSummary", &[
+                "bar_count", "trigger_count", "no_order_count", "open_count", "close_count",
+                "order_count", "filled_count", "expired_count", "fill_rate", "expiry_rate",
+                "unfilled_reasons",
+            ]);
+        }
+        fields(page, &keys);
         let props = &schemas[page]["properties"];
         assert_eq!(
             props["items"]["items"]["$ref"],
@@ -1219,7 +1220,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ],
     );
     fields(
-        "BacktestSignalRow",&["timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","unfilled_reason","trades"]);
+        "BacktestSignalRow",&["timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
     fields(
         "BacktestSignal",
         &[

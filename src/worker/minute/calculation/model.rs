@@ -160,7 +160,19 @@ pub(crate) fn run_model(
             "MINUTE_MEAN_PARAMETERS",
         )?;
     }
-    let settings = json!({"mean":mean,"weights_q18":weights,"threshold":threshold, "signal_direction":params["signal_direction"]["integer"],
+    let offsets = if params.get("buy_offset_bps").is_some()
+        || params.get("sell_offset_bps").is_some()
+    {
+        let decoded =
+            checked(onlyalpha_strategy::definition::StrategyDefinition::from_record(definition))?;
+        checked(onlyalpha_strategy::limits::CloseOffsets::from_params(
+            decoded.params(),
+        ))?
+        .map(|v| v.basis_points())
+    } else {
+        None
+    };
+    let settings = json!({"offsets_bps":offsets,"mean":mean,"weights_q18":weights,"threshold":threshold, "signal_direction":params["signal_direction"]["integer"],
         "open_threshold":params["open_threshold"]["decimal"],"close_threshold":params["close_threshold"]["decimal"],"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
         "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
         "initial_cash":cash,"source_rules":simulation});
@@ -377,7 +389,7 @@ fn build(
         ] {
             model[k] = params[k].clone();
         }
-        if blend && !params["signal_direction"].is_null() {
+        if (blend || threshold) && !params["signal_direction"].is_null() {
             model["signal_direction"] = params["signal_direction"].clone();
         }
         if threshold || model.get("signal_direction").is_some() {
@@ -388,8 +400,9 @@ fn build(
         if blend {
             model["weights_q18"] = params["weights_q18"].clone();
         }
+        // 正式定时和连续策略都可能挂单至窗口末尾，安装探针不经过这个分支。
+        model["venue_config"]["matching"]["expire_at_ns"] = json!(terminal_at(spot, end_ns));
         if continuous {
-            model["venue_config"]["matching"]["expire_at_ns"] = json!(terminal_at(spot, end_ns));
             let fields = model.as_object_mut().ok_or("MINUTE_MODEL")?;
             fields.remove("open_at_ns");
             fields.remove("close_at_ns");
@@ -400,6 +413,14 @@ fn build(
             *spec.quantity_precision(),
         ))?;
         require(checked(spec.validates_quantity(&qty))?, "MINUTE_QUANTITY")?;
+        if !params["offsets_bps"].is_null() {
+            let fields = model.as_object_mut().ok_or("MINUTE_MODEL")?;
+            fields.remove("buy_limit");
+            fields.remove("sell_limit");
+            model["offsets_bps"] = params["offsets_bps"].clone();
+            // 在每次回调的时点按实际限价核对规则和名义金额。
+            return Ok(model);
+        }
         for (name, at) in [("buy_limit", "open_at_ns"), ("sell_limit", "close_at_ns")] {
             let price = checked(onlyalpha_domain::value::OnlyPrice::new(
                 checked(super::text(params, name)?.parse())?,

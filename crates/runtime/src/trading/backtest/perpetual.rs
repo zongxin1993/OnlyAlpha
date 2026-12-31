@@ -18,6 +18,7 @@ use crate::{
 use onlyalpha_broker::{CommandState, Scope};
 use onlyalpha_broker_virtual::CompletedMemoryVenue;
 use onlyalpha_domain::{
+    base::OnlyDomainModel,
     calendar::OnlyTradingCalendar,
     execution::OnlyCancelOrderRequest,
     identifiers::OnlyInstrumentId,
@@ -224,6 +225,7 @@ pub(super) struct VerifiedPerpetualStrategy(());
 
 /// Strategy instance produced by the finite backtest constructor.
 struct PerpetualStrategy<'a> {
+    tick: Option<onlyalpha_domain::numeric::OnlyDecimal>,
     callback: InstrumentCallback<'a>,
     replay: &'a dyn MinuteReplay,
     bars: Option<SharedMinuteCursor<'a>>,
@@ -270,9 +272,26 @@ impl StrategyPort for PerpetualStrategy<'_> {
             calendar_version: &self.callback.definition().input().calendar_version,
         };
         let orders = open_orders()?;
+        let close = if self.tick.is_some() {
+            let index = observed - 1;
+            Some(match &self.bars {
+                Some(bars) => bars.with_row(index, |row| Ok(row.bar().close().value().clone()))?,
+                None => self.replay.flat()?.inputs().records()[index]
+                    .bar()
+                    .close()
+                    .value()
+                    .clone(),
+            })
+        } else {
+            None
+        };
+        let basis = close
+            .as_ref()
+            .zip(self.tick.as_ref())
+            .map(|(close, tick)| onlyalpha_strategy::limits::LimitBasis { close, tick });
         let decision = self
             .callback
-            .on_bar(time, instrument, &factors, account, &orders)?;
+            .on_bar_with_limits(time, instrument, &factors, account, &orders, basis)?;
         if decision.quantity().is_some() {
             return Err(err("PERPETUAL_EXPLICIT_INTENT_REQUIRED"));
         }
@@ -396,7 +415,7 @@ impl OnlyAlphaRuntime {
                     request.terminal_at,
                     expected,
                 )?;
-                let observer_bars = observe.map(|_| bars.clone());
+                let observer_bars = Some(bars.clone());
                 (
                     FrozenReplay {
                         panel: ReplayPanel::Minute {
@@ -429,6 +448,19 @@ impl OnlyAlphaRuntime {
             request.configuration,
             factors,
             PerpetualStrategy {
+                tick: if definition.params().contains_key("buy_offset_bps") {
+                    Some(
+                        super::boundary(
+                            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                                &terms["limit_rules"],
+                            ),
+                        )?
+                        .price_tick()
+                        .clone(),
+                    )
+                } else {
+                    None
+                },
                 callback,
                 replay: request.replay,
                 bars: observer_bars,
