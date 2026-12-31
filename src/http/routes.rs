@@ -379,6 +379,20 @@ post!(
     "inspect_factor"
 );
 post!(
+    request_factor_build,
+    "/v1/factors/builds",
+    FactorBuildRequest,
+    FactorBuildStatus,
+    "request_factor_build"
+);
+post!(
+    factor_build_status,
+    "/v1/factors/builds/lookup",
+    FactorBuildLookup,
+    FactorBuildStatus,
+    "factor_build_status"
+);
+post!(
     validate_factor,
     "/v1/factors/validate",
     Factor,
@@ -686,6 +700,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(compare_strategy_research))
         .routes(routes!(compare_strategy_blend))
         .routes(routes!(validate_factor))
+        .routes(routes!(request_factor_build))
+        .routes(routes!(factor_build_status))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))
         .routes(routes!(issue_novelty))

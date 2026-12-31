@@ -17,6 +17,7 @@ async fn endpoint() -> Endpoint {
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(OPERATE.as_bytes()),"mcp":true},
         {"subject":"writer","access":"operate","token_sha256":sha256_hex(HTTP.as_bytes())},
         {"subject":"reader","access":"factor_proposer","token_sha256":sha256_hex(PROPOSER.as_bytes()),"mcp":true},
+        {"subject":"reader","access":"factor_build","token_sha256":sha256_hex(super::tests::BUILD.as_bytes()),"mcp":true},
     ]);
     let socket = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let host = Endpoint::listen(
@@ -104,6 +105,46 @@ async fn check_runtime_discovery(host: &mut Endpoint, read: &Agent) {
         );
         assert_eq!(answer, expected);
     }
+}
+
+async fn check_build_tools(host: &mut Endpoint, read: &Agent, write: &Agent) {
+    use super::tests::{BUILD, build_example, reply_once};
+    let requester = Agent::connect(host.address, BUILD).await;
+    let tools = requester.0.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), 2);
+    for (name, lookup) in [
+        ("factor_build_status", true),
+        ("request_factor_build", false),
+    ] {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        assert_eq!(
+            tool.annotations.as_ref().unwrap().read_only_hint,
+            Some(lookup)
+        );
+        let (wire, record, reply) = build_example(lookup);
+        for caller in [read, write] {
+            assert_eq!(
+                caller.result(name, &wire, true).await,
+                json!({"code":"DENIED"})
+            );
+        }
+        let mut bad = wire.clone();
+        bad["factor"]["parameters"]["period"]["integer"] = json!("05");
+        assert_eq!(
+            requester.result(name, &bad, true).await,
+            json!({"code":"INVALID"})
+        );
+        assert!(host.calls.is_empty());
+        let (out, ()) = tokio::join!(
+            requester.result(name, &wire, false),
+            reply_once(host, name, false, &record, &reply)
+        );
+        assert_eq!(out, reply);
+    }
+    assert_eq!(
+        requester.result("admit_research", &json!({}), true).await,
+        json!({"code":"DENIED"})
+    );
 }
 
 async fn check_proposal_tools(host: &mut Endpoint, read: &Agent, write: &Agent) {
@@ -414,6 +455,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     );
     let write = Agent::connect(host.address, OPERATE).await;
     check_proposal_tools(&mut host, &read, &write).await;
+    check_build_tools(&mut host, &read, &write).await;
     let (answer, ()) = tokio::join!(
         write.result(bars, &last, false),
         reply_once(&mut host, bars, true, &last, &last_page)

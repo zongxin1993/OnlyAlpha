@@ -2,6 +2,8 @@
 
 ## 当前 Backend
 
+通过[构建申请与状态查询](cli.md#申请构建与查回证书)使用专用的构建申请凭据。服务重开本人原发布，复用下述构建器和独立的 READY 复核。发布、参数预检和状态查询均不触发构建。
+
 先用[只读参数预检](cli.md#预检因子参数)按本人已发布的精确版本核对参数类型、默认值、范围和预热需求。预检与构建共用声明绑定和图身份。变更公式或声明须按[因子发布流程](private-factor-authoring.md)显式指定父修订，既有作业和历史程序继续引用原版本。同一版本使用不同参数时，分别核对有效参数指纹及其 READY 证书。
 
 `POST /v1/factors/inspect` 与 MCP `inspect_factor` 返回 `certification_supported`，表示当前构建器是否有覆盖该版本和有效参数的独立数值用例。预检只做[用例选择](../src/factor_build/certification.rs)，不展开测试序列、不运行认证，也不读取或写入 READY。以 SMA 为例，`period=1` 符合参数声明，但缺少认证用例，返回 `false`。`period=5` 返回 `true`，仍须单独核对 READY 证书。超出声明范围的参数按原规则报错。

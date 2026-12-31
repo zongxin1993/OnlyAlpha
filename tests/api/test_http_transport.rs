@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 60);
+    assert_eq!(paths.len(), 62);
     for (path, item) in paths {
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
@@ -96,6 +96,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert!(paths.contains_key(path), "{path}");
     }
     for (path, operation, input, output) in [
+        ("/v1/factors/builds", "request_factor_build", "FactorBuildRequest", "FactorBuildStatus"),
+        ("/v1/factors/builds/lookup", "factor_build_status", "FactorBuildLookup", "FactorBuildStatus"),
         (
             "/v1/market-data/bars",
             "read_market_bars",

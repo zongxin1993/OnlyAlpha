@@ -5,8 +5,10 @@ use std::{collections::BTreeMap, env, path::PathBuf, sync::Arc};
 use onlyalpha_json::{Value, json};
 
 use crate::{
-    factor_build::{BuildError, FactorBuildService, FactorParameter},
-    factor_confirmation::{FactorConfirmationError, FactorConfirmationService},
+    factor_build::{
+        BuildError, BuildState, FactorBuildService, FactorParameter, ReadyFactorBinding,
+    },
+    factor_confirmation::{FactorConfirmationError, FactorConfirmationService, PublishedFactor},
     research_novelty::{Decision, NoveltyAuthority},
     runtime_generation::{RuntimeGenerations, diagnostic},
     storage::{AuthoritySession, ControlWriter, PostgresSettings},
@@ -618,7 +620,10 @@ impl AdmissionOperator {
         Ok(observation_response(result))
     }
 
-    async fn factor(&self, body: &Value, build: bool) -> Result<Value, Value> {
+    async fn published_factor(
+        &self,
+        body: &Value,
+    ) -> Result<(PublishedFactor, BTreeMap<String, FactorParameter>), Value> {
         exact_fields(
             body,
             &[
@@ -643,6 +648,11 @@ impl AdmissionOperator {
             .observe_publication(&self.subject, &publication, &confirmed)
             .await
             .map_err(factor_confirmation_error)?;
+        Ok((published, parameters))
+    }
+
+    async fn factor(&self, body: &Value, build: bool) -> Result<Value, Value> {
+        let (published, parameters) = self.published_factor(body).await?;
         let service = FactorBuildService::from_env().map_err(build_error)?;
         let ready = if build {
             service.build(&self.subject, &published, &parameters).await
@@ -650,20 +660,144 @@ impl AdmissionOperator {
             service.ready(&self.subject, &published, &parameters).await
         }
         .map_err(build_error)?;
-        Ok(json!({
-            "factor_id": ready.factor_id(),
-            "factor_revision_fingerprint": ready.revision_fingerprint(),
-            "source_sha256": ready.source_sha256(),
-            "expression_sha256": ready.expression_sha256(),
-            "program_fingerprint": ready.program_fingerprint(),
-            "parameters_fingerprint": ready.parameters_fingerprint(),
-            "certificate_fingerprint": ready.certificate_fingerprint(),
-            "proof_fingerprint": ready.proof_fingerprint(),
-            "requested_parameters_fingerprint": ready.requested_parameters_fingerprint(),
-            "builder_artifact_fingerprint": ready.builder_artifact(),
-            "interface_fingerprint": ready.interface_fingerprint(),
-        }))
+        Ok(certificate(&ready))
     }
+
+    pub(super) async fn product_build(&self, body: &Value, submit: bool) -> Result<Value, Value> {
+        if !self.subject.requires_source_check() {
+            return Err(admission_error(AdmissionError::Denied));
+        }
+        exact_fields(
+            body,
+            &[
+                "factor",
+                "factor_revision_fingerprint",
+                "builder_artifact_fingerprint",
+            ],
+        )
+        .map_err(admission_error)?;
+        let (published, parameters) = self.published_factor(&body["factor"]).await?;
+        let artifact = crate::factor_build::executable_fingerprint().map_err(build_error)?;
+        check_build_target(body, submit, published.revision_fingerprint(), artifact)
+            .map_err(admission_error)?;
+        let service = FactorBuildService::from_env().map_err(build_error)?;
+        if submit {
+            self.write_ready.map_err(admission_error)?;
+            diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                .map_err(|error| admission_error(error.into()))?;
+            match service.build(&self.subject, &published, &parameters).await {
+                Ok(ready) => return Ok(build_report(BuildState::Ready, &ready)),
+                // 只有独立读连接核对到已提交的失败原件后才交付 FAILED。
+                Err(BuildError::CertificationFailed) => {}
+                Err(error) => return Err(build_error(error)),
+            }
+        }
+        let (state, plan) = service
+            .observe(&self.subject, &published, &parameters)
+            .await
+            .map_err(build_error)?;
+        if submit && state != BuildState::Failed {
+            return Err(build_error(BuildError::Corrupt));
+        }
+        Ok(build_report(state, plan.binding()))
+    }
+}
+
+fn check_build_target(
+    body: &Value,
+    submit: bool,
+    revision: &str,
+    artifact: &str,
+) -> Result<(), AdmissionError> {
+    let requested = &body["builder_artifact_fingerprint"];
+    if body["factor_revision_fingerprint"] != revision
+        || ((submit || !requested.is_null()) && requested != artifact)
+    {
+        return Err(AdmissionError::Conflict);
+    }
+    Ok(())
+}
+
+fn build_report(state: BuildState, binding: &ReadyFactorBinding) -> Value {
+    let phase = match state {
+        BuildState::NotObserved => "NOT_OBSERVED",
+        BuildState::Building => "BUILDING",
+        BuildState::Failed => "FAILED",
+        BuildState::Ready => "READY",
+    };
+    json!({
+        "state":phase, "factor_revision_fingerprint":binding.revision_fingerprint(),
+        "builder_artifact_fingerprint":binding.builder_artifact(),
+        "requested_parameters_fingerprint":binding.requested_parameters_fingerprint(),
+        "parameters_fingerprint":binding.parameters_fingerprint(),
+        "failure_code":(state == BuildState::Failed).then_some("FACTOR_CERTIFICATION_FAILED"),
+        "certificate":(state == BuildState::Ready).then(|| certificate(binding))
+    })
+}
+
+#[test]
+fn factor_build_pins_original_input_and_only_releases_ready_evidence() {
+    use crate::factor_build::PreparedBuild;
+    let source = include_str!("../../examples/tb-lib/indicator/sma.json");
+    let published = PublishedFactor::test_publication("sma", source);
+    let revision = published.revision_fingerprint();
+    let artifact = "a".repeat(64);
+    let mut body =
+        json!({"factor_revision_fingerprint":revision, "builder_artifact_fingerprint":null});
+    assert!(check_build_target(&body, false, revision, &artifact).is_ok());
+    assert!(check_build_target(&body, true, revision, &artifact).is_err());
+    body["builder_artifact_fingerprint"] = json!(&artifact);
+    for submit in [true, false] {
+        assert!(check_build_target(&body, submit, revision, &artifact).is_ok());
+        assert!(check_build_target(&body, submit, revision, &"b".repeat(64)).is_err());
+        assert!(check_build_target(&body, submit, &"c".repeat(64), &artifact).is_err());
+    }
+    let plan = |n| {
+        PreparedBuild::new(
+            &artifact,
+            &published,
+            source,
+            &BTreeMap::from([("period".into(), FactorParameter::Integer(n))]),
+        )
+        .unwrap()
+    };
+    let fast = plan(5);
+    fast.certify().unwrap();
+    for phase in [
+        BuildState::NotObserved,
+        BuildState::Building,
+        BuildState::Failed,
+    ] {
+        let report = build_report(phase, fast.binding());
+        assert!(report["certificate"].is_null());
+        assert_eq!(
+            report["failure_code"].is_string(),
+            phase == BuildState::Failed
+        );
+    }
+    let ready = build_report(BuildState::Ready, fast.binding());
+    assert_eq!(ready["certificate"], certificate(fast.binding()));
+    assert_eq!(ready, build_report(BuildState::Ready, plan(5).binding()));
+    assert_ne!(
+        ready["requested_parameters_fingerprint"],
+        build_report(BuildState::Ready, plan(20).binding())["requested_parameters_fingerprint"]
+    );
+}
+
+fn certificate(ready: &ReadyFactorBinding) -> Value {
+    json!({
+        "factor_id": ready.factor_id(),
+        "factor_revision_fingerprint": ready.revision_fingerprint(),
+        "source_sha256": ready.source_sha256(),
+        "expression_sha256": ready.expression_sha256(),
+        "program_fingerprint": ready.program_fingerprint(),
+        "parameters_fingerprint": ready.parameters_fingerprint(),
+        "certificate_fingerprint": ready.certificate_fingerprint(),
+        "proof_fingerprint": ready.proof_fingerprint(),
+        "requested_parameters_fingerprint": ready.requested_parameters_fingerprint(),
+        "builder_artifact_fingerprint": ready.builder_artifact(),
+        "interface_fingerprint": ready.interface_fingerprint(),
+    })
 }
 
 fn observation_response(result: AdmissionObservation) -> Value {

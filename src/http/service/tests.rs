@@ -1060,6 +1060,7 @@ fn check_report_responses() {
 }
 
 const OWNER: &str = "factor-owner-only-protocol-test-credential";
+pub(super) const BUILD: &str = "factor-build-only-protocol-test-credential";
 const GRANT: &str = "a9620224-3fb2-4f83-9f4c-8f6f3ed2995e";
 
 fn proposer_token() -> String {
@@ -1071,8 +1072,34 @@ fn factor_config() -> Value {
     entries.as_array_mut().unwrap().extend([
         json!({"subject":"owner", "access":"factor_owner", "token_sha256":sha256_hex(OWNER.as_bytes())}),
         json!({"subject":"assistant", "access":"factor_proposer", "token_sha256":sha256_hex(proposer_token().as_bytes())}),
+        json!({"subject":"reader", "access":"factor_build", "token_sha256":sha256_hex(BUILD.as_bytes())}),
     ]);
     entries
+}
+
+// 模拟构建服务的交付状态。受控协议样本不代表已有真实构建记录。
+pub(super) fn build_example(lookup: bool) -> (Value, Value, Value) {
+    let mut wire = json!({
+        "factor":{"factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,
+            "parameters":{"period":{"integer":"5"}}},
+        "factor_revision_fingerprint":"a".repeat(64),
+        "builder_artifact_fingerprint":"b".repeat(64)
+    });
+    if lookup {
+        wire["builder_artifact_fingerprint"] = Value::Null;
+    }
+    let mut record = wire.clone();
+    record["factor"]["parameters"] = json!({"period":5});
+    let status = json!({
+        "factor_revision_fingerprint":wire["factor_revision_fingerprint"],
+        "builder_artifact_fingerprint":"b".repeat(64),
+        "requested_parameters_fingerprint":"c".repeat(64),
+        "parameters_fingerprint":"d".repeat(64),
+        "state":if lookup { "NOT_OBSERVED" } else { "FAILED" },
+        "certificate":null,
+        "failure_code":(!lookup).then_some("FACTOR_CERTIFICATION_FAILED"),
+    });
+    (wire, record, status)
 }
 
 // 模拟正式应用层的原命令和回执，仅校验传输、授权及公开字段。
@@ -1215,6 +1242,7 @@ fn check_factor_roles() {
         (2, "mcp", json!(true)),
         (2, "research_sources", json!(["a".repeat(64)])),
         (3, "research_sources", json!(["a".repeat(64)])),
+        (4, "research_sources", json!(["a".repeat(64)])),
     ] {
         let mut config = factor_config();
         config[index][key] = value;
@@ -1232,6 +1260,21 @@ fn check_factor_roles() {
     let agent = original.authorize(&proposer).unwrap();
     let reader = original.authorize(READ).unwrap();
     let writer = original.authorize(WRITE).unwrap();
+    let requester = original.authorize(BUILD).unwrap();
+    for (op, action) in [
+        ("factor_build_status", Operation::Observe),
+        ("request_factor_build", Operation::Update),
+    ] {
+        assert_eq!(requester.check(op).unwrap(), action);
+        for other in [&reader, &writer, &agent, &owner] {
+            assert!(other.check(op).is_err());
+        }
+        assert!(Operation::parse(op, true).is_err());
+    }
+    for lookup in [false, true] {
+        let (_, _, reply) = build_example(lookup);
+        check::<FactorBuildStatus>(reply);
+    }
     for denied in [
         "build_factor",
         "prepare_research",
@@ -1240,8 +1283,10 @@ fn check_factor_roles() {
         "read_market_bars",
     ] {
         assert!(owner.check(denied).is_err() && agent.check(denied).is_err());
+        assert!(requester.check(denied).is_err());
     }
     for (_, op, _, reply) in factor_examples() {
+        assert!(requester.check(op).is_err());
         assert!(
             reader.check(op).is_err() && writer.check(op).is_err(),
             "{op}"
@@ -1679,6 +1724,19 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
             .header("content-type", "application/json")
             .body(body.to_string())
     };
+    let (wire, _, _) = build_example(false);
+    for other in [READ, WRITE, OWNER, &proposer_token()] {
+        reject(send("factors/builds", other, &wire), 403, "DENIED").await;
+    }
+    for (key, value) in [
+        ("builder_artifact_fingerprint", Value::Null),
+        ("factor_revision_fingerprint", json!("F".repeat(64))),
+        ("subject", json!("owner")),
+    ] {
+        let mut bad = wire.clone();
+        bad[key] = value;
+        reject(send("factors/builds", BUILD, &bad), 400, "INVALID").await;
+    }
     let runtime = json!({"purpose":"RESEARCH"});
     let identity = json!({"runtime_generation_fingerprint":"d".repeat(64),
         "release_manifest_fingerprint":null});
@@ -1817,6 +1875,18 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         ),
         (path, op, WRITE, (save.clone(), save, reply)),
         ("factors/inspect", "inspect_factor", READ, inspection),
+        (
+            "factors/builds",
+            "request_factor_build",
+            BUILD,
+            build_example(false),
+        ),
+        (
+            "factors/builds/lookup",
+            "factor_build_status",
+            BUILD,
+            build_example(true),
+        ),
         ("research/preparations", "prepare_research", WRITE, research),
     ]
     .into_iter()

@@ -2,6 +2,15 @@
 
 mod certification;
 
+/// 构建请求的已提交状态。未观察到记录时，仍可能有未提交的构建事务。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BuildState {
+    NotObserved,
+    Building,
+    Ready,
+    Failed,
+}
+
 pub(crate) fn is_close_mean(expr: &FactorExpr) -> bool {
     let n = expr.minimum_observations();
     n >= 2
@@ -191,6 +200,19 @@ impl FactorBuildService {
         factor.verify_original(&self.settings, subject).await?;
         build_factor(&self.settings, self.artifact, factor, overrides).await?;
         self.ready(subject, factor, overrides).await
+    }
+
+    /// 按发布原件和当前工件独立查回请求。读取不触发构建，未就绪时不交付证书。
+    pub(crate) async fn observe(
+        &self,
+        subject: &AuthenticatedSubject,
+        factor: &PublishedFactor,
+        overrides: &BTreeMap<String, FactorParameter>,
+    ) -> Result<(BuildState, PreparedBuild), BuildError> {
+        factor.verify_original(&self.settings, subject).await?;
+        let planned = PreparedBuild::new(self.artifact, factor, factor.source_text(), overrides)?;
+        let state = crate::storage::read_build_state(&self.settings, &planned).await?;
+        Ok((state, planned))
     }
 
     /// Read the original READY facts for exactly this published factor and request.

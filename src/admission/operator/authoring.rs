@@ -15,11 +15,14 @@ use crate::{
 pub(crate) enum Actor<'a> {
     Owner,
     Proposer(&'a ProposalKey),
+    BuildRequester,
 }
 
 impl Actor<'_> {
     pub(crate) fn check(self, op: &str) -> Result<Operation, AdmissionError> {
         match (self, op) {
+            (Self::BuildRequester, "request_factor_build") => Ok(Operation::Update),
+            (Self::BuildRequester, "factor_build_status") => Ok(Operation::Observe),
             (
                 Self::Owner,
                 "grant_factor_proposals"

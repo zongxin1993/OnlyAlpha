@@ -17,7 +17,7 @@ pub(crate) use postgres::admission::{
     read_research_preparation_by_id, research_run_id, stamp,
 };
 pub(crate) use postgres::factor_build::{
-    build_factor, read_ready_factor, read_ready_factors, research_parameters,
+    build_factor, read_build_state, read_ready_factor, read_ready_factors, research_parameters,
 };
 pub(crate) use postgres::{AuthoritySession, AuthorityTransaction, StorageError};
 pub(crate) use postgres::{ControlWriter, WriteTurn};

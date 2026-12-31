@@ -1623,6 +1623,15 @@
         ],
         "type": "object"
       },
+      "BuildPhase": {
+        "enum": [
+          "NOT_OBSERVED",
+          "BUILDING",
+          "READY",
+          "FAILED"
+        ],
+        "type": "string"
+      },
       "Cancel": {
         "additionalProperties": false,
         "properties": {
@@ -1916,6 +1925,97 @@
           "factor_confirmation_command_id",
           "factor_publication_command_id",
           "parameters"
+        ],
+        "type": "object"
+      },
+      "FactorBuildLookup": {
+        "additionalProperties": false,
+        "properties": {
+          "builder_artifact_fingerprint": {
+            "description": "首次发现传 null，查回原操作时传原工件指纹。",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "factor": {
+            "$ref": "#/components/schemas/Factor"
+          },
+          "factor_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "builder_artifact_fingerprint",
+          "factor",
+          "factor_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "FactorBuildRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "builder_artifact_fingerprint": {
+            "description": "从构建查询取得的工件指纹，升级后不得沿用原请求在新环境发起构建。",
+            "type": "string"
+          },
+          "factor": {
+            "$ref": "#/components/schemas/Factor"
+          },
+          "factor_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "builder_artifact_fingerprint",
+          "factor",
+          "factor_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "FactorBuildStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "builder_artifact_fingerprint": {
+            "type": "string"
+          },
+          "certificate": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Certificate"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "factor_revision_fingerprint": {
+            "type": "string"
+          },
+          "failure_code": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "parameters_fingerprint": {
+            "type": "string"
+          },
+          "requested_parameters_fingerprint": {
+            "type": "string"
+          },
+          "state": {
+            "$ref": "#/components/schemas/BuildPhase"
+          }
+        },
+        "required": [
+          "builder_artifact_fingerprint",
+          "certificate",
+          "factor_revision_fingerprint",
+          "failure_code",
+          "parameters_fingerprint",
+          "requested_parameters_fingerprint",
+          "state"
         ],
         "type": "object"
       },
@@ -7758,6 +7858,248 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StrategyDirectory"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/factors/builds": {
+      "post": {
+        "operationId": "request_factor_build",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactorBuildRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactorBuildStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/factors/builds/lookup": {
+      "post": {
+        "operationId": "factor_build_status",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/FactorBuildLookup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FactorBuildStatus"
                 }
               }
             }

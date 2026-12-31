@@ -63,6 +63,27 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 
 从因子目录选定版本后，向 `POST /v1/factors/inspect` 或 MCP 的 `inspect_factor` 传入该项的 `factor_id`、`factor_revision_fingerprint` 及 `parameters`。例如 SMA 的 5 周期覆盖值为 `{"period":{"integer":"5"}}`，使用全部默认值则传 `{}`。按返回的参数声明、有效值、图指纹和预热行数核对研究意图。首版的 `parent_revision_fingerprint` 为 null。`certification_supported` 表示当前构建器是否有覆盖该绑定的认证用例。为 false 时应联系构建方核对支持范围。为 true 时仍要用 `validate_factor` 查证该版本和参数是否已有 READY 证书。研究准备时仍需提供原确认与发布命令 ID、相同的参数覆盖以及完整的[行情和抽样计划](research-factor-input-preparation.md#连续多段研究)。
 
+### 申请构建与查回证书
+
+由部署方给因子所属主体单独配置 `access=factor_build` 凭据，`research_sources` 留空。启用 MCP 时这份凭据只能调用 `factor_build_status` 和 `request_factor_build`。普通读写、所有者和提案服务凭据均不能代为申请构建。
+
+1. 从本人因子目录和参数预检结果取得修订、原确认命令及原发布命令。用构建凭据向 `POST /v1/factors/builds/lookup` 或 MCP `factor_build_status` 发送以下结构。示例中的 UUID 和指纹需替换为同一份发布的实际值。
+
+```json
+{
+  "factor": {
+    "factor_confirmation_command_id": "cba193dd-caf1-4132-b358-fe19a36c659a",
+    "factor_publication_command_id": "27571d59-290f-41c1-ad0f-f9944b553e21",
+    "parameters": {"period": {"integer": "5"}}
+  },
+  "factor_revision_fingerprint": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "builder_artifact_fingerprint": null
+}
+```
+
+2. 首次查询用 null 发现当前构建工件。已有 READY 时复用证书。需要构建时，将返回的 `builder_artifact_fingerprint` 原样填回正文，显式调用 `POST /v1/factors/builds` 或 MCP `request_factor_build`。每份参数覆盖单独申请。
+3. 失联后用保留工件指纹的完整原请求查回。不要自动重发，也不要改用 null 查另一套环境。状态解释和失败处理见[构建申请](architecture/product-transport-contracts.md#因子构建申请)。准备研究仍按原发布和相同参数独立核对 READY。
+
 ### 查看研究分层与多因子相关性
 
 1. 通过 `research_run` 查到本人已完成的研究，保留 `run_id` 和 `publication_fingerprint`。将这两个字段直接传给 `POST /v1/research/analysis` 或 MCP `research_analysis`。先读开发段确定的四个边界，再核对样本外各档有效收益样本数、最高与最低档的收益差，以及相邻分钟的自相关和跨档比例。

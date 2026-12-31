@@ -404,6 +404,35 @@ record!(Factor {
     factor_confirmation_command_id:String, factor_publication_command_id:String,
     parameters:BTreeMap<String, Parameter>,
 });
+record!(FactorBuildRequest {
+    factor: Factor,
+    factor_revision_fingerprint: String,
+    /// 从构建查询取得的工件指纹，升级后不得沿用原请求在新环境发起构建。
+    builder_artifact_fingerprint: String,
+});
+record!(FactorBuildLookup {
+    factor: Factor,
+    factor_revision_fingerprint: String,
+    /// 首次发现传 null，查回原操作时传原工件指纹。
+    builder_artifact_fingerprint: Option<String>,
+});
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum BuildPhase {
+    NotObserved,
+    Building,
+    Ready,
+    Failed,
+}
+record!(FactorBuildStatus {
+    state: BuildPhase,
+    factor_revision_fingerprint: String,
+    builder_artifact_fingerprint: String,
+    requested_parameters_fingerprint: String,
+    parameters_fingerprint: String,
+    failure_code: Option<String>,
+    certificate: Option<Certificate>,
+});
 record!(InspectFactor {
     factor_id:String, factor_revision_fingerprint:String, parameters:BTreeMap<String,Parameter>,
 });
@@ -1286,6 +1315,27 @@ impl Input for Factor {
             "factor_publication_command_id":self.factor_publication_command_id,
             "parameters":parameters(self.parameters)?}),
         )
+    }
+}
+impl Input for FactorBuildRequest {
+    fn record(self) -> Result<Value, Fault> {
+        FactorBuildLookup {
+            factor: self.factor,
+            factor_revision_fingerprint: self.factor_revision_fingerprint,
+            builder_artifact_fingerprint: Some(self.builder_artifact_fingerprint),
+        }
+        .record()
+    }
+}
+impl Input for FactorBuildLookup {
+    fn record(self) -> Result<Value, Fault> {
+        validate_pin(&self.factor_revision_fingerprint)?;
+        if let Some(artifact) = &self.builder_artifact_fingerprint {
+            validate_pin(artifact)?;
+        }
+        Ok(json!({"factor":self.factor.record()?,
+            "factor_revision_fingerprint":self.factor_revision_fingerprint,
+            "builder_artifact_fingerprint":self.builder_artifact_fingerprint}))
     }
 }
 impl Input for InspectFactor {

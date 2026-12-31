@@ -159,6 +159,14 @@ impl Application {
         op: &str,
         body: &Value,
     ) -> ResultBody {
+        if let super::authoring::Actor::BuildRequester = actor {
+            let action = actor.check(op).map_err(admission_error)?;
+            return self
+                .operator
+                .product_build(body, action == Operation::Update)
+                .await
+                .map(|value| (value, None));
+        }
         self.operator
             .author(actor, op, body)
             .await

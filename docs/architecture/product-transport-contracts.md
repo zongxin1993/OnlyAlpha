@@ -55,6 +55,21 @@ HTTP 和 WS 的 Web 客户端均由 Orval 从正式输入生成 TypeScript 类�
 
 每次写入使用独立的 `command_id`。响应丢失时按原命令查回，拒绝或缺证不能推断写入失败。确认和发布是两次人工决定，均不构建、执行研究或授予交易资格。基线和续版规则见[私有因子](../private-factor-authoring.md#在已发布因子上继续修订)。
 
+### 因子构建申请
+
+[构建申请和查询](../cli.md#申请构建与查回证书)只接受独立的 `factor_build` 凭据。HTTP 与 MCP 复用同一应用操作，均按当前主体重开原确认与发布。凭据不能发布、签发证书、提交作业或取得行情权限。只有独立 Builder 可以写入原[构建请求](../../database/postgres/migrations/0079_factor_build_requests.sql)。查询只读，申请在本次调用中执行，认证结果由独立读连接复核。
+
+以原修订、精确请求参数和构建环境定位同一请求。默认参数与显式填写默认值分别保留原请求身份。返回的 `requested_parameters_fingerprint` 标识参数覆盖，`parameters_fingerprint` 标识生效值。修订或指定的工件不符返回 `CONFLICT`，没有独立认证用例时返回 `UNSUPPORTED_CERTIFICATION`。换工件须明确选择新的构建环境。
+
+| state | 可证明的事实 |
+| --- | --- |
+| `NOT_OBSERVED` | 当前快照未见记录，可能仍有未提交的事务，不能推定未受理 |
+| `BUILDING` | 已登记待认证请求，包含发布时登记的默认参数请求。不能由此推断有进程在执行 |
+| `FAILED` | 同一环境下的认证失败已提交，`failure_code` 为 `FACTOR_CERTIFICATION_FAILED` |
+| `READY` | 原程序、证书及构建证明均已核对，`certificate` 与 `validate_factor` 返回结构一致 |
+
+只有 FAILED 返回非空失败码，只有 READY 返回非空证书。缺证、损坏、无权限或暂时读取失败均按接口错误交付。结果未知时只查原申请。
+
 ### 研究发布的只读分析
 
 HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含本人研究的 `run_id` 和 `publication_fingerprint`。每一份都须核对当前来源授权、同一成功尝试及全部四件原件，交付前再次查证。失权、缺证、读取失败或指纹不符时整次失败，不能省略某项后继续对照。
