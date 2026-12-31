@@ -103,7 +103,7 @@ panic = "unwind"
 
 [workspace.dependencies]
 arrow-array = { version = "=59.3.3", default-features = false }
-arrow-schema = { version = "=59.3.3", default-features = false }
+arrow-schema = { version = "=60.2.0", default-features = false }
 axum = { version = "=0.8.9", default-features = false }
 base64 = { version = "=0.23.1", default-features = false }
 bigdecimal = { version = "=0.4.11", default-features = false }
