@@ -184,6 +184,58 @@ pub(crate) fn check_signal_page(
             &verified_stats(),
             &input["definition"]["params"],
         );
+    } else if input["definition"]["params"]["max_daily_loss_bps"]["integer"] == 1
+        || input["definition"]["params"]["max_daily_drawdown_bps"]["integer"] == 1
+    {
+        // 单独使用一条权益限制。第一笔买入后触线，允许卖出，空仓后持续拦截到日界。
+        let reason = if input["definition"]["params"]
+            .get("max_daily_loss_bps")
+            .is_some()
+        {
+            "daily-loss-limit"
+        } else {
+            "daily-drawdown-limit"
+        };
+        assert_eq!(rows[0]["action"], "BUY");
+        assert_eq!(rows[1]["action"], "SELL");
+        assert_eq!(
+            rows[1]["management"]["entry_control"]["started_rules"],
+            json!([reason])
+        );
+        for r in &rows[if perpetual { 3 } else { 2 }..1439] {
+            assert_eq!(r["reason"], reason);
+            assert_eq!(r["management"]["entry_control"]["blocked"], true);
+            assert!(r["order_id"].is_null());
+        }
+        let midnight = &rows[1439];
+        let control = &midnight["management"]["entry_control"];
+        assert_eq!(control["blocked"], false);
+        for key in ["day_open_equity", "day_high_equity"] {
+            assert_eq!(
+                amount(&control[key]).unwrap(),
+                amount(&midnight["management"]["equity"]).unwrap()
+            );
+        }
+        assert_eq!(midnight["management"]["entry_control"]["resumed"], true);
+        assert_eq!(
+            midnight["management"]["entry_control"]["ended_rules"],
+            json!([reason])
+        );
+        assert_eq!(midnight["action"], "BUY");
+        if perpetual {
+            assert_eq!(midnight["order_status"], "REJECTED");
+            assert_eq!(
+                midnight["unfilled_reason"],
+                "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
+            );
+            assert!(
+                midnight["order_id"].is_null() && array(&midnight["trades"]).unwrap().is_empty()
+            );
+            assert_eq!(rows[1440]["action"], "BUY");
+            assert!(rows[1440]["order_id"].is_string());
+        } else {
+            assert!(midnight["order_id"].is_string());
+        }
     } else if input["definition"]["params"]
         .get("entry_end_minute")
         .is_some()

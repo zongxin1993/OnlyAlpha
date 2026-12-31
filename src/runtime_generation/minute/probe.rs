@@ -872,6 +872,24 @@ mod tests {
         check_condition_usdm(result, projected);
     }
     #[test]
+    fn official_three_day_daily_loss_usdm() {
+        check_daily_guard("max_daily_loss_bps")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_usdm() {
+        check_daily_guard("max_daily_drawdown_bps")
+    }
+    fn check_daily_guard(limit: &str) {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| official_history::bind_condition(r, limit),
+            |events| official_history::check_condition(events, false, limit),
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+    #[test]
     fn official_three_day_cooldown_usdm() {
         use calculation::official_history;
         let (result, projected) = weighted_usdm(

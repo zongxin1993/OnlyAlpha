@@ -207,6 +207,14 @@ fn official_three_day_channel_spot() {
     check_condition_spot("channel")
 }
 #[test]
+fn official_three_day_daily_loss_spot() {
+    check_condition_spot("max_daily_loss_bps")
+}
+#[test]
+fn official_three_day_daily_drawdown_spot() {
+    check_condition_spot("max_daily_drawdown_bps")
+}
+#[test]
 fn official_three_day_cooldown_spot() {
     check_condition_spot("cooldown")
 }
@@ -290,6 +298,10 @@ fn check_condition_spot(example: &str) {
         official_history::check_condition(events, true, example)
     })
     .unwrap();
+    if matches!(example, "max_daily_loss_bps" | "max_daily_drawdown_bps") {
+        crate::publication::check_signal_page(&result, &submitted, false, 3);
+        return;
+    }
     let account = &result["economic_result"]["final_account"];
     // 2500.25 + (59000 - 59900) × 0.003，现货受控费率为零。
     assert_eq!(

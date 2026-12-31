@@ -517,7 +517,11 @@ pub(crate) fn bind_condition(request: &mut Value, example: &str) {
         factor_confirmation::PublishedFactor,
     };
     let mut records = json!({"price":{"expression":"$close","revision":sha256_hex(b"$close")}});
-    let alias = if example == "cooldown" {
+    let repeated = matches!(
+        example,
+        "cooldown" | "max_daily_loss_bps" | "max_daily_drawdown_bps"
+    );
+    let alias = if repeated {
         records = json!({"close":{"expression":"$close","revision":sha256_hex(b"$close")}});
         "close"
     } else {
@@ -525,7 +529,7 @@ pub(crate) fn bind_condition(request: &mut Value, example: &str) {
     };
     let clause = |op: &str, right: Value| json!({"left":{"factor":alias},"op":op,"right":right});
     let (members, entry, exit) = match example {
-        "cooldown" => (
+        "cooldown" | "max_daily_loss_bps" | "max_daily_drawdown_bps" => (
             bbands::MEMBERS,
             clause("GE", json!({"decimal":"1"})),
             clause("GT", json!({"decimal":"1"})),
@@ -575,13 +579,17 @@ pub(crate) fn bind_condition(request: &mut Value, example: &str) {
     };
     let mut params = vec![
         ("conditions".into(), Conditions(rules)),
-        (
-            "cooldown_bars".into(),
-            Integer(if example == "cooldown" { 4300 } else { 4320 }),
-        ),
         ("buy_limit".into(), Decimal("59900".parse().unwrap())),
         ("sell_limit".into(), Decimal("59000".parse().unwrap())),
     ];
+    if matches!(example, "max_daily_loss_bps" | "max_daily_drawdown_bps") {
+        params.push((example.into(), Integer(1)));
+    } else {
+        params.push((
+            "cooldown_bars".into(),
+            Integer(if example == "cooldown" { 4300 } else { 4320 }),
+        ));
+    }
     if example == "cross_trail" {
         params.push(("trailing_stop_bps".into(), Integer(20)))
     }
@@ -676,6 +684,31 @@ fn check_rounds(events: &[&Value], rounds: usize) {
 }
 
 pub(crate) fn check_condition(events: &[&Value], spot: bool, example: &str) {
+    if matches!(example, "max_daily_loss_bps" | "max_daily_drawdown_bps") {
+        let first = events
+            .iter()
+            .copied()
+            .filter(|e| e["op"] == "FILL")
+            .take(2)
+            .collect::<Vec<_>>();
+        assert_eq!(first.len(), 2);
+        assert_eq!(
+            first[0]["time"]
+                .as_i64()
+                .unwrap()
+                .rem_euclid(1440 * super::MINUTE),
+            2 * super::MINUTE
+        );
+        assert_eq!(
+            first[1]["time"].as_i64().unwrap() - first[0]["time"].as_i64().unwrap(),
+            if spot {
+                super::MINUTE
+            } else {
+                2 * super::MINUTE
+            }
+        );
+        return;
+    }
     if example == "cooldown" {
         let flat = if spot { 3 } else { 4 };
         check_weighted_orders(
@@ -889,7 +922,9 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
     )
     .unwrap();
     if request["definition"]["params"].get("open_at_ns").is_some()
-        || request["definition"]["params"]["cooldown_bars"]["integer"] == 4300
+        || (request["definition"]["params"].get("conditions").is_some()
+            && request["factors"].get("close").is_some()
+            && request["factors"].as_object().unwrap().len() == 1)
     {
         assert_eq!(report["minimum_observations"], json!([1]));
         assert_eq!(report["complete_rows"], 4320);

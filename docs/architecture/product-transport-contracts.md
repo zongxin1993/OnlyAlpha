@@ -255,6 +255,8 @@ CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt�
 
 开仓意图被限制拦截的行也属于 `NO_ORDER`。此时条件的 `entry.triggered` 可以为真，最终没有发出委托，故不增加 `summary.trigger_count`。
 
+永续的开仓限制解除时，若已到资金费结算槽且尚未入账，Runtime 仍会拒绝新增敞口。信号以 `REJECTED` 和 `unfilled_reason=MEMORY_PERPETUAL_FUNDING_UNRESOLVED` 计入触发和未成交统计，无订单 ID 或成交，不进入委托数。减仓不受此限制。结算后重新评估当时的信号。
+
 分钟信号的 `management.entry_control` 在启用开仓限制时提供日内开仓次数、日初和当日最高收盘权益、连亏次数及含当前柱的剩余暂停柱数。`active_rules`、`started_rules`、`ended_rules` 分列当前、开始和解除的原因。`paused_since_ns` 记录本次连续暂停的起点，最后一条限制解除时 `resumed` 为真。各事件的时刻取本行 `timestamp_ns`。普通冷却、信号和准入仍独立判断。
 
 `ENTRY_RISK` 筛选规则开始、解除、拦截开仓和请求撤回买单的行。`ENTRY_BLOCKED` 只含实际开仓意图被拦截的行（`blocked`），这些行没有委托，不进入成交率分母。`ENTRY_RESUMED` 只含最后一条限制解除的行。发起风险撤单时 `cancel_requested` 为真，原买单的撤单原因是 `risk-entry-cancel`。

@@ -741,6 +741,8 @@ fn minute(
             if !row["decision"]["blocked"].is_null() {
                 ensure(
                     order.is_none()
+                        && (row["decision"]["blocked"] != "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
+                            || intent["side"] == "BUY")
                         && matches!(
                             (spot, row["decision"]["blocked"].as_str()),
                             (_, Some("EXECUTION_RISK_DENIED"))
@@ -748,6 +750,7 @@ fn minute(
                                     false,
                                     Some(
                                         "EXECUTION_MARKET_LIMIT_RULES"
+                                            | "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
                                             | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
                                     )
                                 )
