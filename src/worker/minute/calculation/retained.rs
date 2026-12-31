@@ -381,6 +381,8 @@ fn check_observations(
     let mut book = CallbackBook::default();
     let policy = &run.model["management"];
     let management = onlyalpha_strategy::management::Management {
+        cooldown_bars: policy["cooldown_bars"].as_i64(),
+        trailing_stop_bps: policy["trailing_stop_bps"].as_i64(),
         max_pending_bars: policy["max_pending_bars"].as_i64(),
         cancel_on_reverse: policy["cancel_on_reverse"] == 1,
         max_holding_bars: policy["max_holding_bars"].as_i64(),
@@ -402,6 +404,16 @@ fn check_observations(
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
+    let mut peak: Option<OnlyDecimal> = None;
+    let mut cooldown = 0;
+    let mut previous = None;
+    let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
+        Some(checked(
+            onlyalpha_strategy::conditions::Conditions::from_record(&run.model["conditions"]),
+        )?)
+    } else {
+        None
+    };
     let dual = crate::admission::is_dual(text(run.model, "entry_point")?);
     let threshold = crate::admission::is_threshold(text(run.model, "entry_point")?);
     for index in 0..run.replay.len() {
@@ -417,7 +429,7 @@ fn check_observations(
             "intent",
             "input_identity",
         ];
-        if dual || mean || blend || threshold || contract_mean {
+        if conditions.is_some() || dual || mean || blend || threshold || contract_mean {
             fields.push("factors");
         }
         checked(exact_fields(row, &fields))?;
@@ -462,7 +474,7 @@ fn check_observations(
         book.check(row, &snapshot["snapshot"], instrument)?;
         require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
         let reverse;
-        let (open, mut close, mut reason, mut target, mut blocked) = if mean {
+        let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
             let (reason, target) = mean_target(run, row, index + 1)?;
             let want_long = target.as_ref().map(|q| q != "0");
             reverse = want_long == Some(false);
@@ -481,6 +493,26 @@ fn check_observations(
                 let slow = factor_value(run, &row["factors"], 1, index + 1)?;
                 fast.zip(slow)
                     .map_or((false, false), |(a, b)| (a > b, a < b))
+            } else if let Some(plan) = &conditions {
+                use onlyalpha_strategy::callback::{
+                    MissingFactor, StrategyFactor, StrategyFactors,
+                };
+                checked(exact_fields(&row["factors"], &plan.aliases()))?;
+                let mut map = std::collections::BTreeMap::new();
+                for (i, f) in run.factors.iter().enumerate() {
+                    let v = factor_value(run, &row["factors"], i, index + 1)?;
+                    map.insert(
+                        f.expression.name().to_owned(),
+                        v.map_or(
+                            StrategyFactor::Missing(MissingFactor::Warmup),
+                            StrategyFactor::Value,
+                        ),
+                    );
+                }
+                let factors = StrategyFactors::new(map);
+                let triggers = checked(plan.triggers(&factors, previous.as_ref()))?;
+                previous = Some(factors);
+                triggers
             } else if dual {
                 checked(exact_fields(
                     &row["factors"],
@@ -529,6 +561,9 @@ fn check_observations(
                 (_, true, _) if contract_mean => "average-open",
                 (_, _, true) if contract_mean => "average-close",
                 (_, _, _) if contract_mean => "average-hold",
+                (_, true, _) if conditions.is_some() => "condition-open",
+                (_, _, true) if conditions.is_some() => "condition-close",
+                (_, _, _) if conditions.is_some() => "condition-hold",
                 (_, true, _) if dual => "dual-open",
                 (_, _, true) if dual => "dual-close",
                 (_, _, _) if dual => "dual-hold",
@@ -558,14 +593,16 @@ fn check_observations(
             (open, close, reason, target, false)
         };
         if let Some(fill) = book.long {
+            let visible = bar.bar().close().value();
+            if management.trailing_stop_bps.is_some() && peak.as_ref().is_none_or(|p| visible > p) {
+                peak = Some(visible.clone());
+            }
             let held = index - *book.held_since.get_or_insert(index);
             if book.pending.is_none()
                 && let Some(exit) = checked(management.exit_reason(
                     checked(i64::try_from(held))?,
-                    Some((
-                        &decimal(&fill["price"], "value")?,
-                        bar.bar().close().value(),
-                    )),
+                    Some((&decimal(&fill["price"], "value")?, visible)),
+                    peak.as_ref(),
                 ))?
             {
                 reason = exit;
@@ -573,7 +610,17 @@ fn check_observations(
                 target = spot.then(|| "0".to_string());
             }
         } else {
-            book.held_since = None;
+            peak = None;
+            if book.held_since.take().is_some() {
+                cooldown = management.cooldown_bars.unwrap_or_default();
+            }
+            if cooldown > 0 && book.pending.is_none() {
+                cooldown -= 1;
+                reason = "cooldown";
+                open = false;
+                target = None;
+                blocked = false;
+            }
         }
         if let Some(pending) = book.pending {
             let waited = checked(i64::try_from(index - book.pending_at))?;

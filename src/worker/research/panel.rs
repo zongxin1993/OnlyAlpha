@@ -20,7 +20,7 @@ pub(crate) fn research_fields(expr: &FactorExpr) -> &'static [&'static str] {
         } else {
             &["close", "volume"]
         }
-    } else if fields.len() == 1 {
+    } else if fields.len() == 1 && fields.contains("close") {
         &["close"]
     } else {
         &["open", "high", "low", "close"]
@@ -56,9 +56,7 @@ pub(super) fn compute_factor(
             .inputs()
             .iter()
             .all(|s| matches!(s.as_str(), "open" | "high" | "low" | "close" | "volume"))
-        || (factor.inputs().len() == 1
-            && !factor.inputs().contains("close")
-            && !factor.inputs().contains("volume"))
+        || (factor.inputs().len() == 1 && factor.inputs().contains("open"))
         || factor.minimum_observations().saturating_sub(1) != warmup
         || factor.vector_work(rows.len(), 1) > rows.len().saturating_mul(1024)
     {

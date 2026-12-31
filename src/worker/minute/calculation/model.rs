@@ -151,14 +151,17 @@ pub(crate) fn run_model(
             )?);
         }
     }
-    let dual = weights.is_null() && definition["factors"].get("entry_signal").is_some();
+    let conditional = params.get("conditions").is_some();
+    let dual =
+        !conditional && weights.is_null() && definition["factors"].get("entry_signal").is_some();
     if dual {
         checked(crate::admission::exact_fields(
             &definition["factors"],
             &["entry_signal", "exit_signal"],
         ))?;
     }
-    let threshold = weights.is_null() && definition["factors"].get("signal").is_some();
+    let threshold =
+        !conditional && weights.is_null() && definition["factors"].get("signal").is_some();
     let mut management = json!({});
     for key in onlyalpha_strategy::management::PARAMETERS {
         if let Some(value) = params.get(key) {
@@ -166,7 +169,7 @@ pub(crate) fn run_model(
         }
     }
     let managed = management.as_object().ok_or("MINUTE_MANAGEMENT")?.len();
-    let mean = weights.is_null() && definition["factors"].get("fast").is_some();
+    let mean = !conditional && weights.is_null() && definition["factors"].get("fast").is_some();
     if mean {
         require(
             params.as_object().is_some_and(|p| p.len() == 3 + managed)
@@ -186,7 +189,7 @@ pub(crate) fn run_model(
     } else {
         None
     };
-    let settings = json!({"management":management,"offsets_bps":offsets,"mean":mean,"weights_q18":weights,"threshold":threshold,"dual":dual,
+    let settings = json!({"conditions":params["conditions"],"management":management,"offsets_bps":offsets,"mean":mean,"weights_q18":weights,"threshold":threshold,"dual":dual,
         "entry_direction":params["entry_direction"]["integer"],"exit_direction":params["exit_direction"]["integer"], "signal_direction":params["signal_direction"]["integer"],
         "open_threshold":params["open_threshold"]["decimal"],"close_threshold":params["close_threshold"]["decimal"],"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
         "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
@@ -211,7 +214,8 @@ fn build(
     let blend = settings.is_some_and(|p| p["weights_q18"].is_object());
     let threshold = settings.is_some_and(|p| p["threshold"] == true);
     let dual = settings.is_some_and(|p| p["dual"] == true);
-    let continuous = blend || mean || threshold || dual;
+    let conditional = settings.is_some_and(|s| !s["conditions"].is_null());
+    let continuous = blend || mean || threshold || dual || conditional;
     if continuous {
         require(
             (profile == SPOT
@@ -253,7 +257,9 @@ fn build(
                 spot_instrument()
             },
             "BINANCE_SPOT",
-            if dual {
+            if conditional {
+                crate::admission::SPOT_CONDITIONAL_ENTRY
+            } else if dual {
                 crate::admission::SPOT_DUAL_ENTRY
             } else if threshold {
                 crate::admission::SPOT_THRESHOLD_ENTRY
@@ -274,6 +280,8 @@ fn build(
             "BINANCE_USDM",
             if mean {
                 crate::admission::USDM_MEAN_ENTRY
+            } else if conditional {
+                crate::admission::USDM_CONDITIONAL_ENTRY
             } else if dual {
                 crate::admission::USDM_DUAL_ENTRY
             } else if threshold {
@@ -408,6 +416,9 @@ fn build(
             "source_rules",
         ] {
             model[k] = params[k].clone();
+        }
+        if conditional {
+            model["conditions"] = params["conditions"].clone();
         }
         if (blend || threshold) && !params["signal_direction"].is_null() {
             model["signal_direction"] = params["signal_direction"].clone();

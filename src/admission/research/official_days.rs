@@ -7,7 +7,8 @@ use bigdecimal::{BigDecimal, RoundingMode};
 pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     let days = research_days(perpetual);
     let volume = events[0]["factors"].get("atr").is_some();
-    let multi = events[0]["factors"].get("bop").is_some() || volume;
+    let channel = events[0]["factors"].get("donchian_upper").is_some();
+    let multi = events[0]["factors"].get("bop").is_some() || volume || channel;
     let rows = days
         .iter()
         .flatten()
@@ -36,7 +37,19 @@ pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     input["sampling"]["replicates"] = json!(400);
     input["rows"] = Value::Array(rows);
     let mut assets = Vec::new();
-    if events[0]["factors"].get("macd_bar").is_some() {
+    if channel || events[0]["factors"].get("bbands_middle").is_some() {
+        let members = if channel {
+            crate::factor_build::donchian::MEMBERS
+        } else {
+            crate::factor_build::bbands::MEMBERS
+        };
+        for (file, source) in members {
+            let name = file.strip_suffix(".json").unwrap();
+            if events[0]["factors"].get(name).is_some() {
+                assets.push((name, source, 19, json!({})))
+            }
+        }
+    } else if events[0]["factors"].get("macd_bar").is_some() {
         for (file, source) in crate::factor_build::macd::MEMBERS {
             let name = file.strip_suffix(".json").unwrap();
             assets.push((

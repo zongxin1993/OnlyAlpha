@@ -462,6 +462,7 @@ fn on_bar_distinguishes_missing_factors_from_zero_target_and_uses_fresh_stores()
         |strategy: &WasmCallbackStrategy, name: &str, factor, visible_until: &OnlyTimestamp| {
             let factors = StrategyFactors::new(BTreeMap::from([(name.into(), factor)]));
             let context = InstrumentContext {
+                previous_factors: None,
                 limit_basis: None,
                 time: DecisionTime {
                     visible_until,

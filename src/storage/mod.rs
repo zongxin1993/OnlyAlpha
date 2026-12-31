@@ -10,7 +10,7 @@ pub(crate) use clickhouse::{
     Connection as ClickHouseConnection, expected_partition, physical_fields,
 };
 pub(crate) use postgres::admission::{
-    OriginalPreparation, admission_receipt, backtest_run_id, canonical,
+    OriginalPreparation, PREPARATION_LIMIT, admission_receipt, backtest_run_id, canonical,
     consume_backtest_reservation, consume_research_reservation, finish_research_preparation,
     insert_command, insert_receipt, observe_original_command, preparation_identity_taken,
     prepare_original, read_backtest_preparation_by_id, read_preparation, read_preparation_record,

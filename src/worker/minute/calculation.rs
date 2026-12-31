@@ -246,6 +246,15 @@ pub(super) fn strategy(
         )?;
         checked(onlyalpha_strategy::management::Management::parse(&params))?;
     }
+    let conditional = crate::admission::is_conditional(text(model, "entry_point")?);
+    if conditional {
+        params.insert(
+            "conditions".into(),
+            StrategyParameter::Conditions(checked(
+                onlyalpha_strategy::conditions::Conditions::from_record(&model["conditions"]),
+            )?),
+        );
+    }
     let threshold = crate::admission::is_threshold(text(model, "entry_point")?);
     if dual {
         for key in ["entry_direction", "exit_direction"] {
@@ -274,7 +283,11 @@ pub(super) fn strategy(
                 StrategyParameter::Integer(number(weights, name)?),
             );
         }
-    } else if !dual && !threshold && !crate::admission::is_average(text(model, "entry_point")?) {
+    } else if !conditional
+        && !dual
+        && !threshold
+        && !crate::admission::is_average(text(model, "entry_point")?)
+    {
         for key in ["open_at_ns", "close_at_ns"] {
             params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
         }

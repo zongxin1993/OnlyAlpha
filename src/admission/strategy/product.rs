@@ -32,7 +32,10 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         parameters["open_threshold"] = json!("decimal");
         parameters["close_threshold"] = json!("decimal");
     }
-    let aliases = if is_blend(entry) {
+    if is_conditional(entry) {
+        parameters["conditions"] = json!("conditions");
+    }
+    let aliases = if is_blend(entry) || is_conditional(entry) {
         &[][..]
     } else {
         callback_factors(entry)?
@@ -55,6 +58,7 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
     exact_fields(plan, &["target", "strategy_parameters", "factors", "blend"])?;
     let rules = strategy_requirements(&plan["target"])?;
     let entry = text(&rules["entry_point"])?;
+    let params = parse_trade_parameters(plan, &rules, entry)?;
     if is_blend(entry) {
         exact_fields(&plan["factors"], &[])?;
         blend::validate("inspect_research_blend", &plan["blend"])?;
@@ -62,7 +66,7 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
         if !plan["blend"].is_null() {
             return Err(Error::Invalid);
         }
-        exact_fields(&plan["factors"], callback_factors(entry)?)?;
+        exact_fields(&plan["factors"], &plan_aliases(entry, &params)?)?;
         for source in plan["factors"].as_object().ok_or(Error::Invalid)?.values() {
             exact_fields(
                 source,
@@ -82,7 +86,19 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
             }
         }
     }
-    parse_trade_parameters(plan, &rules, entry)
+    Ok(params)
+}
+
+fn plan_aliases<'a>(
+    entry: &str,
+    params: &'a BTreeMap<String, StrategyParameter>,
+) -> Result<Vec<&'a str>> {
+    if is_conditional(entry) {
+        return Ok(onlyalpha_strategy::conditions::plan(params)
+            .map_err(|_| Error::Invalid)?
+            .aliases());
+    }
+    Ok(callback_factors(entry)?.to_vec())
 }
 
 fn parse_trade_parameters(
@@ -129,6 +145,12 @@ fn parse_trade_parameters(
     for (name, kind) in &required {
         let tag = text(kind)?;
         let value = values.get(name).ok_or(Error::Invalid)?;
+        if tag == "conditions" {
+            let rules = onlyalpha_strategy::conditions::Conditions::from_record(value)
+                .map_err(|_| Error::Invalid)?;
+            params.insert(name.to_owned(), StrategyParameter::Conditions(rules));
+            continue;
+        }
         exact_fields(value, &[tag])?;
         let raw = text(&value[tag])?;
         if raw.len() > 64 {
@@ -191,6 +213,7 @@ pub(in crate::admission) fn public_parameters(definition: &StrategyDefinition) -
     let mut parameters = json!({});
     for (name, value) in definition.params() {
         parameters[name] = match value {
+            StrategyParameter::Conditions(c) => c.to_record(),
             StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
             StrategyParameter::Decimal(n) => {
                 json!({"decimal":canonical_decimal(n).ok_or(Error::Corrupt)?})
@@ -367,7 +390,7 @@ async fn prepare(
                     )?;
                 }
                 let count = expr.minimum_observations().saturating_sub(1);
-                warmup = warmup.max(count);
+                warmup = warmup.max(count + usize::from(definition.previous_for(&alias)));
                 rows.push(json!({
                     "alias": alias,
                     "factor_id": ready.factor_id(),
@@ -423,13 +446,10 @@ pub(crate) fn validate_research_strategy(body: &Value) -> Result<()> {
     exact_fields(body, &["target", "strategy_parameters", "research"])?;
     let rules = strategy_requirements(&body["target"])?;
     let entry = text(&body["target"]["entry_point"])?;
-    parse_trade_parameters(body, &rules, entry)?;
+    let params = parse_trade_parameters(body, &rules, entry)?;
     let refs = crate::admission::strategy_view::references(body)?;
-    if !(is_average(entry) || is_threshold(entry) || is_dual(entry))
-        || !refs
-            .keys()
-            .copied()
-            .eq(callback_factors(entry)?.iter().copied())
+    if !(is_average(entry) || is_threshold(entry) || is_dual(entry) || is_conditional(entry))
+        || !refs.keys().copied().eq(plan_aliases(entry, &params)?)
     {
         return Err(Error::Invalid);
     }
@@ -475,7 +495,7 @@ async fn from_research(
         }
         studies.insert(alias, (study, attempt, hold));
     }
-    // 两种双信号策略均固定两份有序行情来源，不能只校验别名或窗口长度。
+    // 所有研究引用须绑定相同的有序行情来源，不能只校验别名或窗口长度。
     if let Some((first, _, _)) = studies.values().next()
         && studies.values().skip(1).any(|(other, _, _)| {
             first.revisions != other.revisions
@@ -644,6 +664,101 @@ pub(super) mod tests {
     }
     fn descriptor(entry: &str) -> Value {
         json!({"entry_point":entry,"artifact_sha256":"a".repeat(64)})
+    }
+
+    #[test]
+    fn conditions_fit_frozen_records_and_reopen_expanded_authoring_payloads() {
+        let (mut plan, sources) = inputs();
+        plan["target"]["entry_point"] = json!(SPOT_CONDITIONAL_ENTRY);
+        let clause = json!({"left":{"factor":"fast"},"op":"GT","right":{"factor":"slow"}});
+        let group = json!({"mode":"ALL","items":[clause]});
+        plan["strategy_parameters"]["conditions"] = json!({"entry":group,"exit":group});
+        let rows = vec![
+            clause.clone();
+            MANUAL_RECORD_LIMIT / onlyalpha_json::compact_len(&clause).saturating_add(3)
+        ];
+        plan["strategy_parameters"]["conditions"]["entry"]["items"] = json!(rows);
+        let callback = assemble(
+            &plan,
+            descriptor(SPOT_CONDITIONAL_ENTRY),
+            &plan["factors"],
+            None,
+            &sources,
+        )
+        .unwrap();
+        let expanded = onlyalpha_json::compact_text(&callback)
+            .replace("\":", "\": ")
+            .replace("},", "}, ");
+        assert!(expanded.len() > MANUAL_RECORD_LIMIT);
+        let read = decode(&expanded).unwrap();
+        assert_eq!(callback, read);
+        callback_definition(&read).unwrap();
+        plan["strategy_parameters"]["conditions"]["exit"]["items"] = json!(rows);
+        assert!(
+            assemble(
+                &plan,
+                descriptor(SPOT_CONDITIONAL_ENTRY),
+                &plan["factors"],
+                None,
+                &sources
+            )
+            .is_err()
+        );
+    }
+    #[test]
+    fn conditions_freeze_sources_and_round_trip_the_editable_plan() {
+        use crate::admission::strategy_view::tests::{FAST, SLOW};
+        for (entry, market, id, qty) in [
+            (
+                SPOT_CONDITIONAL_ENTRY,
+                "SPOT",
+                "BTCUSDT.BINANCE",
+                "target_quantity",
+            ),
+            (
+                USDM_CONDITIONAL_ENTRY,
+                "USDM",
+                crate::integration::USDM_INSTRUMENT,
+                "quantity",
+            ),
+        ] {
+            let (mut plan, sources) = inputs();
+            plan["target"] = json!({"entry_point":entry,"market":market,"instrument_id":id});
+            plan["strategy_parameters"] = json!({(qty):{"decimal":"0.002"},"cooldown_bars":{"integer":"3"},"trailing_stop_bps":{"integer":"250"},
+                "buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59000"},
+                "conditions":{"entry":{"mode":"ALL","items":[{"left":{"factor":"fast"},"op":"CROSS_ABOVE","right":{"factor":"slow"}}]},
+                "exit":{"mode":"ANY","items":[{"left":{"factor":"fast"},"op":"LE","right":{"decimal":"2"}}]}}});
+            let mut request = json!({"target":plan["target"],"strategy_parameters":plan["strategy_parameters"],
+                "research":[{"alias":"slow","run_id":SLOW,"publication_fingerprint":"1".repeat(64)},
+                {"alias":"fast","run_id":FAST,"publication_fingerprint":"2".repeat(64)}]});
+            validate_research_strategy(&request).unwrap();
+            let callback =
+                assemble(&plan, descriptor(entry), &plan["factors"], None, &sources).unwrap();
+            let restored = editor::editable(&callback).unwrap();
+            assert_eq!(restored["strategy_parameters"], plan["strategy_parameters"]);
+            let mut changed = plan.clone();
+            changed["strategy_parameters"]["conditions"]["exit"]["items"][0]["op"] = json!("LT");
+            let other = assemble(
+                &changed,
+                descriptor(entry),
+                &changed["factors"],
+                None,
+                &sources,
+            )
+            .unwrap();
+            assert_ne!(
+                StrategyDefinition::from_record(&callback["definition"])
+                    .unwrap()
+                    .fingerprint(),
+                StrategyDefinition::from_record(&other["definition"])
+                    .unwrap()
+                    .fingerprint()
+            );
+            request["research"][0]["alias"] = json!("unrelated");
+            assert!(validate_research_strategy(&request).is_err());
+            plan["factors"]["extra"] = plan["factors"]["slow"].clone();
+            assert!(validate_strategy_plan(&plan).is_err());
+        }
     }
 
     #[test]

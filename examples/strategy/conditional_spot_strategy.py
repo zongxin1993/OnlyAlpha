@@ -1,0 +1,17 @@
+from onlyalpha_strategy import Strategy, strategy, condition_aliases
+
+
+class ConditionalSpotStrategy(Strategy):
+    @strategy(scope="instrument", trigger="bar_close", factors=condition_aliases)
+    def on_bar(self, ctx):
+        enter, leave = ctx.evaluate_conditions()
+        if ctx.open_orders:
+            if (leave and ctx.params.get("cancel_on_reverse", 0) == 1
+                    and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
+                return ctx.cancel_entry()
+            return ctx.hold(reason="condition-hold")
+        if enter and ctx.position is None:
+            return ctx.target_quantity(ctx.params["target_quantity"], reason="condition-open")
+        if leave and ctx.position is not None:
+            return ctx.target_quantity(0, reason="condition-close")
+        return ctx.hold(reason="condition-hold")

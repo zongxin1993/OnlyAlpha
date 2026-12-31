@@ -64,6 +64,8 @@
 
 ### 独立开平与撤单
 
+条件策略的 [现货 Python](../../../examples/strategy/conditional_spot_strategy.py)、[现货 Rust](../../../examples/strategy/conditional_spot_strategy.rs)、[永续 Python](../../../examples/strategy/conditional_usdm_strategy.py)、[永续 Rust](../../../examples/strategy/conditional_usdm_strategy.rs) 使用相同的冻结规则。Python 作者接口以 `condition_aliases` 声明引用的全部因子，`ctx.evaluate_conditions()` 返回可开多、可平多两个布尔量，包含前一闭合柱的可见值和缺值判断。实际原生回调通过 Rust 的 `conditions::action` 给出相同决策。两组规则和冷却、移动止损的时序见[分钟策略](../../strategy.md#分钟回测策略)。
+
 [现货 Python](../../../examples/strategy/dual_spot_strategy.py)、[现货 Rust](../../../examples/strategy/dual_spot_strategy.rs)、[永续 Python](../../../examples/strategy/dual_usdm_strategy.py)和[永续 Rust](../../../examples/strategy/dual_usdm_strategy.rs)均按 `entry_signal` 和 `exit_signal` 分别决策。启用反向撤单后，Python 草案用 `ctx.cancel_entry()` 表达撤销唯一在途买单，Rust 用 `InstrumentDecision::cancel_entry()`。Runtime 核对状态、身份和撤单回报，挂单时限及收盘退出由[冻结参数](../../strategy.md#分钟回测策略)统一控制。Python 示例说明作者接口，当前分钟入口执行经核验的 Rust 回调。
 
 ### 单因子阈值

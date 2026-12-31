@@ -33,6 +33,10 @@ fn decode<T: serde::de::DeserializeOwned + serde::Serialize>(v: &Value) -> Resul
 }
 
 #[cfg(test)]
+pub(crate) fn assert_signal_row(value: &Value) {
+    assert!(decode::<dto::BacktestSignalRow>(value).is_ok());
+}
+#[cfg(test)]
 pub(crate) fn assert_blend_response(value: &Value, strategy: bool) {
     if strategy {
         assert!(decode::<dto::StrategyBlendComparison>(value).is_ok());

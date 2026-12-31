@@ -2,6 +2,7 @@
 
 pub(crate) mod bbands;
 mod certification;
+pub(crate) mod donchian;
 pub(crate) mod macd;
 
 fn group_declaration(
@@ -73,6 +74,22 @@ pub(crate) fn bar_reference(
         ["close", "high", "low"] if minimum == 2 => BAR_ASSETS[1],
         ["close", "volume"] if minimum == 1 => VOLUME_ASSETS[1],
         ["close", "high", "low", "volume"] if minimum == 1 => VOLUME_ASSETS[2],
+        ["high"] | ["low"] if (2..=onlyalpha_operators::algebra::MAX_WINDOW).contains(&minimum) => {
+            let name = if fields.contains("high") {
+                "donchian_upper"
+            } else {
+                "donchian_lower"
+            };
+            params.insert(
+                "period".into(),
+                FactorParameter::Integer(minimum.try_into().ok()?),
+            );
+            let asset =
+                donchian::bind_member(name, &["high".into(), "low".into()].into(), &params).ok()?;
+            return (asset.expr().inputs() == fields
+                && asset.expr().minimum_observations() == minimum)
+                .then_some((name, asset));
+        }
         ["high", "low"] if (2..=onlyalpha_operators::algebra::MAX_WINDOW).contains(&minimum) => {
             params.insert(
                 "period".into(),
@@ -454,10 +471,14 @@ pub(crate) enum DeclaredAsset {
     Standalone(FactorAsset),
     Macd(String),
     Bands(String),
+    Donchian(String),
 }
 
 impl DeclaredAsset {
     pub(crate) fn read(name: &str, source: &str) -> Result<(Self, Value), BuildError> {
+        if let Some(declaration) = donchian::declaration(name, source)? {
+            return Ok((Self::Donchian(name.into()), declaration));
+        }
         if let Some(declaration) = bbands::declaration(name, source)? {
             return Ok((Self::Bands(name.into()), declaration));
         }
@@ -483,6 +504,7 @@ impl DeclaredAsset {
                 BoundFactorAsset::from_group_member(&bbands::group(allowed, overrides)?, name)
                     .map_err(|_| BuildError::Corrupt)
             }
+            Self::Donchian(name) => donchian::bind_member(name, allowed, overrides),
             Self::Macd(name) => macd::bind_member(name, allowed, overrides),
         }
     }

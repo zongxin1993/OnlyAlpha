@@ -245,7 +245,8 @@ fn assert_worker_capabilities(descriptor: &Value) {
                     "moving_average_strategy",
                     "weighted_spot_strategy",
                     "threshold_spot_strategy",
-                    "dual_spot_strategy"
+                    "dual_spot_strategy",
+                    "conditional_spot_strategy"
                 ])
             } else {
                 json!([
@@ -253,7 +254,8 @@ fn assert_worker_capabilities(descriptor: &Value) {
                     "weighted_usdm_strategy",
                     "threshold_usdm_strategy",
                     "moving_average_usdm_strategy",
-                    "dual_usdm_strategy"
+                    "dual_usdm_strategy",
+                    "conditional_usdm_strategy"
                 ])
             }
         );

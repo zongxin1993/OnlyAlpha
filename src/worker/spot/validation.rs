@@ -51,6 +51,7 @@ enum Window<'a> {
     Average(&'a OnlyDecimal),
     MinuteAverage(&'a OnlyDecimal),
     ContractAverage,
+    MinuteConditions,
     MinuteDual,
     MinuteThreshold,
     MinuteBlend,
@@ -59,6 +60,7 @@ enum Window<'a> {
 
 // 与紧凑 JSON 数组逐字节一致，回调完成即释放当前记录。
 struct CallbackRows {
+    previous: Option<onlyalpha_strategy::callback::StrategyFactors>,
     count: usize,
     hash: Sha256,
 }
@@ -67,6 +69,7 @@ impl CallbackRows {
     fn new() -> Self {
         Self {
             count: 0,
+            previous: None,
             hash: Sha256::new_with_prefix(b"["),
         }
     }
@@ -223,6 +226,26 @@ impl StrategyPort for ValidateCallback<'_> {
                 }
                 self.minute_action(instrument, open, &decision, basis)?
             }
+            Window::MinuteConditions => {
+                let plan =
+                    onlyalpha_strategy::conditions::plan(self.callback.definition().params())
+                        .map_err(|_| mismatch())?;
+                let open = plan
+                    .triggers(&factors, rows.previous.as_ref())
+                    .map_err(|_| mismatch())?
+                    .0;
+                if decision.reason()
+                    != if open {
+                        "condition-open"
+                    } else {
+                        "condition-hold"
+                    }
+                {
+                    return Err(mismatch());
+                }
+                rows.previous = Some(factors.clone());
+                self.minute_action(instrument, open, &decision, basis)?
+            }
             Window::MinuteDual => {
                 let [entry, exit] = values else {
                     return Err(mismatch());
@@ -364,6 +387,8 @@ pub(crate) fn validate_minute(
             .any(|k| k.starts_with("weight_q18_"))
         {
             Window::MinuteBlend
+        } else if strategy.definition().params().contains_key("conditions") {
+            Window::MinuteConditions
         } else if strategy
             .definition()
             .params()
@@ -586,6 +611,24 @@ fn validate_window(
         {
             ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *minimum)
         }
+        (Window::MinuteConditions, minima)
+            if n >= 3
+                && (1..=8).contains(&minima.len())
+                && minima.iter().all(|m| (1..=n).contains(m)) =>
+        {
+            let rules = onlyalpha_strategy::conditions::plan(native.definition().params())
+                .map_err(|_| Error::Invalid)?;
+            let minimum = factors
+                .iter()
+                .zip(minima)
+                .map(|(factor, n)| n + usize::from(rules.previous_for(factor.expression.name())))
+                .max()
+                .ok_or(Error::Invalid)?;
+            if n < minimum {
+                return Err(Error::Invalid);
+            }
+            ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", minimum)
+        }
         (Window::MinuteDual, [a, b])
             if n >= 3
                 && (1..=n).contains(a)
@@ -647,6 +690,7 @@ fn validate_window(
                     | Window::MinuteBlend
                     | Window::MinuteThreshold
                     | Window::MinuteDual
+                    | Window::MinuteConditions
                     | Window::ContractAverage
             ) =>
         {

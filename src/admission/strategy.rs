@@ -42,6 +42,10 @@ pub(crate) use minute::official_signals;
 pub(super) use weighted::nodes as blend_nodes;
 pub(crate) use weighted::{blend_value, blend_weights};
 pub(super) use weighted::{bound_aliases, verify_blend_instrument};
+#[path = "../../examples/strategy/conditional_spot_strategy.rs"]
+mod conditional_spot_strategy;
+#[path = "../../examples/strategy/conditional_usdm_strategy.rs"]
+mod conditional_usdm_strategy;
 #[path = "../../examples/strategy/dual_spot_strategy.rs"]
 mod dual_spot_strategy;
 #[path = "../../examples/strategy/dual_usdm_strategy.rs"]
@@ -84,6 +88,13 @@ pub(crate) const USDM_THRESHOLD_ENTRY: &str =
 pub(crate) const SPOT_DUAL_ENTRY: &str = dual_spot_strategy::DualSpotStrategy::ENTRY_POINT;
 pub(crate) const USDM_DUAL_ENTRY: &str = dual_usdm_strategy::DualUsdmStrategy::ENTRY_POINT;
 
+pub(crate) const SPOT_CONDITIONAL_ENTRY: &str =
+    conditional_spot_strategy::ConditionalSpotStrategy::ENTRY_POINT;
+pub(crate) const USDM_CONDITIONAL_ENTRY: &str =
+    conditional_usdm_strategy::ConditionalUsdmStrategy::ENTRY_POINT;
+pub(crate) fn is_conditional(entry: &str) -> bool {
+    matches!(entry, SPOT_CONDITIONAL_ENTRY | USDM_CONDITIONAL_ENTRY)
+}
 pub(crate) fn is_dual(entry: &str) -> bool {
     matches!(entry, SPOT_DUAL_ENTRY | USDM_DUAL_ENTRY)
 }
@@ -99,6 +110,7 @@ const SAVE: &str = "SAVE_PRIVATE_STRATEGY_DRAFT";
 const PUBLISH: &str = "PUBLISH_PRIVATE_STRATEGY_REVISION";
 const OUTCOME: &str = "PRIVATE_STRATEGY_AUTHORING";
 const LIMIT: usize = 256 * 1024;
+pub(super) const MANUAL_RECORD_LIMIT: usize = 256 * 1024;
 type Result<T> = std::result::Result<T, Error>;
 
 pub(super) fn market_input(
@@ -111,12 +123,20 @@ pub(super) fn market_input(
     use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
     let profile = match (entry, market) {
         (
-            MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY
-            | SPOT_DUAL_ENTRY,
+            MOVING_AVERAGE_ENTRY
+            | SPOT_MINUTE_ENTRY
+            | SPOT_BLEND_ENTRY
+            | SPOT_THRESHOLD_ENTRY
+            | SPOT_DUAL_ENTRY
+            | SPOT_CONDITIONAL_ENTRY,
             "SPOT",
         ) if crate::market_source::spot_pair(instrument) => MINUTE_SPOT_PROFILE,
         (
-            USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY
+            USDM_MINUTE_ENTRY
+            | USDM_BLEND_ENTRY
+            | USDM_THRESHOLD_ENTRY
+            | USDM_DUAL_ENTRY
+            | USDM_CONDITIONAL_ENTRY
             | USDM_MEAN_ENTRY,
             "USDM",
         ) if instrument == crate::integration::USDM_INSTRUMENT => MINUTE_USDM_PROFILE,
@@ -157,7 +177,9 @@ pub(crate) fn registry_for_executable(
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
     // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
-    static ENTRIES: [NativeInstrumentEntry; 10] = [
+    static ENTRIES: [NativeInstrumentEntry; 12] = [
+        NativeInstrumentEntry::of::<conditional_spot_strategy::ConditionalSpotStrategy>(),
+        NativeInstrumentEntry::of::<conditional_usdm_strategy::ConditionalUsdmStrategy>(),
         NativeInstrumentEntry::of::<MovingAverageStrategy>(),
         NativeInstrumentEntry::of::<dual_spot_strategy::DualSpotStrategy>(),
         NativeInstrumentEntry::of::<dual_usdm_strategy::DualUsdmStrategy>(),
@@ -254,7 +276,7 @@ pub(super) fn describe_for_operator(body: &Value) -> Result<Value> {
 }
 
 fn describe_entry(entry: &str) -> Result<Value> {
-    if !is_blend(entry) {
+    if !is_blend(entry) && !is_conditional(entry) {
         callback_factors(entry)?;
     }
     let native = native_callback()?;
@@ -311,6 +333,12 @@ pub(super) async fn verify_callback(
 pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition> {
     let entry = text(&callback["entry_point"])?;
     let aliases = bound_aliases(entry, &callback["factor_publications"])?;
+    // 条件数组随策略冻结。预览即排除手工冻结记录无法容纳的定义。
+    if is_conditional(entry)
+        && onlyalpha_json::compact_len(&callback["definition"]) > MANUAL_RECORD_LIMIT
+    {
+        return Err(Error::Invalid);
+    }
     let definition =
         StrategyDefinition::from_record(&callback["definition"]).map_err(|_| Error::Invalid)?;
     if definition.schedule() != onlyalpha_strategy::callback::StrategySchedule::InstrumentBarClose
@@ -326,7 +354,7 @@ pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition
         pin(&callback["blend_revision_fingerprint"])?;
         pin(&callback["configuration_fingerprint"])?;
         blend_weights(&definition, entry)?;
-    } else if is_threshold(entry) || is_dual(entry) {
+    } else if is_threshold(entry) || is_dual(entry) || is_conditional(entry) {
         minute::threshold_parameters(&definition, entry)?;
     } else if entry == USDM_MEAN_ENTRY {
         minute::contract_mean_parameters(&definition)?;
@@ -366,7 +394,7 @@ pub(super) fn verify_factor_expression(
     bound_asset: bool,
 ) -> Result<()> {
     // 信号策略可以绑定已认证的原资产和参数，定时入口只接受原始收盘价。
-    if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
+    if is_blend(entry) || is_threshold(entry) || is_dual(entry) || is_conditional(entry) {
         weighted::nodes(expr)?;
         return Ok(());
     }
@@ -449,7 +477,11 @@ async fn verify_published_factors(
             &published,
             &plan,
             &source["parameters"],
-            minute_mean || is_blend(entry) || is_threshold(entry) || is_dual(entry),
+            minute_mean
+                || is_blend(entry)
+                || is_threshold(entry)
+                || is_dual(entry)
+                || is_conditional(entry),
         )?;
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
@@ -618,7 +650,8 @@ fn revision(draft: &Value, digest: &str) -> Value {
 }
 
 fn decode(raw: &str) -> Result<Value> {
-    parse_record(raw.as_bytes(), LIMIT).map_err(|_| Error::Corrupt)
+    // 保存结果与草稿读取 PostgreSQL 展开后的 jsonb 文本，沿用存储层的记录预算。
+    parse_record(raw.as_bytes(), crate::storage::PREPARATION_LIMIT).map_err(|_| Error::Corrupt)
 }
 
 // 原命令、结果和回执在单笔查回与整条保存历史中使用同一组证据。

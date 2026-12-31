@@ -134,7 +134,76 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["factors"].get("bbands_upper").is_some() {
+    if input["definition"]["params"]["cooldown_bars"]["integer"] == 4300 {
+        let flat = if perpetual { 3 } else { 2 };
+        assert_eq!(fills, 3);
+        assert!(
+            rows[flat..flat + 4300]
+                .iter()
+                .all(|r| r["reason"] == "cooldown" && r["conditions"]["entry"]["matched"] == true)
+        );
+        assert_eq!(rows[flat + 4300]["action"], "BUY");
+        assert_eq!(rows[flat + 4301]["order_status"], "EXPIRED");
+        assert_eq!(
+            signals::report(&members, &stats, "COOLDOWN", 0, 1).unwrap()["total"],
+            "4300"
+        );
+    } else if input["definition"]["params"].get("conditions").is_some() {
+        crate::admission::check_price_rows(&rows, perpetual);
+        assert_eq!(fills, 2);
+        let buy = rows.iter().position(|r| r["action"] == "BUY").unwrap();
+        let sell = rows.iter().position(|r| r["action"] == "SELL").unwrap();
+        assert!(buy < sell);
+        assert_eq!(rows[buy]["reason"], "condition-open");
+        assert_eq!(rows[0]["conditions"]["no_signal_reason"], "INPUT_NOT_READY");
+        assert_eq!(rows[buy]["conditions"]["entry"]["matched"], true);
+        assert_eq!(
+            rows[buy]["conditions"]["entry"]["items"][0]["left_value"],
+            rows[buy]["factors"]["price"]
+        );
+        assert_eq!(rows[sell + 1]["conditions"]["no_signal_reason"], "COOLDOWN");
+        for pos in [0, buy, sell, sell + 1] {
+            crate::http::assert_signal_row(&rows[pos]);
+        }
+        assert_eq!(
+            signals::rows(&members, &stats, buy..buy + 1).unwrap()[0],
+            rows[buy]
+        );
+        if input["factors"].get("donchian_upper").is_some() {
+            assert_eq!(
+                rows[buy]["conditions"]["entry"]["items"][0]["right_value"],
+                rows[buy - 1]["factors"]["donchian_upper"]
+            );
+        }
+        let trailing = input["definition"]["params"]
+            .get("trailing_stop_bps")
+            .is_some();
+        assert_eq!(
+            rows[sell]["reason"],
+            if trailing {
+                "trailing-stop"
+            } else {
+                "condition-close"
+            }
+        );
+        if trailing {
+            assert_eq!(
+                rows[buy]["conditions"]["entry"]["items"][0]["previous_left"],
+                rows[buy - 1]["factors"]["price"]
+            );
+            assert_eq!(
+                signals::report(&members, &stats, "TRAILING_STOP", 0, 1).unwrap()["items"][0],
+                rows[sell]
+            );
+        } else {
+            assert_eq!(rows[sell]["conditions"]["exit"]["matched"], true);
+        }
+        assert!(
+            rows[sell + 1..]
+                .iter()
+                .all(|r| r["reason"] == "cooldown" && r["action"].is_null())
+        );
+    } else if input["factors"].get("bbands_upper").is_some() {
         assert_eq!(fills, 1);
         assert!(
             rows[..19]

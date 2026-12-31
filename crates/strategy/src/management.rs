@@ -14,7 +14,9 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 5] = [
+pub const PARAMETERS: [&str; 7] = [
+    "cooldown_bars",
+    "trailing_stop_bps",
     "max_pending_bars",
     "cancel_on_reverse",
     "take_profit_bps",
@@ -24,6 +26,8 @@ pub const PARAMETERS: [&str; 5] = [
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub cooldown_bars: Option<i64>,
+    pub trailing_stop_bps: Option<i64>,
     pub max_pending_bars: Option<i64>,
     pub cancel_on_reverse: bool,
     pub take_profit_bps: Option<i64>,
@@ -49,7 +53,7 @@ impl Management {
             Some(StrategyParameter::Integer(value))
                 if match name {
                     "cancel_on_reverse" => matches!(value, 0 | 1),
-                    "stop_loss_bps" => (1..10000).contains(value),
+                    "stop_loss_bps" | "trailing_stop_bps" => (1..10000).contains(value),
                     _ => *value > 0,
                 } =>
             {
@@ -60,6 +64,8 @@ impl Management {
             )),
         };
         Ok(Self {
+            cooldown_bars: read("cooldown_bars")?,
+            trailing_stop_bps: read("trailing_stop_bps")?,
             max_pending_bars: read("max_pending_bars")?,
             cancel_on_reverse: read("cancel_on_reverse")? == Some(1),
             take_profit_bps: read("take_profit_bps")?,
@@ -74,7 +80,9 @@ impl Management {
             .count()
     }
     pub fn needs_price(self) -> bool {
-        self.take_profit_bps.is_some() || self.stop_loss_bps.is_some()
+        self.take_profit_bps.is_some()
+            || self.stop_loss_bps.is_some()
+            || self.trailing_stop_bps.is_some()
     }
 
     /// 成交可见当根为 0，后续完整的收盘回调每根加 1。
@@ -82,6 +90,7 @@ impl Management {
         self,
         held: i64,
         prices: Option<(&OnlyDecimal, &OnlyDecimal)>,
+        peak: Option<&OnlyDecimal>,
     ) -> StrategyResult<Option<&'static str>> {
         if self.needs_price() {
             let (cost, close) = prices.ok_or(StrategyError::InvalidInput(
@@ -101,6 +110,16 @@ impl Management {
             {
                 return Ok(Some("stop-loss"));
             }
+            if let Some(stop) = self.trailing_stop_bps {
+                let peak = peak
+                    .filter(|p| *p >= close)
+                    .ok_or(StrategyError::InvalidInput(
+                        "missing or inconsistent peak close",
+                    ))?;
+                if last <= only_multiply(peak, &(10000 - stop).to_string().parse()?)? {
+                    return Ok(Some("trailing-stop"));
+                }
+            }
             if let Some(take) = self.take_profit_bps
                 && last >= level(i128::from(take))?
             {
@@ -118,6 +137,8 @@ impl Management {
 pub struct OrderClock {
     pending: Option<(OnlyOrderRequestId, i64)>,
     held: Option<i64>,
+    peak: Option<OnlyDecimal>,
+    cooldown: i64,
     cancelling: Option<OnlyOrderRequestId>,
 }
 impl OrderClock {
@@ -128,6 +149,24 @@ impl OrderClock {
         decision: InstrumentDecision,
     ) -> StrategyResult<InstrumentDecision> {
         let long = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
+        // 只跟随可见持仓变化。卖出意图、撤单和未确认委托都不能启动冷却。
+        if long.is_none() {
+            if self.held.is_some() {
+                self.cooldown = rules.cooldown_bars.unwrap_or_default();
+            }
+            self.peak = None;
+        } else if rules.trailing_stop_bps.is_some() {
+            let close = ctx
+                .limit_basis
+                .ok_or(StrategyError::InvalidInput("missing close"))?
+                .close;
+            if close.is_zero() || close.is_negative() {
+                return Err(StrategyError::InvalidInput("invalid close"));
+            }
+            if self.peak.as_ref().is_none_or(|p| close > p) {
+                self.peak = Some(close.clone());
+            }
+        }
         self.held = long.map(|_| self.held.map_or(0, |n| n.saturating_add(1)));
         let order = match ctx.open_orders {
             [] => {
@@ -181,10 +220,15 @@ impl OrderClock {
         if decision.cancel_reason().is_some() {
             return Err(StrategyError::InvalidDecision("no pending entry"));
         }
+        if self.cooldown > 0 && long.is_none() {
+            self.cooldown -= 1;
+            return InstrumentDecision::hold("cooldown");
+        }
         if let Some(p) = long
             && let Some(reason) = rules.exit_reason(
                 self.held.unwrap_or_default(),
                 p.average_cost().zip(ctx.limit_basis.map(|b| b.close)),
+                self.peak.as_ref(),
             )?
         {
             let action = LongAction::Close(p.quantity().clone());
@@ -233,6 +277,7 @@ mod tests {
         unknown.remaining_quantity = None;
         let factors = StrategyFactors::new(BTreeMap::new());
         let mut ctx = InstrumentContext {
+            previous_factors: None,
             time: DecisionTime {
                 as_of: &now,
                 visible_until: &now,
@@ -284,6 +329,67 @@ mod tests {
             .unwrap();
         assert_eq!(sell.reason(), "max-holding");
         assert!(sell.quantity().unwrap().is_zero());
+        let cooling = Management {
+            cooldown_bars: Some(2),
+            ..policy
+        };
+        let buy = || InstrumentDecision::target_quantity("1".parse().unwrap(), "open").unwrap();
+        // 已请求平仓，仓位仍在时不得启动计时。
+        assert_eq!(
+            clock.apply(cooling, &ctx, buy()).unwrap().reason(),
+            "max-holding"
+        );
+        ctx.position = None;
+        for reason in ["cooldown", "cooldown", "open"] {
+            assert_eq!(clock.apply(cooling, &ctx, buy()).unwrap().reason(), reason);
+        }
+        let trailing = Management {
+            trailing_stop_bps: Some(100),
+            ..Default::default()
+        };
+        let peak = "120".parse().unwrap();
+        let normal = "100".parse().unwrap();
+        let tick = "0.01".parse().unwrap();
+        for (held, price, reason) in [
+            (true, &peak, "hold"),
+            (true, &normal, "trailing-stop"),
+            (false, &normal, "hold"),
+            (true, &normal, "hold"),
+        ] {
+            ctx.position = held.then_some(&position);
+            ctx.limit_basis = Some(crate::limits::LimitBasis {
+                close: price,
+                tick: &tick,
+            });
+            let decision = clock
+                .apply(trailing, &ctx, InstrumentDecision::hold("hold").unwrap())
+                .unwrap();
+            assert_eq!(decision.reason(), reason);
+        }
+    }
+    #[test]
+    fn trailing_stop_uses_exact_peak_and_fixed_stop_has_precedence() {
+        let policy = Management {
+            trailing_stop_bps: Some(250),
+            stop_loss_bps: Some(100),
+            take_profit_bps: Some(1),
+            ..Default::default()
+        };
+        let peak = "120".parse().unwrap();
+        let cost = "100".parse().unwrap();
+        for (close, reason) in [
+            ("117.000000000001", "take-profit"),
+            ("117", "trailing-stop"),
+            ("99", "stop-loss"),
+        ] {
+            assert_eq!(
+                policy
+                    .exit_reason(0, Some((&cost, &close.parse().unwrap())), Some(&peak))
+                    .unwrap(),
+                Some(reason)
+            );
+        }
+        assert!(policy.exit_reason(1, Some((&cost, &peak)), None).is_err());
     }
     #[test]
     fn exact_cost_boundaries_and_exit_precedence() {
@@ -302,16 +408,18 @@ mod tests {
         ] {
             assert_eq!(
                 policy
-                    .exit_reason(age, Some((&cost, &close.parse().unwrap())))
+                    .exit_reason(age, Some((&cost, &close.parse().unwrap())), None)
                     .unwrap(),
                 expected
             );
         }
-        assert!(policy.exit_reason(0, None).is_err());
+        assert!(policy.exit_reason(0, None, None).is_err());
         for (key, value) in [
             ("cancel_on_reverse", 2),
             ("max_pending_bars", 0),
             ("stop_loss_bps", 10000),
+            ("trailing_stop_bps", 10000),
+            ("cooldown_bars", 0),
             ("take_profit_bps", -1),
             ("max_holding_bars", 0),
         ] {

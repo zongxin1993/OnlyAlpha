@@ -1,5 +1,6 @@
 //! 策略作者回调、冻结定义和工件绑定。
 pub mod callback;
+pub mod conditions;
 pub mod definition;
 pub mod freeze;
 pub mod limits;

@@ -84,7 +84,7 @@ pub(crate) fn minute_factors(
         let field = &record[name];
         let factor = frozen_factor(name, field)?;
         let expr = factor.expression.expr();
-        if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
+        if is_blend(entry) || is_threshold(entry) || is_dual(entry) || is_conditional(entry) {
             weighted::nodes(expr)?;
             if expr.minimum_observations() > count {
                 return Err(Error::Conflict);
@@ -110,11 +110,18 @@ pub(crate) fn minute_factors(
 
 pub(super) fn threshold_parameters(definition: &StrategyDefinition, entry: &str) -> Result<()> {
     let quantity = match entry {
-        SPOT_THRESHOLD_ENTRY | SPOT_DUAL_ENTRY => "target_quantity",
-        USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY => "quantity",
+        SPOT_THRESHOLD_ENTRY | SPOT_DUAL_ENTRY | SPOT_CONDITIONAL_ENTRY => "target_quantity",
+        USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY | USDM_CONDITIONAL_ENTRY => "quantity",
         _ => return Err(Error::Invalid),
     };
     let params = definition.params();
+    if is_conditional(entry) {
+        if !trade_fields(params, quantity, 4) {
+            return Err(Error::Invalid);
+        }
+        onlyalpha_strategy::conditions::plan(params).map_err(|_| Error::Invalid)?;
+        return Ok(());
+    }
     if is_dual(entry) {
         if !trade_fields(params, quantity, 7) {
             return Err(Error::Invalid);
@@ -172,9 +179,17 @@ pub(crate) fn minute_callback(
     calendar: &OnlyTradingCalendar,
 ) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
     let valid = |id: &str| match entry {
-        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY
-        | SPOT_DUAL_ENTRY => crate::market_source::spot_pair(id),
-        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY
+        SPOT_MINUTE_ENTRY
+        | MOVING_AVERAGE_ENTRY
+        | SPOT_BLEND_ENTRY
+        | SPOT_THRESHOLD_ENTRY
+        | SPOT_DUAL_ENTRY
+        | SPOT_CONDITIONAL_ENTRY => crate::market_source::spot_pair(id),
+        USDM_MINUTE_ENTRY
+        | USDM_BLEND_ENTRY
+        | USDM_THRESHOLD_ENTRY
+        | USDM_DUAL_ENTRY
+        | USDM_CONDITIONAL_ENTRY
         | USDM_MEAN_ENTRY => id == crate::integration::USDM_INSTRUMENT,
         _ => false,
     };
@@ -182,7 +197,7 @@ pub(crate) fn minute_callback(
     let times = if is_blend(entry) {
         blend_weights(&parsed, entry)?;
         None
-    } else if is_threshold(entry) || is_dual(entry) {
+    } else if is_threshold(entry) || is_dual(entry) || is_conditional(entry) {
         threshold_parameters(&parsed, entry)?;
         None
     } else if entry == USDM_MEAN_ENTRY {
@@ -589,7 +604,7 @@ mod tests {
             crate::runtime_generation::minute_rule_binding(&installation, model, start, end)
                 .unwrap();
         let mut submitted = json!({
-            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY,SPOT_THRESHOLD_ENTRY,SPOT_DUAL_ENTRY]},"model":sample,"model_sha256":digest(&sample),
+            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY,SPOT_THRESHOLD_ENTRY,SPOT_DUAL_ENTRY,SPOT_CONDITIONAL_ENTRY]},"model":sample,"model_sha256":digest(&sample),
                 "market_rule":installation,"runtime_generation_fingerprint":request["generation"],"release_manifest_fingerprint":pin,"artifact_sha256":image},
             "start_ns":start,"end_ns":end,"source":request["source"],"strategy_revision":pin,"definition":definition,
             "runtime_work_id":request["run_id"],"generation":request["generation"],"factors":request["factors"],

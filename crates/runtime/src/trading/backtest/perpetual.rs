@@ -454,9 +454,11 @@ impl OnlyAlphaRuntime {
             request.configuration,
             factors,
             PerpetualStrategy {
-                tick: if ["buy_offset_bps", "take_profit_bps", "stop_loss_bps"]
-                    .iter()
-                    .any(|k| definition.params().contains_key(*k))
+                tick: if definition.params().contains_key("buy_offset_bps")
+                    || boundary(onlyalpha_strategy::management::Management::parse(
+                        definition.params(),
+                    ))?
+                    .needs_price()
                 {
                     Some(
                         super::boundary(
