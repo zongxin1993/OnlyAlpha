@@ -957,18 +957,34 @@ fn check_partial_exit(
             original.parse::<BigDecimal>().unwrap()
         );
         assert_eq!(details["open_position"]["quantity"], original);
-        assert!(details["open_position"]["detail"]["partial_exit"].is_null());
+        assert_eq!(
+            details["open_position"]["detail"]["partial_exits"],
+            json!([])
+        );
         assert_eq!(trace.risk["partial_exit_count"], "0");
         return;
     }
     let first = &rows[3];
     let q = |s: &str| s.parse::<BigDecimal>().unwrap();
-    let (initial, sell, rest) = if perpetual {
-        ("0.003", "0.001", "0.002")
-    } else {
-        ("0.00338", "0.00169", "0.00169")
+    let staged = params.get("second_partial_take_profit_bps").is_some();
+    let jump = params["second_partial_take_profit_bps"]["integer"] == 9;
+    let cancel_second = params["sell_offset_bps"]["integer"] == 4;
+    // 独立按冻结手数核算。第二档基于初仓的 70%，不是第一档余量的 35%。
+    let (initial, sell, rest) = match (perpetual, staged, jump) {
+        (true, _, true) => ("0.003", "0.002", "0.001"),
+        (true, _, false) => ("0.003", "0.001", "0.002"),
+        (false, _, true) => ("0.00338", "0.00236", "0.00102"),
+        (false, true, false) => ("0.00338", "0.00118", "0.00220"),
+        (false, false, false) => ("0.00338", "0.00169", "0.00169"),
     };
-    assert_eq!(first["reason"], "partial-take-profit");
+    assert_eq!(
+        first["reason"],
+        if jump {
+            "partial-take-profit-2"
+        } else {
+            "partial-take-profit"
+        }
+    );
     assert_eq!(amount(&first["order_quantity"]).unwrap(), q(sell));
     assert_eq!(
         amount(&first["management"]["position_quantity"]).unwrap(),
@@ -999,7 +1015,7 @@ fn check_partial_exit(
         assert_eq!(rows[5]["reason"], "partial-exit-cancel");
         assert_eq!(rows[6]["reason"], "take-profit");
         assert_eq!(amount(&rows[6]["order_quantity"]).unwrap(), q(initial));
-        assert!(rows[6]["management"]["partial_exit"]["filled_ns"].is_null());
+        assert!(rows[6]["management"]["partial_exit"]["stages"][0]["filled_ns"].is_null());
         let cancel = signals::report(
             test_projection(),
             members,
@@ -1014,7 +1030,9 @@ fn check_partial_exit(
     }
     let trailing = params.get("trailing_after_partial").is_some();
     let state = &rows[4]["management"];
-    assert_eq!(state["partial_exit"]["filled_ns"], rows[4]["timestamp_ns"]);
+    let stages = &state["partial_exit"]["stages"];
+    assert_eq!(array(stages).unwrap().len(), if staged { 2 } else { 1 });
+    assert_eq!(stages[0]["filled_ns"], rows[4]["timestamp_ns"]);
     assert_eq!(
         amount(&state["partial_exit"]["reduced_quantity"]).unwrap(),
         q(sell)
@@ -1027,8 +1045,64 @@ fn check_partial_exit(
         amount(&state["breakeven_stop"]).unwrap(),
         amount(&state["average_cost"]).unwrap()
     );
-    assert_eq!(state["trailing_stop"].is_string(), trailing);
-    let at = if trailing { 8 } else { 5 };
+    // 两档由同一笔成交完成时，保本和第二档的移动保护在同一根收盘可见。
+    let trailing_at = if staged && !jump { 5 } else { 4 };
+    assert_eq!(
+        state["trailing_stop"].is_string(),
+        trailing && trailing_at == 4
+    );
+    let mut trades = vec![(1, initial), (3, sell)];
+    let mut tail = rest;
+    if staged {
+        let second = &rows[if jump { 3 } else { 4 }];
+        assert_eq!(second["reason"], "partial-take-profit-2");
+        assert_eq!(stages[1]["cumulative_close_bps"], "7000");
+        let page = signals::report(
+            test_projection(),
+            members,
+            stats,
+            "SECOND_PARTIAL_TAKE_PROFIT",
+            0,
+            1,
+        )
+        .unwrap();
+        assert_eq!(page["items"][0], *second);
+        let next = &rows[5]["management"];
+        if jump {
+            assert_eq!(stages[1]["filled_ns"], rows[4]["timestamp_ns"]);
+        } else {
+            assert!(stages[1]["filled_ns"].is_null());
+            assert_eq!(amount(&second["order_quantity"]).unwrap(), q(sell));
+            if cancel_second {
+                assert_eq!(second["order_status"], "CANCELLED");
+                assert_eq!(rows[5]["reason"], "partial-exit-cancel");
+                assert!(rows[6]["management"]["partial_exit"]["stages"][1]["filled_ns"].is_null());
+                assert_eq!(
+                    second["lifecycle"]["terminal_reason"],
+                    "partial-exit-cancel"
+                );
+            } else {
+                trades.push((4, sell));
+                tail = if perpetual { "0.001" } else { "0.00102" };
+                assert_eq!(
+                    next["partial_exit"]["stages"][1]["filled_ns"],
+                    rows[5]["timestamp_ns"]
+                );
+                assert_eq!(amount(&next["position_quantity"]).unwrap(), q(tail));
+                assert_eq!(next["trailing_stop"].is_string(), trailing);
+                assert_eq!(next["held_bars"], 3);
+                assert_eq!(next["entry_control"]["daily_entries"], "1");
+                assert_eq!(next["cooldown_remaining"], "0");
+            }
+        }
+    }
+    let at = if trailing {
+        8
+    } else if cancel_second {
+        6
+    } else {
+        5
+    };
     let final_exit = &rows[at];
     assert_eq!(
         final_exit["reason"],
@@ -1038,22 +1112,35 @@ fn check_partial_exit(
             "take-profit"
         }
     );
-    assert_eq!(amount(&final_exit["order_quantity"]).unwrap(), q(rest));
+    assert_eq!(amount(&final_exit["order_quantity"]).unwrap(), q(tail));
     assert_eq!(rows[at + 1]["reason"], "cooldown");
     let cycle = &details["items"][0];
-    assert_eq!(cycle["fill_count"], "3");
+    assert_eq!(cycle["fill_count"], (trades.len() + 1).to_string());
     let legs = &cycle["attribution"];
-    assert_eq!(legs["partial_exit"]["trade"], first["trades"][0]);
+    let partials = array(&legs["partial_exits"]).unwrap();
+    assert_eq!(partials.len(), trades.len() - 1);
+    for (leg, (i, _)) in partials.iter().zip(&trades[1..]) {
+        assert_eq!(leg["trade"], rows[*i]["trades"][0]);
+        assert_eq!(leg["signal"]["reason"], rows[*i]["reason"]);
+    }
     assert_eq!(legs["exit"]["trade"], final_exit["trades"][0]);
     assert_eq!(
         legs["risk"]["breakeven_activated_ns"],
         rows[4]["timestamp_ns"]
     );
     let value = |i: usize| amount(&rows[i]["trades"][0]["price"]).unwrap();
-    let gross = value(3) * q(sell) + value(at) * q(rest) - value(1) * q(initial);
-    assert_eq!(amount(&cycle["gross_pnl"]).unwrap(), gross);
+    if trailing {
+        assert_eq!(
+            legs["risk"]["trailing_activated_ns"],
+            rows[trailing_at]["timestamp_ns"]
+        );
+    }
+    trades.push((at, tail));
+    let mut gross = q("0");
     let mut fees = q("0");
-    for (i, size) in [(1, initial), (3, sell), (at, rest)] {
+    for (i, size) in trades {
+        assert_eq!(amount(&rows[i]["trades"][0]["quantity"]).unwrap(), q(size));
+        gross += value(i) * if i == 1 { -q(size) } else { q(size) };
         let charged = &rows[i]["trades"][0]["fees"];
         if perpetual {
             let fee =
@@ -1064,11 +1151,17 @@ fn check_partial_exit(
             assert_eq!(charged, &json!({}));
         }
     }
+    assert_eq!(amount(&cycle["gross_pnl"]).unwrap(), gross);
     assert_eq!(amount(&cycle["fees"]).unwrap(), fees);
     assert_eq!(amount(&legs["pnl_after_funding"]).unwrap(), gross - fees);
     let fills = rows
         .iter()
-        .filter(|r| r["reason"] == "partial-take-profit" && r["order_status"] == "FILLED")
+        .filter(|r| {
+            matches!(
+                r["reason"].as_str(),
+                Some("partial-take-profit" | "partial-take-profit-2")
+            ) && r["order_status"] == "FILLED"
+        })
         .count();
     assert_eq!(trace.risk["partial_exit_count"], fills.to_string());
     let partial = analysis::position_report(test_projection(), members, stats, 1, 1).unwrap();

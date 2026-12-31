@@ -8,6 +8,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, funding::funding_time_ns, market::OnlyFundingRateFact,
 };
 use onlyalpha_json::{Value, json};
+use onlyalpha_strategy::partial::PartialStage;
 use std::collections::BTreeMap;
 
 fn source(row: &Value) -> Value {
@@ -55,7 +56,7 @@ pub(super) fn positions(
 #[derive(Default)]
 struct Round {
     entry: Value,
-    partial_exit: Value,
+    partial_exits: Vec<Value>,
     exit: Value,
     plan: Value,
     initial_stop: Value,
@@ -146,13 +147,13 @@ impl Round {
         )
     }
     fn remaining(&self) -> Result<Decimal> {
-        let bought = decimal(&self.entry["trade"]["quantity"])?;
-        if self.partial_exit.is_null() {
-            return Ok(bought);
+        let mut held = decimal(&self.entry["trade"]["quantity"])?;
+        for leg in &self.partial_exits {
+            let sold = decimal(&leg["trade"]["quantity"])?;
+            ensure(sold > 0 && held > sold)?;
+            held -= sold;
         }
-        let sold = decimal(&self.partial_exit["trade"]["quantity"])?;
-        ensure(sold > 0 && bought > sold)?;
-        Ok(bought - sold)
+        Ok(held)
     }
     fn open(&self, position: &mut Value) -> Result<()> {
         let buy = &self.entry["trade"];
@@ -169,27 +170,39 @@ impl Round {
                 &((decimal(close)? - decimal(&buy["price"])?) * decimal(&position["quantity"])?),
             ))
         };
-        position["detail"] = json!({"entry":self.entry,"partial_exit":self.partial_exit,"average_cost":buy["price"],"last_close":close,
+        position["detail"] = json!({"entry":self.entry,"partial_exits":self.partial_exits,"average_cost":buy["price"],"last_close":close,
         "floating_pnl":floating,"held_bars":self.latest["held_bars"],"risk":self.risk(None)?});
         Ok(())
     }
 
     fn fill(&mut self, row: &Value, fill: &Value) -> Result<()> {
-        let leg = match text(&fill["side"])? {
-            "BUY" => {
-                self.plan = row["management"].clone();
-                &mut self.entry
-            }
-            "SELL" if row["reason"] == "partial-take-profit" => {
-                ensure(!self.entry.is_null() && self.exit.is_null())?;
-                &mut self.partial_exit
-            }
-            "SELL" => &mut self.exit,
-            _ => return Err(Error::Integrity),
-        };
-        ensure(leg.is_null())?;
         let value = decimal(&fill["price"])? * decimal(&fill["quantity"])?;
-        *leg = json!({"signal":source(row),"trade":fill,"amount":amount(&value)});
+        let leg = json!({"signal":source(row),"trade":fill,"amount":amount(&value)});
+        let stage = row["reason"].as_str().and_then(PartialStage::from_reason);
+        match text(&fill["side"])? {
+            "BUY" => {
+                ensure(self.entry.is_null() && self.exit.is_null() && stage.is_none())?;
+                self.plan = row["management"].clone();
+                self.entry = leg;
+            }
+            "SELL" => {
+                ensure(!self.entry.is_null() && self.exit.is_null())?;
+                if let Some(stage) = stage {
+                    let last = self.partial_exits.last().and_then(|leg| {
+                        leg["signal"]["reason"]
+                            .as_str()
+                            .and_then(PartialStage::from_reason)
+                    });
+                    ensure(Some(stage) > last)?;
+                    let sold = decimal(&fill["quantity"])?;
+                    ensure(sold > 0 && sold < self.remaining()?)?;
+                    self.partial_exits.push(leg);
+                } else {
+                    self.exit = leg;
+                }
+            }
+            _ => return Err(Error::Integrity),
+        }
         Ok(())
     }
 
@@ -209,7 +222,7 @@ impl Round {
         let rate =
             (&pnl / decimal(&self.entry["amount"])?).with_scale_round(12, RoundingMode::HalfEven);
         Ok(
-            json!({"risk":risk,"entry":self.entry,"partial_exit":self.partial_exit,"exit":self.exit,"max_float_pnl":amount(&self.high),
+            json!({"risk":risk,"entry":self.entry,"partial_exits":self.partial_exits,"exit":self.exit,"max_float_pnl":amount(&self.high),
             "min_float_pnl":amount(&self.low),"funding":flows.map(|_|amount(&cash)),
             "pnl_after_funding":amount(&pnl),"return_rate":rate.to_plain_string()}),
         )
@@ -302,7 +315,7 @@ impl RiskSummary {
                     self.entry = Some((at, row["management"]["planned_risk"].clone()));
                 }
                 "SELL" => {
-                    if row["reason"] == "partial-take-profit" {
+                    if PartialStage::from_reason(text(&row["reason"])?).is_some() {
                         ensure(
                             self.entry.is_some()
                                 && position.get("closed").is_none()
@@ -426,9 +439,20 @@ fn partial_exit_preserves_open_tail_and_accounts_for_both_funding_periods() {
     assert!(round.open(&mut tail).is_err());
     tail["quantity"] = json!("2");
     round.open(&mut tail).unwrap();
-    assert_eq!(tail["detail"]["partial_exit"]["trade"], sell);
+    assert_eq!(tail["detail"]["partial_exits"][0]["trade"], sell);
     assert_eq!(tail["detail"]["floating_pnl"], "6.00000000");
-    let exit = json!({"side":"SELL","price":"52","quantity":"2","event_ns":"30","applied_ns":"31"});
+    let second =
+        json!({"side":"SELL","price":"52","quantity":"1","event_ns":"24","applied_ns":"25"});
+    let step = json!({"reason":"partial-take-profit-2"});
+    round.fill(&step, &second).unwrap();
+    assert!(round.fill(&first, &sell).is_err());
+    assert!(round.fill(&step, &second).is_err());
+    assert!(round.open(&mut tail).is_err());
+    tail["quantity"] = json!("1");
+    round.open(&mut tail).unwrap();
+    assert_eq!(tail["detail"]["partial_exits"][1]["trade"], second);
+    assert_eq!(tail["detail"]["floating_pnl"], "3.00000000");
+    let exit = json!({"side":"SELL","price":"52","quantity":"1","event_ns":"30","applied_ns":"31"});
     round.fill(&json!({"reason":"take-profit"}), &exit).unwrap();
     let detail = round
         .finish(
@@ -442,7 +466,7 @@ fn partial_exit_preserves_open_tail_and_accounts_for_both_funding_periods() {
         .unwrap();
     assert_eq!(detail["funding"], "-3.00000000");
     assert_eq!(detail["pnl_after_funding"], "5.00000000");
-    assert_eq!(detail["partial_exit"]["trade"], sell);
+    assert_eq!(detail["partial_exits"], tail["detail"]["partial_exits"]);
     assert_eq!(detail["exit"]["trade"], exit);
 }
 

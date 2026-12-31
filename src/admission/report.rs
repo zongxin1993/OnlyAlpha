@@ -220,6 +220,7 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "ENTRY_BLOCKED"
                         | "ENTRY_RESUMED"
                         | "PARTIAL_TAKE_PROFIT"
+                        | "SECOND_PARTIAL_TAKE_PROFIT"
                         | "PARTIAL_EXIT_CANCEL") => name,
                         _ => return Err(Error::Invalid),
                     },
@@ -761,6 +762,7 @@ mod tests {
             "ENTRY_BLOCKED",
             "ENTRY_RESUMED",
             "PARTIAL_TAKE_PROFIT",
+            "SECOND_PARTIAL_TAKE_PROFIT",
             "PARTIAL_EXIT_CANCEL",
         ] {
             body["filter"] = json!(filter);

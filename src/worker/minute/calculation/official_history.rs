@@ -650,18 +650,22 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
     };
     let (hints, mut extra) = crate::admission::templates::sample(
         spot,
-        if example == "partial_cancel" {
-            "partial_profit"
-        } else {
-            example
+        match example {
+            "partial_cancel" => "partial_profit",
+            "partial_jump" => "partial_staged",
+            "partial_second_cancel" => "partial_ladder",
+            _ => example,
         },
     );
-    // 提高本组卖出限价，令首档挂单持续到触发第二档，核对撤回与按余仓重发。
-    if example == "partial_cancel" {
-        extra.insert(
-            "sell_offset_bps".into(),
-            super::StrategyParameter::Integer(10),
-        );
+    // 同一组官方收盘，分别覆盖跳档、首档挂单冲突和第二档挂单冲突。
+    let override_value = match example {
+        "partial_cancel" => Some(("sell_offset_bps", 10)),
+        "partial_second_cancel" => Some(("sell_offset_bps", 4)),
+        "partial_jump" => Some(("second_partial_take_profit_bps", 9)),
+        _ => None,
+    };
+    if let Some((name, value)) = override_value {
+        extra.insert(name.into(), super::StrategyParameter::Integer(value));
     }
     for (alias, hint) in hints.as_object().unwrap() {
         let asset = hint["asset"].as_str().unwrap();
@@ -712,6 +716,19 @@ pub(crate) fn check_partial(events: &[&Value]) {
     if cancelled {
         assert_eq!(last["time"], start + 7 * super::MINUTE);
         assert_eq!(qty(last), qty(first));
+    } else if qty(partial) + qty(last) < qty(first) {
+        let exit = orders.next().unwrap();
+        assert_eq!(last["time"], start + 5 * super::MINUTE);
+        assert_eq!(exit["payload"]["request"]["side"], "SELL");
+        if events
+            .iter()
+            .any(|e| e["op"] == "CANCEL" && e["payload"]["order"] == last["payload"]["order"])
+        {
+            assert_eq!(exit["time"], start + 7 * super::MINUTE);
+            assert_eq!(qty(partial) + qty(exit), qty(first));
+        } else {
+            assert_eq!(qty(partial) + qty(last) + qty(exit), qty(first));
+        }
     } else {
         assert_eq!(qty(partial) + qty(last), qty(first));
     }

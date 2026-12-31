@@ -437,6 +437,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "ENTRY_BLOCKED",
                     "ENTRY_RESUMED",
                     "PARTIAL_TAKE_PROFIT",
+                    "SECOND_PARTIAL_TAKE_PROFIT",
                     "PARTIAL_EXIT_CANCEL"
                 ])
             );

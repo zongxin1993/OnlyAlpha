@@ -280,6 +280,22 @@ fn official_three_day_partial_trailing_spot() {
 fn official_three_day_partial_cancel_spot() {
     check_compound_spot("partial_cancel")
 }
+#[test]
+fn official_three_day_partial_ladder_spot() {
+    check_compound_spot("partial_ladder")
+}
+#[test]
+fn official_three_day_partial_staged_spot() {
+    check_compound_spot("partial_staged")
+}
+#[test]
+fn official_three_day_partial_jump_spot() {
+    check_compound_spot("partial_jump")
+}
+#[test]
+fn official_three_day_partial_second_cancel_spot() {
+    check_compound_spot("partial_second_cancel")
+}
 fn check_compound_spot(example: &str) {
     use crate::worker::minute::{
         calculation::{self, official_history},

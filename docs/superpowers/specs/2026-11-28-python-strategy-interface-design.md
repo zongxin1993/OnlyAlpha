@@ -64,7 +64,7 @@
 
 ### 独立开平与撤单
 
-使用[分批止盈](../../manual-backtest-strategy-validation.md#分批止盈)时，现货均线多头信号维持实际余仓。Python 示例用 `ctx.should_observe_exit()` 判断减仓挂单期间是否继续传递清仓信号。状态未知时只观察，宿主按原委托身份等待确认。Rust 的 `long_when` 和权重策略采用同一规则。宿主负责撤单、等待确认和重算卖量，按可见成交启用保护。示例不自行维护首档状态。
+使用[分批止盈](../../manual-backtest-strategy-validation.md#分批止盈)时，现货均线多头信号维持实际余仓。Python 示例用 `ctx.should_observe_exit()` 判断减仓挂单期间是否继续传递清仓信号。状态未知时只观察，宿主按原委托身份等待确认。Rust 的 `long_when` 和权重策略采用同一规则。宿主负责撤单、等待确认和重算卖量，按可见成交启用保护。示例不自行计算各档卖量。两种语言的条件策略共用 `partial_ladder` 和 `partial_staged` 的冻结参数，跳档后只按实际余仓继续决策。
 
 条件策略的 Python 与 Rust 示例都只返回当前意图。使用 `ema_daily` 或 `macd_session` 时，作者无需在回调中累计盈亏或重建跨日状态。Runtime 在同一订单管理步骤按冻结的[开仓限制](../../strategy.md#分钟回测策略)决定是否保留买入意图或发起撤单。平仓意图不受这些限制影响。
 

@@ -978,6 +978,13 @@ fn check_report_responses() {
     );
     filtered["filter"] = json!("SHORT");
     assert!(routes::input::<BacktestSignalsQuery>(&filtered).is_err());
+    filtered["filter"] = json!("SECOND_PARTIAL_TAKE_PROFIT");
+    assert_eq!(
+        routes::input::<BacktestSignalsQuery>(&filtered).unwrap(),
+        filtered
+    );
+    let old = json!({"initial_quantity":"3","reduced_quantity":"1","trigger_price":"101","filled_ns":"42"});
+    assert!(decode::<PartialExitState>(&old).is_err());
     assert!(decode::<BacktestSignals>(&signals).is_ok());
     signals["items"][0]["factors"]["fast"] = json!(1.0);
     assert!(decode::<BacktestSignals>(&signals).is_err());
@@ -1664,7 +1671,7 @@ fn strict_grants_and_exact_protocol_values() {
         .record()
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
-    assert_eq!(listing["items"].as_array().unwrap().len(), 16);
+    assert_eq!(listing["items"].as_array().unwrap().len(), 18);
     assert!(decode::<StrategyTemplates>(&listing).is_ok());
     check_factor_roles();
     check_report_responses();

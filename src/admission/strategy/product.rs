@@ -1233,6 +1233,20 @@ pub(super) mod tests {
             bad["strategy_parameters"][name] = json!({"integer":"2"});
             assert!(validate_strategy_plan(&bad).is_err());
         }
+        let params = &mut plan["strategy_parameters"];
+        params["second_partial_take_profit_bps"] = json!({"integer":"60"});
+        params["second_partial_close_bps"] = json!({"integer":"3000"});
+        params["trailing_after_partial"] = json!({"integer":"2"});
+        validate_strategy_plan(&plan).unwrap();
+        for (name, value) in [
+            ("second_partial_take_profit_bps", "80"),
+            ("second_partial_close_bps", "5000"),
+            ("breakeven_after_partial", "3"),
+        ] {
+            let mut bad = plan.clone();
+            bad["strategy_parameters"][name] = json!({"integer":value});
+            assert!(validate_strategy_plan(&bad).is_err());
+        }
         plan["strategy_parameters"]["hold_bars"] = json!({"integer":"1"});
         assert!(validate_strategy_plan(&plan).is_err());
     }

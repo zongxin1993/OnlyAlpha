@@ -145,13 +145,16 @@ impl Trace {
                 &json!([
                     partial,
                     row["reason"].as_str().filter(|r| r.starts_with("partial-")),
-                    (row["reason"] == "partial-take-profit").then(|| {
-                        [
-                            &row["target_quantity"],
-                            &row["order_quantity"],
-                            &row["limit_price"],
-                        ]
-                    })
+                    row["reason"]
+                        .as_str()
+                        .and_then(onlyalpha_strategy::partial::PartialStage::from_reason)
+                        .map(|_| {
+                            [
+                                &row["target_quantity"],
+                                &row["order_quantity"],
+                                &row["limit_price"],
+                            ]
+                        })
                 ]),
             ));
         }
@@ -423,7 +426,7 @@ fn partial_exit_tracks_visible_state_before_the_next_decision() {
     let (mut left, mut right) = (Trace::sample(), Trace::sample());
     for (trace, qty) in [(&mut left, "0"), (&mut right, "1")] {
         trace.decision(json!({"timestamp_ns":"9","reason":"hold",
-            "management":{"partial_exit":{"trigger_price":"105","initial_quantity":"3","reduced_quantity":qty}}}),false).unwrap();
+            "management":{"partial_exit":{"stages":[{"stage":1,"trigger_price":"105","cumulative_close_bps":"5000","filled_ns":null}],"initial_quantity":"3","reduced_quantity":qty}}}),false).unwrap();
     }
     let difference = left.compare(&right).unwrap();
     assert_eq!(difference["partial_exit_ns"], "9");

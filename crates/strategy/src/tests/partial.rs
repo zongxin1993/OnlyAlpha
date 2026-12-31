@@ -29,8 +29,36 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
     let part = ("partial_close_bps", 5000);
     let arm = ("breakeven_after_partial", 1);
     let trail = ("trailing_after_partial", 1);
+    let second = ("second_partial_take_profit_bps", 200);
+    let extra = ("second_partial_close_bps", 3000);
+    let delayed = ("trailing_after_partial", 2);
+    let gap = ("trailing_stop_bps", 50);
     for pairs in [
         vec![first],
+        vec![second, extra],
+        vec![first, part, second],
+        vec![first, part, extra],
+        vec![first, part, second, ("second_partial_close_bps", 5000)],
+        vec![first, part, ("second_partial_take_profit_bps", 100), extra],
+        vec![first, part, second, extra, ("take_profit_bps", 200)],
+        vec![first, part, delayed, gap],
+        vec![first, part, second, extra, delayed],
+        vec![
+            first,
+            part,
+            second,
+            extra,
+            gap,
+            ("trailing_after_partial", 3),
+        ],
+        vec![
+            first,
+            part,
+            second,
+            extra,
+            ("breakeven_after_partial", 2),
+            ("breakeven_offset_bps", 200),
+        ],
         vec![part],
         vec![first, ("partial_close_bps", 10000)],
         vec![part, ("partial_take_profit_bps", 0)],
@@ -49,6 +77,7 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
     ] {
         assert!(parse(&pairs).is_err(), "{pairs:?}");
     }
+    assert!(parse(&[first, part, second, extra, delayed, gap, arm]).is_ok());
     let rules = parse(&[
         first,
         part,
@@ -65,9 +94,9 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
         rules.partial.unwrap().line(&cost).unwrap(),
         "101".parse().unwrap()
     );
-    let exit = |reduced, price: &str| {
+    let exit = |reduced: bool, price: &str| {
         rules
-            .for_position(reduced)
+            .for_position(reduced.then_some(PartialStage::First))
             .exit_reason(1, Some((&cost, &price.parse().unwrap())), Some(&peak), None)
             .unwrap()
     };
@@ -122,12 +151,11 @@ fn partial_exit_rounds_down_by_lot_and_keeps_remainder() {
     assert!(split_lots(&q("1"), 10000, &q("0.01")).is_err());
 }
 
-#[test]
-fn both_sides_of_a_split_must_be_tradable() {
+fn limit_rules() -> OnlyStaticLimitRules {
     // 受控规则，最小 2 手，名义额至少为 5。
     use onlyalpha_domain::market_rules::OnlyStaticLimitRulesInput;
     let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
-    let rules = OnlyStaticLimitRules::new(OnlyStaticLimitRulesInput {
+    OnlyStaticLimitRules::new(OnlyStaticLimitRulesInput {
         instrument_id: "A.X".parse().unwrap(),
         binding: "1".repeat(64),
         policy: "2".repeat(64),
@@ -144,13 +172,18 @@ fn both_sides_of_a_split_must_be_tradable() {
         maximum_notional: None,
         multiplier: q("1"),
     })
-    .unwrap();
+    .unwrap()
+}
+#[test]
+fn both_sides_of_a_split_must_be_tradable() {
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let rules = limit_rules();
     let split = |bps, price| {
         PartialExit {
             trigger_bps: 100,
             close_bps: bps,
         }
-        .split(&q("0.10"), &q(price), &rules)
+        .split(&q("0.10"), &q("0.10"), &q(price), &rules)
         .unwrap()
     };
     for bps in [1000, 9000] {
@@ -160,6 +193,27 @@ fn both_sides_of_a_split_must_be_tradable() {
         assert!(split(bps, "100").is_none());
     }
     assert!(split(5000, "100").is_some());
+    // 初仓 11 手，每档 35%。首档 3 手，累计 7 手，第二档必须再卖 4 手。
+    let cumulative = PartialExit {
+        trigger_bps: 200,
+        close_bps: 7000,
+    };
+    let delta = |held, limit| {
+        cumulative
+            .split(&q("0.11"), &q(held), &q(limit), &rules)
+            .unwrap()
+    };
+    assert_eq!(
+        delta("0.08", "200"),
+        Some(Reduction {
+            sell: q("0.04"),
+            remaining: q("0.04")
+        })
+    );
+    assert_eq!(delta("0.11", "200").unwrap().sell, q("0.07"));
+    assert!(delta("0.08", "100").is_none());
+    assert!(delta("0.04", "200").is_none());
+    assert!(delta("0.05", "500").is_none());
     with_pending_partial(|ctx, _| {
         let close = q("101");
         let active = InstrumentContext {
@@ -185,6 +239,403 @@ fn both_sides_of_a_split_must_be_tradable() {
             contract.order_intent().unwrap().contract_quantity(),
             Some(&q("1.5"))
         );
+    });
+}
+
+#[test]
+fn two_targets_use_visible_fills_and_exit_the_actual_tail() {
+    with_pending_partial(|ctx, _| {
+        let grid = limit_rules();
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let params = |n| StrategyParameter::Integer(n);
+        let mut values = ctx.params.clone();
+        for (name, n) in [
+            ("second_partial_take_profit_bps", 200),
+            ("second_partial_close_bps", 2000),
+            ("take_profit_bps", 300),
+            ("breakeven_after_partial", 1),
+            ("trailing_after_partial", 2),
+            ("trailing_stop_bps", 50),
+        ] {
+            values.insert(name.into(), params(n));
+        }
+        let policy = Management::parse(&values).unwrap();
+        let apply = |clock: &mut OrderClock, held: &str, close: &str, orders: &[OpenOrder]| {
+            let position =
+                ReadonlyPosition::new(ctx.instrument.clone(), q(held), Some(q("100"))).unwrap();
+            let price = q(close);
+            let view = InstrumentContext {
+                time: ctx.time.clone(),
+                params: &values,
+                position: Some(&position),
+                open_orders: orders,
+                limit_basis: Some(LimitBasis {
+                    close: &price,
+                    tick: grid.price_tick(),
+                    rules: Some(&grid),
+                }),
+                ..ctx
+            };
+            clock
+                .apply(policy, &view, InstrumentDecision::hold("idle").unwrap())
+                .unwrap()
+        };
+        for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+            let check = |decision: InstrumentDecision, reason, target, qty| {
+                assert_eq!(decision.reason(), reason);
+                if mode == ExitMode::SpotTarget {
+                    assert_eq!(decision.quantity(), Some(&q(target)));
+                } else {
+                    assert_eq!(
+                        decision.order_intent().unwrap().contract_quantity(),
+                        Some(&q(qty))
+                    );
+                }
+            };
+            let mut clock = OrderClock::new(mode);
+            check(
+                apply(&mut clock, "3", "101", &[]),
+                "partial-take-profit",
+                "1.5",
+                "1.5",
+            );
+            assert_eq!(apply(&mut clock, "3", "100", &[]).reason(), "idle");
+            check(
+                apply(&mut clock, "3", "101", &[]),
+                "partial-take-profit",
+                "1.5",
+                "1.5",
+            );
+            assert_eq!(apply(&mut clock, "1.5", "100.1", &[]).reason(), "idle");
+            check(
+                apply(&mut clock, "1.5", "102", &[]),
+                "partial-take-profit-2",
+                "0.9",
+                "0.6",
+            );
+            // 委托消失但持仓未减，第二档和移动保护都不能提前生效。
+            assert_eq!(apply(&mut clock, "1.5", "101", &[]).reason(), "idle");
+            check(
+                apply(&mut clock, "1.5", "102", &[]),
+                "partial-take-profit-2",
+                "0.9",
+                "0.6",
+            );
+            assert_eq!(apply(&mut clock, "0.9", "102", &[]).reason(), "idle");
+            check(
+                apply(&mut clock, "0.9", "101", &[]),
+                "trailing-stop",
+                "0",
+                "0.9",
+            );
+
+            let mut jump = OrderClock::new(mode);
+            check(
+                apply(&mut jump, "3", "102", &[]),
+                "partial-take-profit-2",
+                "0.9",
+                "2.1",
+            );
+            assert_eq!(apply(&mut jump, "0.9", "102", &[]).reason(), "idle");
+            check(
+                apply(&mut jump, "0.9", "100", &[]),
+                "breakeven-stop",
+                "0",
+                "0.9",
+            );
+            check(
+                apply(&mut OrderClock::new(mode), "3", "103", &[]),
+                "take-profit",
+                "0",
+                "3",
+            );
+
+            let mut cancel = OrderClock::new(mode);
+            apply(&mut cancel, "3", "101", &[]);
+            apply(&mut cancel, "1.5", "102", &[]);
+            let mut order = ctx.open_orders[0].clone();
+            order.remaining_quantity = Some(q("0.6"));
+            let pending = std::slice::from_ref(&order);
+            assert_eq!(
+                apply(&mut cancel, "1.5", "103", pending).cancel_reason(),
+                Some("partial-exit-cancel")
+            );
+            assert_eq!(
+                apply(&mut cancel, "1.5", "100", pending).reason(),
+                "cancel-pending"
+            );
+            check(
+                apply(&mut cancel, "1.5", "101", &[]),
+                "take-profit",
+                "0",
+                "1.5",
+            );
+        }
+    });
+}
+
+#[test]
+fn a_staged_entry_cannot_submit_a_second_buy_before_the_first_fill() {
+    with_pending_partial(|ctx, _| {
+        let buy = OpenOrder {
+            side: OnlyOrderSide::Buy,
+            reduces_exposure: false,
+            ..ctx.open_orders[0].clone()
+        };
+        let mut params = ctx.params.clone();
+        params.insert(
+            "quantity".into(),
+            StrategyParameter::Decimal("2".parse().unwrap()),
+        );
+        let policy = Management::parse(&params).unwrap();
+        let view = InstrumentContext {
+            params: &params,
+            position: None,
+            open_orders: std::slice::from_ref(&buy),
+            ..ctx
+        };
+        for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+            let more = || match mode {
+                ExitMode::SpotTarget => {
+                    InstrumentDecision::target_quantity("2".parse().unwrap(), "more").unwrap()
+                }
+                ExitMode::ContractOrder => LongAction::Open
+                    .contract_decision(&view, ["more"; 3])
+                    .unwrap(),
+            };
+            let apply = |policy| OrderClock::new(mode).apply(policy, &view, more()).unwrap();
+            let held = apply(policy);
+            assert_eq!(held.reason(), "partial-no-increase");
+            assert!(held.quantity().is_none() && held.order_intent().is_none());
+            assert_eq!(
+                apply(Management {
+                    max_pending_bars: Some(1),
+                    ..policy
+                })
+                .cancel_reason(),
+                Some("pending-timeout")
+            );
+            assert_eq!(apply(Management::default()).reason(), "more");
+            // 初仓确认从首次见单开始。未见持仓时，换单和非零累计成交同样不可信。
+            let other = OpenOrder {
+                request_id: "other-buy".parse().unwrap(),
+                ..buy.clone()
+            };
+            let inconsistent = OpenOrder {
+                status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
+                filled_quantity: "1".parse().unwrap(),
+                ..buy.clone()
+            };
+            for orders in [
+                vec![other.clone()],
+                vec![buy.clone(), other],
+                vec![inconsistent],
+            ] {
+                let mut clock = OrderClock::new(mode);
+                clock.apply(policy, &view, more()).unwrap();
+                let next = InstrumentContext {
+                    time: view.time.clone(),
+                    open_orders: &orders,
+                    ..view
+                };
+                assert!(clock.apply(policy, &next, more()).is_err());
+            }
+        }
+    });
+}
+
+#[test]
+fn partial_entry_uses_the_position_when_the_original_buy_finishes() {
+    with_pending_partial(|ctx, rest| {
+        let grid = limit_rules();
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let first = ReadonlyPosition::new(ctx.instrument.clone(), q("1"), Some(q("100"))).unwrap();
+        let buy = OpenOrder {
+            side: OnlyOrderSide::Buy,
+            reduces_exposure: false,
+            status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
+            filled_quantity: q("1"),
+            remaining_quantity: Some(q("2")),
+            ..ctx.open_orders[0].clone()
+        };
+        let high = q("101");
+        let policy = Management::parse(ctx.params).unwrap();
+        let hold = || InstrumentDecision::hold("idle").unwrap();
+        // 受控原生回调的同一张开仓买单，剩余量全部成交或部分撤回。
+        for (position, half) in [(ctx.position.unwrap(), "1.5"), (rest, "1")] {
+            for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+                let mut clock = OrderClock::new(mode);
+                let mut view = InstrumentContext {
+                    time: ctx.time.clone(),
+                    open_orders: std::slice::from_ref(&buy),
+                    position: Some(&first),
+                    limit_basis: Some(LimitBasis {
+                        rules: Some(&grid),
+                        tick: grid.price_tick(),
+                        close: &high,
+                    }),
+                    ..ctx
+                };
+                assert_eq!(clock.apply(policy, &view, hold()).unwrap().reason(), "idle");
+                let other = OpenOrder {
+                    request_id: "other-buy".parse().unwrap(),
+                    ..buy.clone()
+                };
+                for orders in [vec![other.clone()], vec![buy.clone(), other]] {
+                    let mut interrupted = OrderClock::new(mode);
+                    interrupted.apply(policy, &view, hold()).unwrap();
+                    let ambiguous = InstrumentContext {
+                        time: view.time.clone(),
+                        open_orders: &orders,
+                        ..view
+                    };
+                    assert!(interrupted.apply(policy, &ambiguous, hold()).is_err());
+                }
+                view.open_orders = &[];
+                view.position = Some(position);
+                let sell = clock.apply(policy, &view, hold()).unwrap();
+                assert_eq!(sell.reason(), "partial-take-profit");
+                if mode == ExitMode::SpotTarget {
+                    assert_eq!(sell.quantity(), Some(&q(half)));
+                } else {
+                    assert_eq!(
+                        sell.order_intent().unwrap().contract_quantity(),
+                        Some(&q(half))
+                    );
+                }
+            }
+        }
+    });
+}
+
+#[test]
+fn author_reduction_cannot_arm_the_first_stop_or_replace_the_actual_target() {
+    with_pending_partial(|ctx, rest| {
+        let grid = limit_rules();
+        let mut params = ctx.params.clone();
+        params.insert(
+            "breakeven_after_partial".into(),
+            StrategyParameter::Integer(1),
+        );
+        let policy = Management::parse(&params).unwrap();
+        let hold = || InstrumentDecision::hold("idle").unwrap();
+        let high = "101".parse().unwrap();
+        let mut view = InstrumentContext {
+            params: &params,
+            open_orders: &[],
+            limit_basis: Some(LimitBasis {
+                rules: Some(&grid),
+                tick: grid.price_tick(),
+                ..ctx.limit_basis.unwrap()
+            }),
+            ..ctx
+        };
+        let mut clock = OrderClock::new(ExitMode::SpotTarget);
+        let author = InstrumentDecision::target_quantity("2".parse().unwrap(), "manual").unwrap();
+        assert_eq!(
+            clock.apply(policy, &view, author).unwrap().reason(),
+            "manual"
+        );
+        view.position = Some(rest);
+        // 作者从 3 减到 2，未发过首档止盈单，不能在成本价出现保本清仓。
+        assert_eq!(clock.apply(policy, &view, hold()).unwrap().reason(), "idle");
+        view.limit_basis.as_mut().unwrap().close = &high;
+        let first = clock.apply(policy, &view, hold()).unwrap();
+        assert_eq!(first.reason(), "partial-take-profit");
+        assert_eq!(first.quantity(), Some(&"1.5".parse().unwrap()));
+    });
+}
+
+#[test]
+fn only_a_continuous_order_can_confirm_a_staged_reduction() {
+    with_pending_partial(|ctx, _| {
+        let grid = limit_rules();
+        let mut params = ctx.params.clone();
+        for (k, v) in [
+            ("second_partial_take_profit_bps", 200),
+            ("second_partial_close_bps", 2000),
+            ("trailing_after_partial", 2),
+            ("trailing_stop_bps", 50),
+        ] {
+            params.insert(k.into(), StrategyParameter::Integer(v));
+        }
+        let policy = Management::parse(&params).unwrap();
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let high = q("102");
+        let down = q("100.5");
+        let rest = ReadonlyPosition::new(ctx.instrument.clone(), q("0.9"), Some(q("100"))).unwrap();
+        let mut order = ctx.open_orders[0].clone();
+        order.remaining_quantity = Some(q("2.1"));
+        let replacement = OpenOrder {
+            request_id: "other".parse().unwrap(),
+            ..order.clone()
+        };
+        let mut unknown = order.clone();
+        unknown.status = OpenOrderStatus::Unknown;
+        unknown.remaining_quantity = None;
+        let mut wrong_size = order.clone();
+        wrong_size.remaining_quantity = Some(q("1.5"));
+        // 首次看到挂单时持仓已从 3 降到 2.4。余量 1.5 与目标 0.9 相符，
+        // 但只有本单已成交 0.6 才能把这次减少归给原来的 2.1 手委托。
+        let reduced =
+            ReadonlyPosition::new(ctx.instrument.clone(), q("2.4"), Some(q("100"))).unwrap();
+        let partial = OpenOrder {
+            status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
+            filled_quantity: q("0.6"),
+            ..wrong_size.clone()
+        };
+        let hold = || InstrumentDecision::hold("idle").unwrap();
+        for (orders, first_seen_reduced, expected) in [
+            (vec![unknown.clone()], false, "trailing-stop"),
+            (vec![unknown], true, "idle"),
+            (
+                vec![OpenOrder {
+                    status: OpenOrderStatus::Unknown,
+                    remaining_quantity: None,
+                    ..partial.clone()
+                }],
+                true,
+                "trailing-stop",
+            ),
+            (vec![order.clone(), replacement.clone()], false, "idle"),
+            (vec![replacement], false, "idle"),
+            (vec![wrong_size.clone()], false, "idle"),
+            (vec![partial], true, "trailing-stop"),
+            (vec![wrong_size], true, "idle"),
+        ] {
+            let mut clock = OrderClock::new(ExitMode::SpotTarget);
+            let mut view = InstrumentContext {
+                time: ctx.time.clone(),
+                params: &params,
+                open_orders: &[],
+                limit_basis: Some(LimitBasis {
+                    rules: Some(&grid),
+                    tick: grid.price_tick(),
+                    close: &high,
+                }),
+                ..ctx
+            };
+            assert_eq!(
+                clock.apply(policy, &view, hold()).unwrap().reason(),
+                "partial-take-profit-2"
+            );
+            if first_seen_reduced {
+                view.position = Some(&reduced);
+            } else {
+                view.open_orders = std::slice::from_ref(&order);
+                assert_eq!(
+                    clock.apply(policy, &view, hold()).unwrap().reason(),
+                    "partial-pending"
+                );
+            }
+            view.open_orders = &orders;
+            clock.apply(policy, &view, hold()).unwrap();
+            view.open_orders = &[];
+            view.position = Some(&rest);
+            view.limit_basis.as_mut().unwrap().close = &down;
+            let decision = clock.apply(policy, &view, hold()).unwrap();
+            assert_eq!(decision.reason(), expected);
+        }
     });
 }
 

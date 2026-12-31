@@ -14,7 +14,7 @@ use onlyalpha_domain::{
 };
 use onlyalpha_json::{Value, json};
 use onlyalpha_runtime::{Session, trading::backtest::PerpetualBacktestRequest};
-use onlyalpha_strategy::callback::canonical_decimal;
+use onlyalpha_strategy::{callback::canonical_decimal, partial::PartialStage};
 
 pub(crate) fn validate_verified<T>(
     mut input: Value,
@@ -187,7 +187,9 @@ struct CallbackBook<'a> {
     held_since: Option<usize>,
     cancelling: bool,
     long: Option<&'a Value>,
-    // 本轮仍保留首次买入成交作为成本原件，首档减仓后另记剩余数量。
+    // 档位随受理单记录，只有同一张委托的实际成交才能推进持仓。
+    pending_stage: Option<PartialStage>,
+    filled_stage: Option<PartialStage>,
     remaining: Option<OnlyDecimal>,
 }
 
@@ -224,9 +226,14 @@ impl<'a> CallbackBook<'a> {
                             sold <= before && !sold.is_zero() && !sold.is_negative(),
                             "MINUTE_POSITION_QUANTITY",
                         )?;
+                        let stage = self.pending_stage.take();
                         if sold == before {
+                            require(stage.is_none(), "MINUTE_POSITION_QUANTITY")?;
+                            self.filled_stage = None;
                             None
                         } else {
+                            require(stage > self.filled_stage, "MINUTE_PARTIAL_STAGE")?;
+                            self.filled_stage = stage;
                             self.remaining = Some(checked(
                                 onlyalpha_domain::numeric::only_subtract(&before, &sold),
                             )?);
@@ -252,6 +259,7 @@ impl<'a> CallbackBook<'a> {
                     "MINUTE_TERMINAL_REASON",
                 )?;
                 self.cancelling = false;
+                self.pending_stage = None;
                 self.pending = None
             }
             _ => {}
@@ -284,6 +292,45 @@ impl<'a> CallbackBook<'a> {
             row["account"] == account && row["open_orders"] == orders,
             "MINUTE_RETAINED_ACCOUNT",
         )
+    }
+}
+
+#[test]
+fn only_the_admitted_reduction_can_advance_the_stage() {
+    // 受控整单回报。即使成交 2.1 后恰好剩 0.9，也必须核对本轮受理单身份。
+    let entry = json!({"quantity":{"value":"3"}});
+    let admitted = json!({"order":"original","request":{"side":"SELL","quantity":{"value":"2.1"}}});
+    for spot in [true, false] {
+        let record = json!({"payload":{"fill":{"quantity":{"value":"2.1"}}}});
+        let mut input = json!({"op":"FILL","payload":{"order":"other"}});
+        if spot {
+            input["broker_record"] = record;
+        } else {
+            input["payload"]["broker"] = json!({"record":record});
+        }
+        let book = || CallbackBook {
+            pending: Some(&admitted),
+            pending_stage: Some(PartialStage::Second),
+            long: Some(&entry),
+            ..Default::default()
+        };
+        let mut rejected = CallbackBook {
+            long: Some(&entry),
+            ..Default::default()
+        };
+        assert_eq!(
+            rejected.observe(&input, spot).unwrap_err(),
+            "MINUTE_FILL_WITHOUT_ORDER"
+        );
+        assert_eq!(
+            book().observe(&input, spot).unwrap_err(),
+            "MINUTE_WHOLE_FILL"
+        );
+        input["payload"]["order"] = json!("original");
+        let mut matched = book();
+        matched.observe(&input, spot).unwrap();
+        assert_eq!(matched.filled_stage, Some(PartialStage::Second));
+        assert_eq!(matched.remaining, Some("0.9".parse().unwrap()));
     }
 }
 
@@ -734,18 +781,14 @@ fn check_observations(
                     && pending["request"]["side"] == "SELL"
                     && decimal(&pending["request"]["quantity"], "value")? < *held_quantity;
             }
-            let exit = checked(
-                management
-                    .for_position(book.remaining.is_some())
-                    .exit_reason(
-                        checked(i64::try_from(held))?,
-                        Some((&cost, visible)),
-                        peak.as_ref(),
-                        entry_atr.as_ref(),
-                    ),
-            )?;
+            let exit = checked(management.for_position(book.filled_stage).exit_reason(
+                checked(i64::try_from(held))?,
+                Some((&cost, visible)),
+                peak.as_ref(),
+                entry_atr.as_ref(),
+            ))?;
             if pending_partial {
-                deferred_exit = exit.or(reverse.then_some("signal-exit"));
+                deferred_exit = deferred_exit.or(exit).or(reverse.then_some("signal-exit"));
                 reason = "partial-pending";
                 target = None;
                 blocked = false;
@@ -757,13 +800,16 @@ fn check_observations(
                 target = spot.then(|| "0".to_string());
             } else if book.pending.is_none()
                 && !close
-                && book.remaining.is_none()
-                && let Some(partial) = management.partial
-                && visible >= &checked(partial.line(&cost))?
+                && let Some((stage, partial)) =
+                    checked(management.partial_target(&cost, visible, book.filled_stage))?
             {
                 let rules = relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?;
-                let split =
-                    checked(partial.split(&original, &expected_limit(run, row, false)?, rules))?;
+                let split = checked(partial.split(
+                    &original,
+                    held_quantity,
+                    &expected_limit(run, row, false)?,
+                    rules,
+                ))?;
                 target = None;
                 if let Some(split) = split {
                     if spot {
@@ -772,7 +818,7 @@ fn check_observations(
                         );
                     }
                     close = true;
-                    reason = "partial-take-profit";
+                    reason = stage.reason();
                     partial_quantity = Some(split.sell);
                 } else {
                     reason = "partial-below-minimum";
@@ -933,6 +979,7 @@ fn check_observations(
                 &intended_quantity()?,
             )?;
             book.pending_at = index;
+            book.pending_stage = PartialStage::from_reason(reason);
             book.pending = Some(&original["payload"]);
             prefix += 1;
         } else if matches!(

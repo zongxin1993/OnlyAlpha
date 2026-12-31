@@ -2653,15 +2653,11 @@
           "min_float_pnl": {
             "type": "string"
           },
-          "partial_exit": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/TradeLeg"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "partial_exits": {
+            "items": {
+              "$ref": "#/components/schemas/TradeLeg"
+            },
+            "type": "array"
           },
           "pnl_after_funding": {
             "type": "string"
@@ -2679,7 +2675,7 @@
           "funding",
           "max_float_pnl",
           "min_float_pnl",
-          "partial_exit",
+          "partial_exits",
           "pnl_after_funding",
           "return_rate",
           "risk"
@@ -3958,15 +3954,11 @@
               "null"
             ]
           },
-          "partial_exit": {
-            "oneOf": [
-              {
-                "$ref": "#/components/schemas/TradeLeg"
-              },
-              {
-                "type": "null"
-              }
-            ]
+          "partial_exits": {
+            "items": {
+              "$ref": "#/components/schemas/TradeLeg"
+            },
+            "type": "array"
           },
           "risk": {
             "$ref": "#/components/schemas/RoundRisk"
@@ -3978,7 +3970,7 @@
           "floating_pnl",
           "held_bars",
           "last_close",
-          "partial_exit",
+          "partial_exits",
           "risk"
         ],
         "type": "object"
@@ -4176,30 +4168,55 @@
           }
         ]
       },
-      "PartialExitState": {
+      "PartialExitStage": {
         "additionalProperties": false,
         "properties": {
+          "cumulative_close_bps": {
+            "type": "string"
+          },
           "filled_ns": {
             "type": [
               "string",
               "null"
             ]
           },
-          "initial_quantity": {
-            "type": "string"
-          },
-          "reduced_quantity": {
-            "type": "string"
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "trigger_price": {
             "type": "string"
           }
         },
         "required": [
+          "cumulative_close_bps",
           "filled_ns",
+          "stage",
+          "trigger_price"
+        ],
+        "type": "object"
+      },
+      "PartialExitState": {
+        "additionalProperties": false,
+        "properties": {
+          "initial_quantity": {
+            "type": "string"
+          },
+          "reduced_quantity": {
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/PartialExitStage"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
           "initial_quantity",
           "reduced_quantity",
-          "trigger_price"
+          "stages"
         ],
         "type": "object"
       },
@@ -5978,6 +5995,7 @@
           "ENTRY_BLOCKED",
           "ENTRY_RESUMED",
           "PARTIAL_TAKE_PROFIT",
+          "SECOND_PARTIAL_TAKE_PROFIT",
           "PARTIAL_EXIT_CANCEL"
         ],
         "type": "string"
