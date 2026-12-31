@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 70);
+    assert_eq!(paths.len(), 75);
     for (path, item) in paths {
         // 正式入口统一核对下方的权限、请求体和错误响应。
         assert!(path.starts_with("/v1/"));
@@ -100,6 +100,10 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         ("/v1/strategies/describe", "describe_strategy", "StrategyTarget", "StrategyRequirements"),
         ("/v1/strategies/preview", "preview_strategy", "StrategyPlan", "StrategyPreview"),
         ("/v1/strategies/drafts", "save_strategy_draft", "SaveStrategyDraft", "StrategySaved"),
+        ("/v1/strategies/drafts/list", "list_strategy_drafts", "DirectoryQuery", "StrategyDraftDirectory"),
+        ("/v1/strategies/drafts/current", "current_strategy_draft", "CurrentStrategyDraft", "StrategyEdit"),
+        ("/v1/strategies/publications/copy", "copy_strategy_revision", "InspectStrategy", "StrategyPlan"),
+        ("/v1/strategies/publications/compare", "compare_strategy_revisions", "StrategyRevisionPair", "StrategyRevisionDiff"),
         ("/v1/strategies/drafts/lookup", "observe_strategy_draft", "StrategyDraftLookup", "StrategyDraftStatus"),
         ("/v1/strategies/publications", "publish_strategy_revision", "PublishStrategy", "StrategyPublished"),
         ("/v1/strategies/publications/lookup", "observe_strategy_revision", "PublishStrategy", "StrategyPublished"),
@@ -327,6 +331,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "backtest_trades",
             "BacktestTradesQuery",
             "BacktestTrades",
+        ),
+        (
+            "/v1/backtests/signals",
+            "backtest_signals",
+            "BacktestSignalsQuery",
+            "BacktestSignals",
         ),
         (
             "/v1/backtests/curve",
@@ -867,6 +877,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     for (query, page, row) in [
         ("BacktestTradesQuery", "BacktestTrades", "BacktestTrade"),
         ("BacktestCurveQuery", "BacktestCurve", "BacktestCurvePoint"),
+        ("BacktestSignalsQuery","BacktestSignals","BacktestSignalRow"),
     ] {
         fields(
             query,
@@ -1207,6 +1218,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "spearman",
         ],
     );
+    fields(
+        "BacktestSignalRow",&["timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","unfilled_reason","trades"]);
     fields(
         "BacktestSignal",
         &[

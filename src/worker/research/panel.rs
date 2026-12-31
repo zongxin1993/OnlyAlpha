@@ -9,6 +9,24 @@ use onlyalpha_runtime::{
 };
 use std::collections::BTreeMap;
 
+/// 研究标签总是需要收盘价。成交量只交给声明使用它的因子。
+pub(crate) fn research_fields(expr: &FactorExpr) -> &'static [&'static str] {
+    let fields = expr.inputs();
+    if fields.contains("volume") {
+        if fields.contains("open") {
+            &["open", "high", "low", "close", "volume"]
+        } else if fields.contains("high") || fields.contains("low") {
+            &["high", "low", "close", "volume"]
+        } else {
+            &["close", "volume"]
+        }
+    } else if fields.len() == 1 {
+        &["close"]
+    } else {
+        &["open", "high", "low", "close"]
+    }
+}
+
 pub(super) fn compute(input: &Value, study: &Study) -> Result<Completion, Error> {
     let source = input["expression"].as_str().ok_or(Error::Invalid)?;
     let factor = FactorExpr::compile(source).map_err(|_| Error::Invalid)?;
@@ -37,19 +55,17 @@ pub(super) fn compute_factor(
         || !factor
             .inputs()
             .iter()
-            .all(|s| matches!(s.as_str(), "open" | "high" | "low" | "close"))
-        || (factor.inputs().len() == 1 && !factor.inputs().contains("close"))
+            .all(|s| matches!(s.as_str(), "open" | "high" | "low" | "close" | "volume"))
+        || (factor.inputs().len() == 1
+            && !factor.inputs().contains("close")
+            && !factor.inputs().contains("volume"))
         || factor.minimum_observations().saturating_sub(1) != warmup
         || factor.vector_work(rows.len(), 1) > rows.len().saturating_mul(1024)
     {
         return Err(Error::Invalid);
     }
     let mut times = Vec::with_capacity(rows.len());
-    let fields: &[&str] = if factor.inputs().len() == 1 {
-        &["close"]
-    } else {
-        &["open", "high", "low", "close"]
-    };
+    let fields = research_fields(factor);
     let mut columns = fields
         .iter()
         .map(|&field| (field.to_owned(), Vec::with_capacity(rows.len())))

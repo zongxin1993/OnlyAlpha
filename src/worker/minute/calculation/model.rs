@@ -151,7 +151,8 @@ pub(crate) fn run_model(
             )?);
         }
     }
-    let mean = weights.is_null() && profile == SPOT && definition["factors"].get("fast").is_some();
+    let threshold = weights.is_null() && definition["factors"].get("signal").is_some();
+    let mean = weights.is_null() && definition["factors"].get("fast").is_some();
     if mean {
         require(
             params.as_object().is_some_and(|p| p.len() == 3)
@@ -159,7 +160,8 @@ pub(crate) fn run_model(
             "MINUTE_MEAN_PARAMETERS",
         )?;
     }
-    let settings = json!({"mean":mean,"weights_q18":weights,"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
+    let settings = json!({"mean":mean,"weights_q18":weights,"threshold":threshold, "signal_direction":params["signal_direction"]["integer"],
+        "open_threshold":params["open_threshold"]["decimal"],"close_threshold":params["close_threshold"]["decimal"],"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
         "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
         "initial_cash":cash,"source_rules":simulation});
     build(profile, &instrument, start, end, false, Some(&settings))
@@ -180,12 +182,12 @@ fn build(
     };
     let mean = settings.is_some_and(|p| p["mean"] == true);
     let blend = settings.is_some_and(|p| p["weights_q18"].is_object());
-    let continuous = blend || mean;
+    let threshold = settings.is_some_and(|p| p["threshold"] == true);
+    let continuous = blend || mean || threshold;
     if continuous {
         require(
             (profile == SPOT
-                || (blend
-                    && profile == USDM
+                || (profile == USDM
                     && start_ns % (1440 * MINUTE) == 0
                     && end_ns % (1440 * MINUTE) == 0))
                 && start_ns >= 0
@@ -223,7 +225,9 @@ fn build(
                 spot_instrument()
             },
             "BINANCE_SPOT",
-            if blend {
+            if threshold {
+                crate::admission::SPOT_THRESHOLD_ENTRY
+            } else if blend {
                 SPOT_BLEND_ENTRY
             } else if mean {
                 crate::admission::MOVING_AVERAGE_ENTRY
@@ -238,7 +242,11 @@ fn build(
         USDM => (
             original.clone(),
             "BINANCE_USDM",
-            if blend {
+            if mean {
+                crate::admission::USDM_MEAN_ENTRY
+            } else if threshold {
+                crate::admission::USDM_THRESHOLD_ENTRY
+            } else if blend {
                 USDM_BLEND_ENTRY
             } else {
                 USDM_MINUTE_ENTRY
@@ -368,6 +376,14 @@ fn build(
             "source_rules",
         ] {
             model[k] = params[k].clone();
+        }
+        if blend && !params["signal_direction"].is_null() {
+            model["signal_direction"] = params["signal_direction"].clone();
+        }
+        if threshold || model.get("signal_direction").is_some() {
+            for name in ["open_threshold", "close_threshold"] {
+                model[name] = json!(super::text(params, name)?);
+            }
         }
         if blend {
             model["weights_q18"] = params["weights_q18"].clone();

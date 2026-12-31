@@ -85,7 +85,7 @@ impl AuthoringState {
         Ok(())
     }
 
-    fn observation(&self, draft: Value, digest: &str) -> Result<Value> {
+    pub(super) fn observation(&self, draft: Value, digest: &str) -> Result<Value> {
         let base = &draft["base_revision_fingerprint"];
         if !base.is_null()
             && !self

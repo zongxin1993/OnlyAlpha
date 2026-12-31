@@ -57,6 +57,7 @@ impl Operation {
             | "research_history"
             | "backtest_details"
             | "backtest_trades"
+            | "backtest_signals"
             | "backtest_curve"
             | "compare_backtests"
             | "backtest_history"
@@ -325,6 +326,7 @@ mod tests {
             "research_history",
             "backtest_details",
             "backtest_trades",
+            "backtest_signals",
             "backtest_curve",
             "compare_backtests",
             "backtest_history",

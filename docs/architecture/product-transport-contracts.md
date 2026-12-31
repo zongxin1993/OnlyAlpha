@@ -147,12 +147,22 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 | `preview` | `preview_strategy` | 试装 `StrategyPlan`，核对本人因子原件、READY 和预热，返回定义指纹和预检指纹 |
 | `drafts` | `save_strategy_draft` | 按原计划、预检指纹、策略 ID、命令 UUID 和双基线保存 |
 | `drafts/lookup` | `observe_strategy_draft` | 按策略 ID 和原保存命令查询原草稿摘要、当前双指纹及是否仍可发布 |
+| `drafts/list` | `list_strategy_drafts` | 本人从产品入口保存的当前草稿和发布状态，按 `limit`（1 至 32）、`cursor` 分页 |
+| `drafts/current` | `current_strategy_draft` | 只传 `strategy_id`，取得当前 `status` 和可编辑的 `plan` |
+| `publications/copy` | `copy_strategy_revision` | 按 `strategy_id` 和 `strategy_revision_fingerprint` 取得可重新预检的计划，不写草稿 |
+| `publications/compare` | `compare_strategy_revisions` | 同一策略 ID 和 `left_revision_fingerprint`、`right_revision_fingerprint`。返回两份计划、目标与组合是否变化、参数名和因子别名差异 |
 | `publications` | `publish_strategy_revision` | 指定策略 ID、新发布命令、原保存命令和草稿指纹，发布不可变版本 |
 | `publications/lookup` | `observe_strategy_revision` | 使用原发布请求查回版本指纹和定义指纹 |
 
-`target` 包含 `entry_point`、`market` 和 `instrument_id`。现货用 `BINANCE_SPOT`，可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`weighted_spot_strategy`。永续用 `BINANCE_USDM` 和 `BTCUSDT-PERP.BINANCE`，可选 `official_minute_usdm_day_long`、`weighted_usdm_strategy`。策略数量、限价和信号时间见[分钟策略](../strategy.md)。`strategy_parameters` 中的数量和限价使用正的规范十进制字符串，如 `{"decimal":"0.003"}`，整分钟 UTC 纳秒使用 `{"integer":"1796140560000000000"}`。
+编辑入口只返回在上述产品流程保存、能核对原市场和标的的计划。部署管道的原生回调没有作者目标，不能通过指纹猜测交易对。目录首次传 `cursor: null`，使用同一页大小取下一页，草稿保存或发布导致目录变化时重新从首页读取。找回后修改 `plan`，重新预检，使用当前草稿和修订指纹保存。复制到新 ID 时两个预期指纹均传 null。原保存或发布结果未知时，仍用原命令查回。目录、找回、复制及比较两侧均按当前凭据核对组合研究授权。
+
+`target` 包含 `entry_point`、`market` 和 `instrument_id`。现货用 `BINANCE_SPOT`，可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`threshold_spot_strategy`、`weighted_spot_strategy`。永续用 `BINANCE_USDM` 和 `BTCUSDT-PERP.BINANCE`，可选 `moving_average_usdm_strategy`、`official_minute_usdm_day_long`、`threshold_usdm_strategy`、`weighted_usdm_strategy`。策略数量、限价和信号时间见[分钟策略](../strategy.md)。`strategy_parameters` 中的数量和限价使用正的规范十进制字符串，如 `{"decimal":"0.003"}`，整分钟 UTC 纳秒使用 `{"integer":"1796140560000000000"}`。
+
+单因子阈值策略的 `factors` 只绑定 `signal`，可传本人因子修订的精确参数，`blend` 传 null。给定 ROC 的开仓阈值 `"open_threshold":{"decimal":"2"}` 和平仓阈值 `"close_threshold":{"decimal":"-1"}`，分别表示大于 2% 时开多、小于 −1% 时平多。阈值按[策略规则](../strategy.md#分钟回测策略)检查。
 
 双均线的 `factors` 按 `fast`、`slow` 绑定，定时策略只绑定 `close`。每项均提供 `factor_confirmation_command_id`、`factor_publication_command_id` 和 `parameters`，`blend` 传 null。组合策略传 `factors: {}`，`blend` 只提供 `blend_id` 和 `revision_fingerprint`。服务复核原组合、研究发布及来源授权，沿用原请求中明确填写的参数与有符号权重。省略参数和显式填写相同默认值的构建请求保持各自身份。客户端不能覆盖成员、别名或权重。
+
+两市场分钟双均线可分别绑定 SMA 或 EMA，快线周期至少为 2 且严格小于慢线周期。组合策略可按 `describe` 返回的 `optional_parameters` 同时提交 `open_threshold`、`close_threshold` 和 `signal_direction`。前两项为规范十进制，方向为 `{"integer":"1"}` 或 `{"integer":"-1"}`。比较方向和边界见[策略规则](../strategy.md#分钟回测策略)。
 
 首次保存时 `expected_revision_fingerprint` 和 `expected_draft_fingerprint` 都传 null。改稿时按查询返回的当前双指纹保存。服务重做预检并核对 `preview_fingerprint`。内容、工件或基线变化后重新确认。响应丢失时先按原命令查询，禁止改用新命令盲目重发。产品接口不接收回调源码或内部工件，不返回原草稿正文。发布不会创建回测或启动交易。
 
@@ -185,7 +195,7 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 调用 `POST /v1/factors/validate` 核对精确参数的 READY 证书时，响应中的 `factor_revision_fingerprint` 和 `expression_sha256` 对应策略输入的修订和表达式绑定。对同一 SMA 修订，分别传入 `{"period":{"integer":"5"}}` 和 `{"period":{"integer":"20"}}` 作为 `parameters`，使用各自返回的绑定摘要。只读查询不会构建或发布因子。
 
-分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略、[现货分钟双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)或[分钟权重组合](../manual-backtest-strategy-validation.md#分钟权重组合)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
+分钟准备可指定 `initial_cash` 十进制字符串。通过 `strategy_id` 与 `strategy_revision_fingerprint` 选择已发布的定时策略、[双均线](../manual-backtest-strategy-validation.md#现货分钟双均线)、单因子阈值或[分钟权重组合](../manual-backtest-strategy-validation.md#分钟权重组合)。因子、周期和交易参数由所选策略修订冻结，请求不能覆盖。HTTP 的 `source` 使用单修订的三个身份字段，或使用[跨修订选择](../market_data_source.md#分段增量导入和跨修订读取)的 `parts`，两种输入互斥。各层 UTC 纳秒均传十进制字符串。服务端推导 `kind` 和一分钟 `bar_semantic`。跨修订时，统计响应的 `market_data_revision_fingerprint` 返回整份有序选择的回放摘要，原行情修订逐项留在作业规格中。
 
 准备时明确选择市场和 profile，按[原准备](../manual-backtest-strategy-validation.md#双市场分钟模型)核对标的、策略修订、行情、规则、模拟配置、发布清单和 Runtime Generation。现货有两种撮合语义，不能仅凭市场或标的猜测 profile。未接入的能力明确拒绝，禁止退回下一开盘模型。
 
@@ -215,12 +225,15 @@ CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt�
 | `/v1/backtests/analysis` | `backtest_analysis` | 发布引用加分页字段。返回原统计、全部闭仓周期的交易分析、未平仓信息和当页闭仓明细 |
 | `/v1/backtests/positions` | `backtest_positions` | 发布引用加分页字段。按实际入账顺序返回成交、变动前后数量、带符号变动量和持仓周期序号 |
 | `/v1/backtests/daily` | `backtest_daily` | 发布引用加分页字段。返回原统计、基准类型、全窗汇总和按 UTC 交易日分页的收益与基准对照 |
+| `/v1/backtests/signals` | `backtest_signals` | 按回测发布和分页参数查看逐柱信号，无需研究发布。每行给出因子别名到精确值的映射、决策理由、目标、方向、委托、成交和未成交原因 |
 | `/v1/backtests/research` | `backtest_research` | 发布引用加分页字段及 `research` 数组。逐别名核对研究和回测，列出样本统计及当页逐柱信号、订单和成交 |
 | `/v1/backtests/comparison` | `backtest_comparison` | `runs` 按顺序传入 2 至 8 个不同 Run 的发布引用，加分页字段。返回各策略详情、完整窗口风险指标和当页逐时刻收盘曲线 |
 
 历史查询的 `limit` 为 1 至 32。显式传入 `strategy_id`、`strategy_revision_fingerprint`、`market`、`state`、`start_ns` 和 `end_ns`，未筛选的字段填 null。各条件同时生效。市场取 `BINANCE_SPOT` 或 `BINANCE_USDM`，状态取 `QUEUED`、`RUNNING`、`CANCEL_REQUESTED`、`COMPLETED`、`FAILED` 或 `CANCELLED`。时间按非负 UTC 纳秒字符串传入，单端可空。筛选与指定左闭右开区间相交的样本，按排队时间、Run ID 依次降序返回。首次 `cursor` 为 null，后续只传回上页的 `next_cursor`。主体、筛选、页长或匹配的可见记录发生变化时，旧游标冲突，应从首页重新查询。历史查询不删除、不重跑，未取得发布指纹时仍可查看当前状态。
 
-结果分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一有序发布引用、查询和页长返回的 `next_cursor`。当 `next_cursor` 为 null 时已读完。游标不授予权限。成交和资金曲线响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。无成交返回空数组。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。
+结果分页请求必须给出 `limit`（1 至 128）和 `cursor`。首次传 null，之后仅沿用同一有序发布引用、查询和页长返回的 `next_cursor`。当 `next_cursor` 为 null 时已读完。游标不授予权限。成交、逐柱信号和资金曲线响应携带 Run、发布指纹、Attempt、市场、标的、币种，以及十进制字符串 `total` 和从零起算的 `offset`。无成交返回空数组。时间按 UTC 纳秒字符串返回。成交的 `sequence` 是原执行序号，可能不连续。`nav` 是以报告币种计的收盘权益，回撤沿用原值和符号，未定义时显式返回 null。
+
+`backtest_signals` 从回测原件按发出信号的时刻读取，每根柱一行。因子预热时值为 null。按委托 ID 关联后续成交，成交时间可在下一页。策略的 `reason` 和 `unfilled_reason` 分开返回。已成交时后者为 null。无委托用 `NO_ORDER`，在途冲突保留 `CALLBACK_OPEN_ORDER_CONFLICT`，期末限价单到期用 `LIMIT_EXPIRED`，没有下一开盘用 `INPUT_EXHAUSTED`。下一开盘被拒时保留原件中的资金或规则拒绝码。
 
 持仓和逐日报告都带原 `statistics`。持仓从第一轮开始编号，部分平仓沿用原编号。逐日报告的 `summary` 始终覆盖原样本，`items` 只列当页各日。首尾非完整交易日标记 `partial_day`。估值缺失时，相关日的基准权益及依赖它的收益率和超额收益返回 null。详见[持仓与日收益](../backtest_result.md#查询成交和收盘权益)。
 

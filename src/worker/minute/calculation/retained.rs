@@ -291,6 +291,15 @@ fn blend_direction(run: &Run<'_>, row: &Value, number: usize) -> Result<(bool, b
         run.definition.params(),
         &signals,
     ))?;
+    if let Some(direction) = run.model.get("signal_direction") {
+        let open = decimal(run.model, "open_threshold")?;
+        let close = decimal(run.model, "close_threshold")?;
+        return Ok(match signal {
+            Some(v) if direction == &json!(-1) => (v < open, v > close),
+            Some(v) => (v > open, v < close),
+            None => (false, false),
+        });
+    }
     Ok(match signal {
         Some(v) if !v.is_zero() => (!v.is_negative(), v.is_negative()),
         _ => (false, false),
@@ -355,7 +364,9 @@ fn check_observations(
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
+    let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
+    let threshold = crate::admission::is_threshold(text(run.model, "entry_point")?);
     for index in 0..run.replay.len() {
         let (bar, identity) = checked(bars.get_with_identity(index))?;
         let row = &observed.next().ok_or("MINUTE_RETAINED_COUNT")??;
@@ -369,7 +380,7 @@ fn check_observations(
             "intent",
             "input_identity",
         ];
-        if mean || blend {
+        if mean || blend || threshold || contract_mean {
             fields.push("factors");
         }
         checked(exact_fields(row, &fields))?;
@@ -423,7 +434,22 @@ fn check_observations(
                 blocked,
             )
         } else {
-            let (want_open, want_close) = if blend {
+            let (want_open, want_close) = if contract_mean {
+                checked(exact_fields(&row["factors"], &["fast", "slow"]))?;
+                let fast = factor_value(run, &row["factors"], 0, index + 1)?;
+                let slow = factor_value(run, &row["factors"], 1, index + 1)?;
+                fast.zip(slow)
+                    .map_or((false, false), |(a, b)| (a > b, a < b))
+            } else if threshold {
+                checked(exact_fields(&row["factors"], &["signal"]))?;
+                let value = factor_value(run, &row["factors"], 0, index + 1)?;
+                let open = decimal(run.model, "open_threshold")?;
+                let close = decimal(run.model, "close_threshold")?;
+                (
+                    value.as_ref().is_some_and(|v| *v > open),
+                    value.as_ref().is_some_and(|v| *v < close),
+                )
+            } else if blend {
                 blend_direction(run, row, index + 1)?
             } else {
                 (
@@ -434,6 +460,12 @@ fn check_observations(
             let open = book.pending.is_none() && book.long.is_none() && want_open;
             let close = book.pending.is_none() && book.long.is_some() && want_close;
             let reason = match (spot, open, close) {
+                (_, true, _) if contract_mean => "average-open",
+                (_, _, true) if contract_mean => "average-close",
+                (_, _, _) if contract_mean => "average-hold",
+                (_, true, _) if threshold => "threshold-open",
+                (_, _, true) if threshold => "threshold-close",
+                (_, _, _) if threshold => "threshold-hold",
                 (_, true, _) if blend => "blend-open",
                 (_, _, true) if blend => "blend-close",
                 (_, _, _) if blend => "blend-hold",
@@ -483,7 +515,7 @@ fn check_observations(
             require(row["intent"].is_null(), "MINUTE_HOLD_INTENT")?;
         }
     }
-    if mean || blend {
+    if mean || blend || threshold || contract_mean {
         for input in &inputs[prefix..] {
             if !spot && input.is_number() {
                 continue;

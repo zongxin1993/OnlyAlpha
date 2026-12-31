@@ -372,6 +372,34 @@ post!(
     "save_strategy_draft"
 );
 post!(
+    list_strategy_drafts,
+    "/v1/strategies/drafts/list",
+    DirectoryQuery,
+    StrategyDraftDirectory,
+    "list_strategy_drafts"
+);
+post!(
+    current_strategy_draft,
+    "/v1/strategies/drafts/current",
+    CurrentStrategyDraft,
+    StrategyEdit,
+    "current_strategy_draft"
+);
+post!(
+    copy_strategy_revision,
+    "/v1/strategies/publications/copy",
+    InspectStrategy,
+    StrategyPlan,
+    "copy_strategy_revision"
+);
+post!(
+    compare_strategy_revisions,
+    "/v1/strategies/publications/compare",
+    StrategyRevisionPair,
+    StrategyRevisionDiff,
+    "compare_strategy_revisions"
+);
+post!(
     observe_strategy_draft,
     "/v1/strategies/drafts/lookup",
     StrategyDraftLookup,
@@ -676,6 +704,13 @@ post!(
     "backtest_trades"
 );
 post!(
+    backtest_signals,
+    "/v1/backtests/signals",
+    BacktestSignalsQuery,
+    BacktestSignals,
+    "backtest_signals"
+);
+post!(
     backtest_curve,
     "/v1/backtests/curve",
     BacktestCurveQuery,
@@ -756,6 +791,10 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(describe_strategy))
         .routes(routes!(preview_strategy))
         .routes(routes!(save_strategy_draft))
+        .routes(routes!(list_strategy_drafts))
+        .routes(routes!(current_strategy_draft))
+        .routes(routes!(copy_strategy_revision))
+        .routes(routes!(compare_strategy_revisions))
         .routes(routes!(observe_strategy_draft))
         .routes(routes!(publish_strategy_revision))
         .routes(routes!(observe_strategy_revision))
@@ -797,6 +836,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(backtest_details))
         .routes(routes!(backtest_trades))
         .routes(routes!(backtest_curve))
+        .routes(routes!(backtest_signals))
         .routes(routes!(compare_backtests))
         .routes(routes!(backtest_history))
         .routes(routes!(backtest_analysis))
@@ -844,6 +884,7 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
             T(Schema::Object(object)) if !object.properties.is_empty() => {
                 let optional: &[&str] = match name.as_str() {
                     "StrategyInspection" => &["blend"],
+                    "StrategyRequirements" => &["optional_parameters"],
                     "Manual" => &["profile", "initial_cash"],
                     "Confirmation" => &["profile"],
                     "Statistics" => &[

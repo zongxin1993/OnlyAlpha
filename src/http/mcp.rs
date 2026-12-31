@@ -102,6 +102,10 @@ impl Contract {
                                     | "factor_build_status"
                                     | "describe_strategy"
                                     | "preview_strategy"
+                                    | "list_strategy_drafts"
+                                    | "current_strategy_draft"
+                                    | "copy_strategy_revision"
+                                    | "compare_strategy_revisions"
                                     | "observe_strategy_draft"
                                     | "observe_strategy_revision"
                             ),
@@ -165,6 +169,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (describe_strategy::CONTRACT, "按分钟回测入口、市场和标的查询必需的参数及因子别名。"),
         (preview_strategy::CONTRACT, "按本人因子或已保存的组合修订试装分钟策略，复核 READY、参数和预热，只返回绑定摘要，不写入。"),
         (save_strategy_draft::CONTRACT, "凭预检指纹和原发布、草稿双指纹保存本人分钟策略。首次两个预期指纹均传 null。"),
+        (list_strategy_drafts::CONTRACT, "按当前授权分页列出本人保存的分钟策略草稿及发布状态。"),
+        (current_strategy_draft::CONTRACT, "按策略 ID 取回当前保存命令、双指纹和可重新预检的计划。"),
+        (copy_strategy_revision::CONTRACT, "从本人指定发布版本复制编辑计划，重新预检后另行保存。"),
+        (compare_strategy_revisions::CONTRACT, "比较本人同一策略的两个指定版本，核对目标、参数、因子和组合。"),
         (observe_strategy_draft::CONTRACT, "按策略 ID 和原保存命令核对当前状态及冻结参数，不交付内部草稿或源码。"),
         (publish_strategy_revision::CONTRACT, "按原保存命令与草稿指纹发布不可变的回测策略修订，不启动交易。"),
         (observe_strategy_revision::CONTRACT, "使用原发布请求查回结果，结果未知时不得改用新命令重发。"),
@@ -265,6 +273,10 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (
             backtest_trades::CONTRACT,
             "按固定发布分页读取回测成交和分币种费用。首次 cursor 传 null，后续传原 next_cursor。",
+        ),
+        (
+            backtest_signals::CONTRACT,
+            "按回测 Run 和发布指纹分页查看每根 K 线的因子值、策略理由、委托终态、成交及未成交原因。无需研究 Run。",
         ),
         (
             backtest_curve::CONTRACT,

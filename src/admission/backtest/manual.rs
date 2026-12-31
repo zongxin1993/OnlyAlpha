@@ -183,16 +183,34 @@ fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Val
 
 fn signal_minimum(nodes: &[Value]) -> Result<u64> {
     use onlyalpha_operators::algebra::Operator;
-    // 多列图的预热由参考图决定，再逐项核对输入、比较、常量、算子和窗口。
-    if nodes
-        .iter()
-        .any(|v| v["field"] == "high" || v["field"] == "low" || v["field"] == "open")
+    if let [volume] = nodes
+        && volume["field"] == "volume"
     {
+        let reference = onlyalpha_calculation::factor_expr::FactorExpr::compile("$volume")
+            .map_err(|_| Error::Corrupt)?;
+        ensure(
+            strategy::blend_nodes(&reference)?
+                .as_array()
+                .is_some_and(|v| v.as_slice() == nodes),
+        )?;
+        return Ok(1);
+    }
+    // 多列图的预热由参考图决定，再逐项核对输入、比较、常量、算子和窗口。
+    if nodes.iter().any(|v| {
+        v["field"] == "high"
+            || v["field"] == "low"
+            || v["field"] == "open"
+            || v["field"] == "volume"
+    }) {
         let fields = nodes
             .iter()
             .filter_map(|v| v["field"].as_str().map(str::to_owned))
             .collect::<std::collections::BTreeSet<_>>();
+        let wilder = nodes
+            .iter()
+            .find(|node| node["type_id"] == Operator::WilderFilter.type_id());
         let minimum = match fields.len() {
+            2 if fields.contains("volume") => 1,
             2 => usize::try_from(
                 nodes
                     .iter()
@@ -200,12 +218,17 @@ fn signal_minimum(nodes: &[Value]) -> Result<u64> {
                     .ok_or(Error::Corrupt)?,
             )
             .map_err(|_| Error::Corrupt)?,
+            3 if wilder.is_some() => wilder
+                .and_then(|node| node["window"].as_u64())
+                .and_then(|n| usize::try_from(n).ok())
+                .and_then(|n| n.checked_add(1))
+                .ok_or(Error::Corrupt)?,
             3 => 2,
             4 => 1,
             _ => return Err(Error::Corrupt),
         };
-        let (_, reference) =
-            crate::factor_build::bar_reference(&fields, minimum).ok_or(Error::Corrupt)?;
+        let (_, reference) = crate::factor_build::bar_reference(&fields, minimum, wilder.is_some())
+            .ok_or(Error::Corrupt)?;
         let expected = strategy::blend_nodes(reference.expr()).map_err(|_| Error::Corrupt)?;
         ensure(expected.as_array().is_some_and(|v| v.as_slice() == nodes))?;
         return Ok(reference.expr().minimum_observations() as u64);
@@ -258,6 +281,21 @@ fn signal_minimum(nodes: &[Value]) -> Result<u64> {
         .ok_or(Error::Corrupt)? as u64)
 }
 
+fn valid_average(nodes: &Value, period: u64, minute: bool) -> bool {
+    use onlyalpha_operators::algebra::Operator;
+    let Some([field, op]) = nodes.as_array().map(Vec::as_slice) else {
+        return false;
+    };
+    field == &json!({"index":0,"field":"close"})
+        && op["index"] == 1
+        && op["window"] == period
+        && match op["type_id"].as_str().and_then(Operator::from_type_id) {
+            Some(Operator::RollingMean | Operator::ExactRollingMean) => op["inputs"] == json!([0]),
+            Some(Operator::ExponentialFilter) if minute => op["inputs"] == json!([0, 0]),
+            _ => false,
+        }
+}
+
 fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Result<Value> {
     preparation::verify_scope(row)?;
     let a = &row.accepted;
@@ -299,8 +337,10 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let minima = &result["minimum_observations"];
     let fast = minima[0].as_u64().ok_or(Error::Corrupt)?;
     let minute = input["schema_version"] == 4;
-    let mean = material["strategy"]["native"]["entry_point"] == strategy::MOVING_AVERAGE_ENTRY;
-    let weighted = strategy::is_blend(text(&material["strategy"]["native"]["entry_point"])?);
+    let entry = text(&material["strategy"]["native"]["entry_point"])?;
+    let mean = strategy::is_average(entry);
+    let weighted = strategy::is_blend(entry);
+    let threshold = strategy::is_threshold(entry);
     let slow = if weighted {
         ensure(minute)?;
         blend_minimum(
@@ -313,6 +353,23 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
         ensure(material["strategy"].get("blend").is_none())?;
         minima[usize::from(mean)].as_u64().ok_or(Error::Corrupt)?
     };
+    if threshold {
+        ensure(
+            minute
+                && matches!(
+                    (entry, input["market"].as_str()),
+                    (strategy::SPOT_THRESHOLD_ENTRY, Some("BINANCE_SPOT"))
+                        | (strategy::USDM_THRESHOLD_ENTRY, Some("BINANCE_USDM"))
+                ),
+        )?;
+        let factors = &material["strategy"]["factors"];
+        exact_fields(factors, &["signal"])?;
+        let signal = &factors["signal"];
+        let minimum = signal_minimum(signal["nodes"].as_array().ok_or(Error::Corrupt)?)?;
+        ensure(
+            minimum > 0 && minima == &json!([minimum]) && signal["minimum_observations"] == minimum,
+        )?;
+    }
     let dataset = &material["dataset"];
     let source = &o["source"];
     let build = &material["strategy"];
@@ -394,15 +451,19 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
                 result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
             })
             && (weighted
+                || threshold
                 || if mean {
-                    (!minute || input["market"] == "BINANCE_SPOT")
-                        && minima == &json!([fast, slow])
+                    (if entry == strategy::USDM_MEAN_ENTRY {
+                        minute && input["market"] == "BINANCE_USDM"
+                    } else {
+                        !minute || input["market"] == "BINANCE_SPOT"
+                    }) && minima == &json!([fast, slow])
                         && fast >= 2
                         && fast < slow
                         && (minute || slow <= 4)
                         && build["factors"].as_object().is_some_and(|v| v.len() == 2)
-                        && build["factors"]["fast"]["nodes"][1]["window"] == fast
-                        && build["factors"]["slow"]["nodes"][1]["window"] == slow
+                        && valid_average(&build["factors"]["fast"]["nodes"], fast, minute)
+                        && valid_average(&build["factors"]["slow"]["nodes"], slow, minute)
                 } else {
                     minute
                         && minima == &json!([1])
@@ -1003,7 +1064,10 @@ mod range_tests {
     use super::*;
     #[test]
     fn bar_graphs_bind_fields_edges_and_minimum() {
-        for ((name, source), minimum) in crate::factor_build::BAR_ASSETS.into_iter().zip([1, 2, 14])
+        for ((name, source), minimum) in crate::factor_build::BAR_ASSETS
+            .into_iter()
+            .chain(crate::factor_build::VOLUME_ASSETS)
+            .zip([1, 2, 14, 15, 1, 1])
         {
             let asset = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
                 &format!("{name}.json"),

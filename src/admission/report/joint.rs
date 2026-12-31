@@ -96,6 +96,9 @@ fn join(
             points.push(json!({"alias":alias,"backtest_value":actual,"research_value":research,"same_value":same}));
         }
         row["factors"] = Value::Array(points);
+        row.as_object_mut()
+            .ok_or(Error::Corrupt)?
+            .remove("unfilled_reason");
     }
     Ok(
         json!({"all_matched":aligned.values().all(|(_,matched)|*matched),

@@ -29,6 +29,10 @@ impl Actor<'_> {
                 Self::StrategyAuthor,
                 "describe_strategy"
                 | "preview_strategy"
+                | "list_strategy_drafts"
+                | "current_strategy_draft"
+                | "copy_strategy_revision"
+                | "compare_strategy_revisions"
                 | "observe_strategy_draft"
                 | "observe_strategy_revision",
             ) => Ok(Operation::Observe),

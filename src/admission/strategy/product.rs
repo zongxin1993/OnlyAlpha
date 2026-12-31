@@ -24,13 +24,21 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         parameters["open_at_ns"] = json!("integer");
         parameters["close_at_ns"] = json!("integer");
     }
+    if is_threshold(entry) {
+        parameters["open_threshold"] = json!("decimal");
+        parameters["close_threshold"] = json!("decimal");
+    }
     let aliases = if is_blend(entry) {
         &[][..]
     } else {
         callback_factors(entry)?
     };
-    Ok(json!({"entry_point":entry,"required_parameters":parameters,
-        "factor_aliases":aliases,"requires_saved_blend":is_blend(entry)}))
+    let mut result = json!({"entry_point":entry,"required_parameters":parameters,
+        "factor_aliases":aliases,"requires_saved_blend":is_blend(entry)});
+    if is_blend(entry) {
+        result["optional_parameters"] = json!({"open_threshold":"decimal","close_threshold":"decimal","signal_direction":"integer"});
+    }
+    Ok(result)
 }
 
 fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> {
@@ -59,7 +67,7 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
                 return Err(Error::Invalid);
             }
             parse_parameters(&source["parameters"])?;
-            if entry != MOVING_AVERAGE_ENTRY {
+            if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY) {
                 exact_fields(&source["parameters"], &[])?;
             }
         }
@@ -67,14 +75,23 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
     let values = plan["strategy_parameters"]
         .as_object()
         .ok_or(Error::Invalid)?;
-    let required = rules["required_parameters"]
+    let mut required = rules["required_parameters"]
         .as_object()
-        .ok_or(Error::Corrupt)?;
+        .ok_or(Error::Corrupt)?
+        .clone();
+    if is_blend(entry) && values.len() != required.len() {
+        required.extend(
+            rules["optional_parameters"]
+                .as_object()
+                .ok_or(Error::Corrupt)?
+                .clone(),
+        );
+    }
     if required.len() != values.len() {
         return Err(Error::Invalid);
     }
     let mut params = BTreeMap::new();
-    for (name, kind) in required {
+    for (name, kind) in &required {
         let tag = text(kind)?;
         let value = values.get(name).ok_or(Error::Invalid)?;
         exact_fields(value, &[tag])?;
@@ -84,7 +101,13 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
         }
         let parameter = if tag == "integer" {
             let n = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
-            if n.to_string() != raw || n <= 0 || n % 60_000_000_000 != 0 {
+            if n.to_string() != raw
+                || (if name == "signal_direction" {
+                    !matches!(n, -1 | 1)
+                } else {
+                    n <= 0 || n % 60_000_000_000 != 0
+                })
+            {
                 return Err(Error::Invalid);
             }
             StrategyParameter::Integer(n)
@@ -92,7 +115,10 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
             let v = raw
                 .parse::<onlyalpha_domain::numeric::OnlyDecimal>()
                 .map_err(|_| Error::Invalid)?;
-            if v.is_zero() || v.is_negative() || canonical_decimal(&v).as_deref() != Some(raw) {
+            if (!matches!(name.as_str(), "open_threshold" | "close_threshold")
+                && (v.is_zero() || v.is_negative()))
+                || canonical_decimal(&v).as_deref() != Some(raw)
+            {
                 return Err(Error::Invalid);
             }
             StrategyParameter::Decimal(v)
@@ -104,6 +130,11 @@ fn plan_parameters(plan: &Value) -> Result<BTreeMap<String, StrategyParameter>> 
         && open >= close
     {
         return Err(Error::Invalid);
+    }
+    if is_threshold(entry) {
+        onlyalpha_strategy::weighted::thresholds(&params).map_err(|_| Error::Invalid)?;
+    } else if is_blend(entry) {
+        onlyalpha_strategy::weighted::blend_thresholds(&params).map_err(|_| Error::Invalid)?;
     }
     Ok(params)
 }
@@ -142,7 +173,7 @@ fn weight_q18(weight: &str) -> Result<i64> {
     Ok(if negative { -n } else { n })
 }
 
-fn assemble(
+pub(super) fn assemble(
     plan: &Value,
     mut descriptor: Value,
     sources: &Value,
@@ -218,6 +249,7 @@ fn assemble(
         input,
     )
     .map_err(|_| Error::Invalid)?;
+    descriptor["author_target"] = target.clone();
     descriptor["definition"] = definition.to_record();
     descriptor["factor_publications"] = publications;
     callback_definition(&descriptor)?;
@@ -304,7 +336,7 @@ async fn prepare(
         .map_err(admission_error)
 }
 
-fn status(mut value: Value) -> Result<Value> {
+pub(super) fn status(mut value: Value) -> Result<Value> {
     let draft = value
         .as_object_mut()
         .ok_or(Error::Corrupt)?
@@ -352,6 +384,25 @@ pub(in crate::admission) async fn author_strategy(
         return Err(admission_error(Error::Denied));
     }
     match op {
+        "list_strategy_drafts"
+        | "current_strategy_draft"
+        | "copy_strategy_revision"
+        | "compare_strategy_revisions" => {
+            let view = editor::read(&service.settings, subject, op, body)
+                .await
+                .map_err(admission_error)?;
+            for reference in editor::blend_references(op, &view).map_err(admission_error)? {
+                blend::execute(
+                    service,
+                    subject,
+                    "inspect_research_blend",
+                    reference,
+                    manager,
+                )
+                .await?;
+            }
+            Ok(view)
+        }
         "describe_strategy" => strategy_requirements(body).map_err(admission_error),
         "preview_strategy" => prepare(service, subject, body, manager)
             .await
@@ -413,11 +464,11 @@ pub(in crate::admission) async fn author_strategy(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::factor_confirmation::PublishedFactor;
 
-    fn inputs() -> (Value, BTreeMap<String, PublishedFactor>) {
+    pub(in crate::admission::strategy) fn inputs() -> (Value, BTreeMap<String, PublishedFactor>) {
         let source = |period: u64| {
             json!({"factor_confirmation_command_id":"cba193dd-caf1-4132-b358-fe19a36c659a",
             "factor_publication_command_id":"27571d59-290f-41c1-ad0f-f9944b553e21","parameters":{"period":period}})
@@ -441,6 +492,51 @@ mod tests {
     }
     fn descriptor(entry: &str) -> Value {
         json!({"entry_point":entry,"artifact_sha256":"a".repeat(64)})
+    }
+
+    #[test]
+    fn single_signal_freezes_thresholds_and_exact_parameters() {
+        for (entry, market, instrument) in [
+            (SPOT_THRESHOLD_ENTRY, "SPOT", "BTCUSDT.BINANCE"),
+            (
+                USDM_THRESHOLD_ENTRY,
+                "USDM",
+                crate::integration::USDM_INSTRUMENT,
+            ),
+        ] {
+            let (mut plan, mut published) = inputs();
+            plan["target"] =
+                json!({"entry_point":entry,"market":market,"instrument_id":instrument});
+            plan["factors"] = json!({"signal":plan["factors"]["fast"]});
+            let factors = BTreeMap::from([("signal".into(), published.remove("fast").unwrap())]);
+            let params = &mut plan["strategy_parameters"];
+            if market == "USDM" {
+                params.as_object_mut().unwrap().remove("target_quantity");
+                params["quantity"] = json!({"decimal":"0.002"});
+            }
+            params["open_threshold"] = json!({"decimal":"2"});
+            params["close_threshold"] = json!({"decimal":"-1"});
+            let build = |v: &Value| assemble(v, descriptor(entry), &v["factors"], None, &factors);
+            let callback = build(&plan).unwrap();
+            let definition = callback_definition(&callback).unwrap();
+            assert_eq!(
+                public_parameters(&definition).unwrap(),
+                plan["strategy_parameters"]
+            );
+            assert_eq!(
+                callback["factor_publications"]["signal"]["parameters"],
+                json!({"period":5})
+            );
+            plan["strategy_parameters"]["open_threshold"]["decimal"] = json!("0");
+            assert_ne!(
+                canonical(&build(&plan).unwrap()).unwrap().1,
+                canonical(&callback).unwrap().1
+            );
+            for invalid in ["-2", "-0", "0.0", "1e2"] {
+                plan["strategy_parameters"]["open_threshold"]["decimal"] = json!(invalid);
+                assert!(build(&plan).is_err());
+            }
+        }
     }
 
     #[test]
@@ -536,6 +632,19 @@ mod tests {
             let weights = blend_weights(&callback_definition(&callback).unwrap(), entry).unwrap();
             assert_eq!(weights["slow"], "-0.4");
             assert_eq!(weights["fast"], "0.6");
+            let mut custom = plan.clone();
+            custom["strategy_parameters"]["signal_direction"] = json!({"integer":"-1"});
+            assert!(build(&custom, &saved).is_err());
+            custom["strategy_parameters"]["open_threshold"] = json!({"decimal":"-2"});
+            custom["strategy_parameters"]["close_threshold"] = json!({"decimal":"1"});
+            let revised = build(&custom, &saved).unwrap();
+            assert_ne!(callback, revised);
+            assert_eq!(
+                weights,
+                blend_weights(&callback_definition(&revised).unwrap(), entry).unwrap()
+            );
+            custom["strategy_parameters"]["signal_direction"] = json!({"integer":"1"});
+            assert!(build(&custom, &saved).is_err());
             let mut modified = plan.clone();
             modified["strategy_parameters"]["weight_q18_fast"] = json!({"integer":"1"});
             assert_eq!(build(&modified, &saved), Err(Error::Invalid));

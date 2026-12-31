@@ -16,7 +16,9 @@
 
 ## 公开接口
 
-[`InstrumentStrategy::declared_factors`](src/callback.rs) 默认返回作者的 `FACTORS`。组合策略从冻结参数独立声明别名，原生装载器核对实际绑定与声明完全相同。[`weighted`](src/weighted.rs) 的 `valid_alias`、`weights`、`aliases` 校验 2 至 8 个 `weight_q18_<别名>` 非零有符号整数权重，绝对值合计必须为 10¹⁸。`signal_inputs` 按别名连接权重与当前有效值，绑定不齐时报错，成员缺值时返回 `None`。`long_action` 接受当前只读上下文及调用方提供的定点求和函数，返回 `LongAction`。正信号空仓开多，负信号按实际多仓平仓，零、缺值或在途维持。时间错位、非预期空头或求和失败均返回 `StrategyError`。
+[`weighted`](src/weighted.rs) 的 `thresholds` 校验两个有序的精确十进制阈值，`threshold_action` 比较当前 `signal`。`long_when` 按可见时钟、已确认持仓和在途订单生成 `LongAction`，拒绝同时开平、错误标的和不支持的持仓方向。`spot_decision` 生成目标数量，`contract_decision` 使用单向净仓合约限价意图，平仓按实际持仓只减仓。均由调用方指定开、平、维持三种理由。
+
+[`InstrumentStrategy::declared_factors`](src/callback.rs) 默认返回作者的 `FACTORS`。组合策略从冻结参数独立声明别名，原生装载器核对实际绑定与声明完全相同。[`weighted`](src/weighted.rs) 的 `valid_alias`、`weights`、`aliases` 校验 2 至 8 个 `weight_q18_<别名>` 非零有符号整数权重，绝对值合计必须为 10¹⁸。`signal_inputs` 按别名连接权重与当前有效值，绑定不齐时报错，成员缺值时返回 `None`。`long_action` 接受当前只读上下文及调用方提供的定点求和函数，返回 `LongAction`。默认正信号空仓开多，负信号按实际多仓平仓。`blend_thresholds` 校验可选的整组开平阈值和方向，方向 1 高开低平，方向 −1 低开高平。等于阈值、缺值或在途时维持。时间错位、非预期空头或求和失败均返回 `StrategyError`。
 
 [`callback`](src/callback.rs) 提供 `InstrumentStrategy::on_bar` 和 `PortfolioStrategy::on_rebalance`。上下文分别提供当前标的或该期候选截面、已绑定因子、策略归属持仓和未完结订单、账户摘要及冻结参数。宿主应从同一可见截止点取得上下文事实，并按回调契约统一顺序和十进制表示。单标的决策可维持或指定目标总数量。组合决策可维持或指定完整目标权重。`PortfolioDecision::target_weights_unlisted_zero` 接收当期候选集，校验提交的每个标的及权重后去掉零权重行。显式填零和省略目标等价，空表表示清仓。候选集内的并列值按标的 ID 排序。决策构造器统一目标数量和权重的十进制表示。未知因子别名及非法目标返回 `StrategyError`。
 

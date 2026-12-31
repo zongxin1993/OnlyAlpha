@@ -24,12 +24,22 @@ pub(super) const SPOT_CONTRACT: &str = "onlyalpha.backtest.minute-spot-execution
 pub(super) const USDM_CONTRACT: &str = "onlyalpha.backtest.minute-usdm-execution/1";
 fn entries(profile: &str) -> &'static [&'static str] {
     use crate::admission::{
-        MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY,
-        USDM_MINUTE_ENTRY,
+        MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, SPOT_THRESHOLD_ENTRY,
+        USDM_BLEND_ENTRY, USDM_MINUTE_ENTRY, USDM_THRESHOLD_ENTRY,
     };
     match profile {
-        MINUTE_SPOT_PROFILE => &[SPOT_MINUTE_ENTRY, MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY],
-        MINUTE_USDM_PROFILE => &[USDM_MINUTE_ENTRY, USDM_BLEND_ENTRY],
+        MINUTE_SPOT_PROFILE => &[
+            SPOT_MINUTE_ENTRY,
+            MOVING_AVERAGE_ENTRY,
+            SPOT_BLEND_ENTRY,
+            SPOT_THRESHOLD_ENTRY,
+        ],
+        MINUTE_USDM_PROFILE => &[
+            USDM_MINUTE_ENTRY,
+            USDM_BLEND_ENTRY,
+            USDM_THRESHOLD_ENTRY,
+            crate::admission::USDM_MEAN_ENTRY,
+        ],
         _ => &[],
     }
 }

@@ -179,7 +179,69 @@ fn bar_samples(name: &str, n: usize) -> Result<[Sample; 2], BuildError> {
         );
         (BTreeMap::from([("high", high), ("low", low)]), output)
     };
+    // period 个真实波幅中只有末根比基准高 period，首个均值为基准加一。
+    // 下一根再取基准加一加 period，Wilder 递推必为基准加二。
+    let atr = |base: usize| {
+        let period = n - 1;
+        let high = format!(
+            "{}{} {} _ {}{}",
+            format!("{} ", base + 10).repeat(period),
+            base + 10 + period,
+            base + 11 + period,
+            format!("{} ", base + 10).repeat(period),
+            base + 10
+        );
+        let floor = format!("{}_ {}", "10 ".repeat(n + 1), "10 ".repeat(n));
+        let golden = format!(
+            "{}{} {} {}{}",
+            "_ ".repeat(period),
+            base + 1,
+            base + 2,
+            "_ ".repeat(n),
+            base
+        );
+        (
+            BTreeMap::from([("high", high), ("low", floor.clone()), ("close", floor)]),
+            golden,
+        )
+    };
     match name {
+        "atr" => Ok([atr(10), atr(23)]),
+        "obv" => Ok([
+            fixed(
+                &[("close", "8 9 9 5 _ 6 7 4"), ("volume", "3 2 9 8 1 7 0 3")],
+                "3 5 5 -3 _ 7 7 4",
+            ),
+            fixed(
+                &[("close", "9 4 5 5 7 6 5 8"), ("volume", "4 7 1 2 _ 0 3 4")],
+                "4 -3 -2 -2 _ 0 -3 1",
+            ),
+        ]),
+        // CumSum 缺值当根为空，后续从缺值前的累计值继续。
+        "ad" => Ok([
+            fixed(
+                &[
+                    ("high", "10 10 9 10 10 10 10 10"),
+                    ("low", "6 6 9 6 6 6 6 6"),
+                    ("close", "10 7 9 8 6 7 9 6"),
+                    ("volume", "3 2 9 8 _ 6 4 2"),
+                ],
+                "3 2 2 2 _ -1 1 -1",
+            ),
+            fixed(
+                &[
+                    ("high", "8 8 8 8 8 8 8 8"),
+                    ("low", "4 4 4 4 4 4 4 4"),
+                    ("close", "4 7 6 8 _ 6 5 8"),
+                    ("volume", "2 6 4 0 9 4 6 4"),
+                ],
+                "-2 1 1 1 _ 1 -2 2",
+            ),
+        ]),
+        "volume" => Ok([
+            fixed(&[("volume", "0 4.25 9 _ 1 0 2 3")], "0 4.25 9 _ 1 0 2 3"),
+            fixed(&[("volume", "5 2 _ 0 0 9.5 2 1")], "5 2 _ 0 0 9.5 2 1"),
+        ]),
         "bop" => Ok([
             fixed(
                 &[
@@ -236,8 +298,15 @@ impl CaseSuite {
     // 预检和构建按同一份绑定图选择用例。仅在实际构建时按周期展开阶跃序列。
     fn plan(expr: &FactorExpr) -> Option<CasePlan> {
         let n = expr.minimum_observations();
+        if expr.canonical() == "$volume"
+            && expr.inputs().len() == 1
+            && expr.inputs().contains("volume")
+            && n == 1
+        {
+            return Some(CasePlan::Bar("volume"));
+        }
         if expr.inputs().len() > 1 {
-            let (name, reference) = super::bar_reference(expr.inputs(), n)?;
+            let (name, reference) = super::bar_reference(expr.inputs(),n,expr.instructions().iter().any(|i|matches!(i,onlyalpha_calculation::factor_expr::Instruction::Op{kernel,..} if kernel.operator()==onlyalpha_operators::algebra::Operator::WilderFilter)))?;
             return (!expr.has_cross_section()
                 && expr.canonical() == reference.expr().canonical()
                 // 同一规范式可绑定不同精度和滚动内核。逐条核对指令，允许资产名不同。
@@ -353,7 +422,7 @@ impl CaseSuite {
             "checks":["GOLDEN","VECTOR_EVENT_EQUIVALENCE","PREFIX","NULL_AND_WARMUP","CHECKPOINT","INDEPENDENT_INSTANCES"],
             "prefix_forks":self.prefixes,"checkpoint_splits":self.checkpoints,
         });
-        if self.primary.0.len() == 1 {
+        if self.primary.0.len() == 1 && self.primary.0.contains_key("close") {
             record["contract"] = json!("ONLYALPHA_FACTOR_GOLDEN_CASES_V1");
             record["field"] = json!("close");
             record["primary"] = json!({"input":self.primary.0["close"],"golden":self.primary.1});
@@ -388,8 +457,8 @@ impl CaseSuite {
                 prefix.insert(name.clone(), column[..split].to_vec());
                 column[split..].clone_from_slice(&alternate[name][split..]);
             }
-            require(calculate(expr.evaluate_vector(&prefix))? == golden[..split])?;
-            let fork_vector = calculate(expr.evaluate_vector(&fork))?;
+            require(certificate_vector(expr, &prefix)? == golden[..split])?;
+            let fork_vector = certificate_vector(expr, &fork)?;
             require(fork_vector.len() == len && fork_vector[..split] == golden[..split])?;
             let mut instance = calculate(expr.event_executor())?;
             for (index, expected) in fork_vector.into_iter().enumerate() {
@@ -417,9 +486,87 @@ impl CaseSuite {
 }
 
 #[test]
+fn volume_uses_the_traded_base_quantity_and_preserves_zeroes() {
+    let source = include_str!("../../examples/factor/onlyalpha/price/volume.json");
+    let published = crate::factor_confirmation::PublishedFactor::test_publication("volume", source);
+    let build = super::PreparedBuild::new(&"a".repeat(64), &published, source, &Default::default())
+        .unwrap();
+    build.certify().unwrap();
+    let expr = build.expression();
+    let suite = CaseSuite::for_expression(expr).unwrap();
+    assert_eq!(
+        crate::worker::research::research_fields(expr),
+        ["close", "volume"]
+    );
+    assert!(suite.record()["primary"]["columns"]["volume"].is_string());
+}
+
+#[test]
+fn atr_long_sample_and_prefix_keep_the_original_seed_across_pages() {
+    let fields = ["high", "low", "close"].map(str::to_owned).into();
+    let (_, asset) = super::bar_reference(&fields, 1441, true).unwrap();
+    let expr = asset.expr();
+    let suite = CaseSuite::for_expression(expr).unwrap();
+    let (columns, expected) = verified_vector(expr, &suite.primary).unwrap();
+    assert_eq!(expected[1440], Some(11.into()));
+    assert_eq!(expected, expr.evaluate_vector(&columns).unwrap());
+}
+
+#[test]
+fn volume_assets_certify_dependencies_and_resume_each_vector_page() {
+    use crate::factor_confirmation::PublishedFactor;
+    for (name, source) in super::VOLUME_ASSETS {
+        let published = PublishedFactor::test_publication(name, source);
+        for period in if name == "atr" {
+            &[0, 1, 5][..]
+        } else {
+            &[0][..]
+        } {
+            let mut params = BTreeMap::new();
+            if *period != 0 {
+                params.insert("period".into(), super::FactorParameter::Integer(*period));
+            }
+            let build = super::PreparedBuild::new(&"a".repeat(64), &published, source, &params)
+                .unwrap_or_else(|e| panic!("{name} {period} {e:?}"));
+            build
+                .certify()
+                .unwrap_or_else(|e| panic!("{name} {period} {e:?}"));
+            let expr = build.expression();
+            let request = json!({"signal":{"revision":published.revision_fingerprint(),
+                "asset":{"name":name,"source":source,"parameters":if *period==0{json!({})}else{json!({"period":period})}},
+                "expression":expr.canonical()}});
+            let reopened = crate::admission::minute_factors(
+                crate::admission::SPOT_THRESHOLD_ENTRY,
+                &request,
+                4320,
+            )
+            .unwrap_or_else(|e| panic!("{name} {period}, {} bytes {e:?}", expr.canonical().len()));
+            assert_eq!(
+                reopened[0].expression.expr().fingerprint(),
+                expr.fingerprint()
+            );
+            let suite = CaseSuite::for_expression(expr).unwrap();
+            let (columns, expected) = verified_vector(expr, &suite.primary).unwrap();
+            let mut pages = expr.vector_pages().unwrap();
+            for (index, item) in expected.iter().enumerate() {
+                let page = columns
+                    .iter()
+                    .map(|(k, v)| (k.clone(), vec![v[index].clone()]))
+                    .collect();
+                assert_eq!(
+                    pages.evaluate(&page).unwrap(),
+                    std::slice::from_ref(item),
+                    "{name} {period} {index}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn midprice_requires_the_certified_rolling_kernels() {
     let plain = FactorExpr::compile("(Max($high, 512) + Min($low, 512)) / 2").unwrap();
-    let (_, reference) = super::bar_reference(plain.inputs(), 512).unwrap();
+    let (_, reference) = super::bar_reference(plain.inputs(), 512, false).unwrap();
     let certified = reference.expr();
     assert_eq!(plain.canonical(), certified.canonical());
     assert_ne!(plain.instructions(), certified.instructions());
@@ -570,6 +717,34 @@ fn cells(values: &str) -> Result<Vec<Option<Decimal>>, BuildError> {
 }
 
 type Columns = BTreeMap<String, Vec<Option<Decimal>>>;
+// ATR 的长周期样本包含两段完整预热和缺口。按页计算整段、前缀与分叉，保持同一向量预算。
+fn certificate_vector(
+    expr: &FactorExpr,
+    columns: &Columns,
+) -> Result<Vec<Option<Decimal>>, BuildError> {
+    let len = columns.values().next().ok_or(BuildError::Corrupt)?.len();
+    const PAGE: usize = 1440;
+    if len<=PAGE || !expr.instructions().iter().any(|i|matches!(i,onlyalpha_calculation::factor_expr::Instruction::Op{kernel,..} if kernel.operator()==onlyalpha_operators::algebra::Operator::WilderFilter)){
+        return calculate(expr.evaluate_vector(columns));
+    }
+    let mut values = Vec::with_capacity(len);
+    let mut pages = calculate(expr.vector_pages())?;
+    for start in (0..len).step_by(PAGE) {
+        let end = (start + PAGE).min(len);
+        let input = columns
+            .iter()
+            .map(|(k, v)| {
+                Ok((
+                    k.clone(),
+                    v.get(start..end).ok_or(BuildError::Corrupt)?.to_vec(),
+                ))
+            })
+            .collect::<Result<Columns, BuildError>>()?;
+        values.extend(calculate(pages.evaluate(&input))?);
+    }
+    Ok(values)
+}
+
 fn verified_vector(
     expr: &FactorExpr,
     sample: &Sample,
@@ -582,7 +757,7 @@ fn verified_vector(
         columns.insert(field.to_owned(), values);
     }
     require(columns.keys().eq(expr.inputs().iter()))?;
-    require(calculate(expr.evaluate_vector(&columns))? == golden)?;
+    require(certificate_vector(expr, &columns)? == golden)?;
     Ok((columns, golden))
 }
 

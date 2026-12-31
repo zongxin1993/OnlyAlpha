@@ -73,6 +73,57 @@ pub(crate) fn bind_bar_signals(request: &mut Value) {
     );
 }
 
+pub(crate) fn bind_volume_signals(request: &mut Value) {
+    use super::StrategyParameter::{Decimal, Integer};
+    use crate::factor_build::{FactorParameter, PreparedBuild, VOLUME_ASSETS};
+    use crate::factor_confirmation::PublishedFactor;
+    let mut records = json!({});
+    for (name, source) in VOLUME_ASSETS {
+        let mut params = std::collections::BTreeMap::new();
+        let mut overrides = json!({});
+        if name == "atr" {
+            params.insert("period".into(), FactorParameter::Integer(5));
+            overrides["period"] = json!(5);
+        }
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &params,
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        records[name] = json!({"asset":{"name":name,"source":source,"parameters":overrides},
+            "revision":published.revision_fingerprint(),"expression":plan.expression().canonical()});
+    }
+    // 三日两市累计成交量的绝对值都小于一千万，交易只在 ATR 完成预热时触发一次。
+    let entry = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_BLEND_ENTRY
+    } else {
+        crate::admission::USDM_BLEND_ENTRY
+    };
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [
+            ("weight_q18_ad".into(), Integer(300_000_000_000_000_000)),
+            ("weight_q18_atr".into(), Integer(400_000_000_000_000_000)),
+            ("weight_q18_obv".into(), Integer(300_000_000_000_000_000)),
+            ("signal_direction".into(), Integer(1)),
+            (
+                "open_threshold".into(),
+                Decimal("-10000000".parse().unwrap()),
+            ),
+            (
+                "close_threshold".into(),
+                Decimal("-20000000".parse().unwrap()),
+            ),
+        ],
+    );
+}
+
 pub(crate) fn bind_price_signals(request: &mut Value) {
     use crate::factor_build::{FactorParameter, PRICE_ASSETS, PreparedBuild};
     use crate::factor_confirmation::PublishedFactor;
@@ -101,30 +152,143 @@ pub(crate) fn bind_price_signals(request: &mut Value) {
     );
 }
 
+// 第六根才有完整均值，两个市场均从下一根撮合。
+pub(crate) fn bind_threshold(request: &mut Value) {
+    use super::StrategyParameter::Decimal;
+    use crate::admission::{SPOT_THRESHOLD_ENTRY, USDM_THRESHOLD_ENTRY};
+    let entry = if request["profile"] == super::SPOT {
+        SPOT_THRESHOLD_ENTRY
+    } else {
+        USDM_THRESHOLD_ENTRY
+    };
+    let expr = onlyalpha_calculation::factor_expr::FactorExpr::compile("Mean($close, 6)").unwrap();
+    let records = json!({"signal":{"expression":expr.canonical(),"revision":sha256_hex(expr.canonical().as_bytes())}});
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [
+            (
+                "open_threshold".to_owned(),
+                Decimal("50000".parse().unwrap()),
+            ),
+            (
+                "close_threshold".to_owned(),
+                Decimal("1000".parse().unwrap()),
+            ),
+        ],
+    );
+}
+
+pub(crate) fn bind_cross(request: &mut Value) {
+    use crate::admission::{MOVING_AVERAGE_ENTRY, USDM_MEAN_ENTRY};
+    use crate::factor_build::{FactorParameter, PreparedBuild};
+    use crate::factor_confirmation::PublishedFactor;
+    let entry = if request["profile"] == super::SPOT {
+        MOVING_AVERAGE_ENTRY
+    } else {
+        USDM_MEAN_ENTRY
+    };
+    let mut records = json!({});
+    for (alias, name, source, n) in [
+        (
+            "fast",
+            "ema",
+            include_str!("../../../../examples/tb-lib/indicator/ema.json"),
+            5,
+        ),
+        (
+            "slow",
+            "sma",
+            include_str!("../../../../examples/tb-lib/indicator/sma.json"),
+            20,
+        ),
+    ] {
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &std::collections::BTreeMap::from([("period".to_owned(), FactorParameter::Integer(n))]),
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        records[alias] = json!({"asset":{"name":name,"source":source,"parameters":{"period":n}},
+            "revision":published.revision_fingerprint(),"expression":plan.expression().canonical()});
+    }
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [(
+            "sell_limit".to_owned(),
+            super::StrategyParameter::Decimal("70000".parse().unwrap()),
+        )],
+    );
+}
+
+// 同一组冻结权重改为低于 -2 开多、高于 2 平多。卖出限价高于三日最高价。
+pub(crate) fn bind_reverse(request: &mut Value) {
+    use super::StrategyParameter::{Decimal, Integer};
+    bind_weighted(request);
+    let records = request["factors"].clone();
+    let entry = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_BLEND_ENTRY
+    } else {
+        crate::admission::USDM_BLEND_ENTRY
+    };
+    bind_strategy(
+        request,
+        entry,
+        records,
+        [
+            ("sell_limit".to_owned(), Decimal("70000".parse().unwrap())),
+            ("signal_direction".to_owned(), Integer(-1)),
+            ("open_threshold".to_owned(), Decimal("-2".parse().unwrap())),
+            ("close_threshold".to_owned(), Decimal("2".parse().unwrap())),
+        ],
+    );
+}
+
 fn bind_components(request: &mut Value, records: Value, weights: &[(&str, i64)]) {
-    use super::{FactorBinding, StrategyDefinition, StrategyParameter, StrategySchedule};
+    use super::StrategyParameter;
     use crate::admission::{SPOT_BLEND_ENTRY, USDM_BLEND_ENTRY};
     let entry = if request["profile"] == super::SPOT {
         SPOT_BLEND_ENTRY
     } else {
         USDM_BLEND_ENTRY
     };
+    bind_strategy(
+        request,
+        entry,
+        records,
+        weights.iter().map(|&(name, tenths)| {
+            (
+                format!("weight_q18_{name}"),
+                StrategyParameter::Integer(tenths * 100_000_000_000_000_000),
+            )
+        }),
+    );
+}
+
+fn bind_strategy(
+    request: &mut Value,
+    entry: &str,
+    records: Value,
+    parameters: impl IntoIterator<Item = (String, super::StrategyParameter)>,
+) {
+    use super::{FactorBinding, StrategyDefinition, StrategyParameter, StrategySchedule};
     let original = StrategyDefinition::from_record(&request["definition"]).unwrap();
     let mut params = original.params().clone();
     params.remove("open_at_ns");
     params.remove("close_at_ns");
-    if entry == SPOT_BLEND_ENTRY {
+    if request["profile"] == super::SPOT {
         params.insert(
             "sell_limit".into(),
             StrategyParameter::Decimal("59600".parse().unwrap()),
         );
     }
-    for &(name, tenths) in weights {
-        params.insert(
-            format!("weight_q18_{name}"),
-            StrategyParameter::Integer(tenths * 100_000_000_000_000_000),
-        );
-    }
+    params.extend(parameters);
     let factors = crate::admission::minute_factors(entry, &records, 4320).unwrap();
     let manifest = super::registry_for_executable(super::executable_fingerprint().unwrap())
         .unwrap()
@@ -185,7 +349,16 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         &model["initial_cash"].as_str().unwrap().parse().unwrap(),
     )
     .unwrap();
-    if request["factors"].get("bop").is_some() {
+    if request["factors"].as_object().unwrap().len() == 2 {
+        assert_eq!(report["minimum_observations"], json!([5, 20]));
+        assert_eq!(report["complete_rows"], 4301);
+    } else if request["factors"].get("signal").is_some() {
+        assert_eq!(report["minimum_observations"], json!([6]));
+        assert_eq!(report["complete_rows"], 4315);
+    } else if request["factors"].get("atr").is_some() {
+        assert_eq!(report["minimum_observations"], json!([1, 6, 1]));
+        assert_eq!(report["complete_rows"], 4315);
+    } else if request["factors"].get("bop").is_some() {
         assert_eq!(report["minimum_observations"], json!([1, 6, 2]));
         assert_eq!(report["complete_rows"], 4315);
     } else if request["factors"].get("ema").is_some() {

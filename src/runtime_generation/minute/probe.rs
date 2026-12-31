@@ -680,8 +680,18 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_threshold_usdm() {
+        check_positive_signals_usdm(calculation::official_history::bind_threshold);
+    }
+
+    #[test]
     fn official_three_day_price_signals_usdm() {
         check_positive_signals_usdm(calculation::official_history::bind_price_signals);
+    }
+
+    #[test]
+    fn official_three_day_volume_signals_usdm() {
+        check_positive_signals_usdm(calculation::official_history::bind_volume_signals);
     }
 
     #[test]
@@ -689,14 +699,36 @@ mod tests {
         check_positive_signals_usdm(calculation::official_history::bind_bar_signals);
     }
 
+    #[test]
+    fn official_three_day_reverse_usdm() {
+        check_signal_orders_usdm(
+            calculation::official_history::bind_reverse,
+            50,
+            Some((51, "SELL")),
+        );
+    }
+
+    #[test]
+    fn official_three_day_cross_usdm() {
+        check_signal_orders_usdm(
+            calculation::official_history::bind_cross,
+            20,
+            Some((50, "SELL")),
+        );
+    }
+
     fn check_positive_signals_usdm(bind: fn(&mut Value)) {
+        check_signal_orders_usdm(bind, 6, None);
+    }
+
+    fn check_signal_orders_usdm(bind: fn(&mut Value), buy: i64, last: Option<(i64, &str)>) {
         use calculation::official_history;
         let (result, projected) = weighted_usdm("59900", "59600", bind, |events| {
             official_history::check_weighted_orders(
                 events,
                 false,
-                &[(6, 7, "BUY", "59900.00")],
-                None,
+                &[(buy, buy + 1, "BUY", "59900.00")],
+                last,
             );
         });
         // 首次完整信号后按 59900 × 0.002 成交，持有至期末，资金费与三次成交场景相同。

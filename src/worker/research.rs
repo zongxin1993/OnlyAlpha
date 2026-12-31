@@ -5,8 +5,9 @@ use onlyalpha_json::{Value, encode_record, json, parse_record};
 use onlyalpha_runtime::research::time_series::Completion;
 
 mod panel;
+pub(crate) use panel::research_fields;
 
-/// 单标的面板按冻结图输入传收盘价或完整 OHLC，收益标签始终取收盘价。
+/// 单标的面板按冻结图输入传价格和所需的成交量，收益标签始终取收盘价。
 pub(crate) fn compute(input: &Value) -> Result<Completion, Error> {
     crate::admission::exact_fields(
         input,

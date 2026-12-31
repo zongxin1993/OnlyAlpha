@@ -291,9 +291,20 @@ pub(super) fn snapshot_body(grant: &Grant, command_id: &CommandId, stage: &Value
     }
     let asset = FactorAsset::from_json(&format!("{asset_name}.json"), source)
         .map_err(|_| Error::Invalid)?;
-    let compiled = asset
-        .compile_with_allowed_fields(&super::publication_fields())
-        .map_err(|_| Error::Invalid)?;
+    let compiled = if crate::factor_build::imports_true_range(&asset) {
+        crate::factor_build::bind_parameterized(
+            &asset,
+            &super::publication_fields(),
+            &Default::default(),
+        )
+        .map_err(|_| Error::Invalid)?
+        .expr()
+        .clone()
+    } else {
+        asset
+            .compile_with_allowed_fields(&super::publication_fields())
+            .map_err(|_| Error::Invalid)?
+    };
     if !compiled.supports_single_series_events() || compiled.inputs().is_empty() {
         return Err(Error::Invalid);
     }

@@ -44,8 +44,8 @@ pub(super) fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>>
             return Err(Error::Invalid);
         }
     }
-    // 单项只适用于定时策略。多项必须在读取固定策略后再逐一核对真实别名。
-    if refs.len() == 1 && !refs.contains_key("close") {
+    // 单项限于定时收盘价或单因子信号，读取固定策略后再核对实际别名。
+    if refs.len() == 1 && !refs.contains_key("close") && !refs.contains_key("signal") {
         return Err(Error::Invalid);
     }
     Ok(refs)
@@ -140,17 +140,26 @@ impl View {
             (profile, self.entry.as_str(), params.len()),
             (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
-                | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_MINUTE_ENTRY, 5)
-                | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MINUTE_ENTRY, 5)
+                | (Some(MINUTE_USDM_PROFILE), strategy::USDM_MEAN_ENTRY, 3)
+                | (
+                    Some(MINUTE_SPOT_PROFILE),
+                    strategy::SPOT_MINUTE_ENTRY | strategy::SPOT_THRESHOLD_ENTRY,
+                    5
+                )
+                | (
+                    Some(MINUTE_USDM_PROFILE),
+                    strategy::USDM_MINUTE_ENTRY | strategy::USDM_THRESHOLD_ENTRY,
+                    5
+                )
                 | (
                     Some(MINUTE_SPOT_PROFILE),
                     strategy::SPOT_BLEND_ENTRY,
-                    5..=11
+                    5..=14
                 )
                 | (
                     Some(MINUTE_USDM_PROFILE),
                     strategy::USDM_BLEND_ENTRY,
-                    5..=11
+                    5..=14
                 )
         )
     }
@@ -308,7 +317,7 @@ pub(super) fn resolve(
         );
     }
     if !publications.is_empty()
-        || (entry == MOVING_AVERAGE_ENTRY
+        || (strategy::is_average(entry)
             && factors["fast"].preview.warmup_rows >= factors["slow"].preview.warmup_rows)
     {
         return Err(Error::Corrupt);

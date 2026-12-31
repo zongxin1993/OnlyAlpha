@@ -1,9 +1,17 @@
-//! 组合策略按每个别名冻结一个 Q18 整数权重，统一解析声明和净多决策。
+//! 单因子阈值与组合策略的净多决策。组合按别名冻结 Q18 权重。
 use crate::callback::{
-    InstrumentContext, StrategyError, StrategyFactor, StrategyParameter, StrategyResult,
-    canonical_decimal,
+    InstrumentContext, InstrumentDecision, StrategyError, StrategyFactor, StrategyParameter,
+    StrategyResult, canonical_decimal,
 };
-use onlyalpha_domain::{numeric::OnlyDecimal, trading::OnlyPositionSide};
+use onlyalpha_domain::numeric::OnlyDecimal;
+use onlyalpha_domain::{
+    enums::{OnlyOrderSide, OnlyTimeInForce},
+    strategy::OrderIntent,
+    trading::{
+        OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
+        OnlyPositionMode, OnlyPositionSide,
+    },
+};
 use std::collections::BTreeMap;
 
 const PREFIX: &str = "weight_q18_";
@@ -83,10 +91,84 @@ pub enum LongAction {
     Hold,
 }
 
-/// 只使用当前可见值。组合计算由调用方提供与研究相同的定点函数，计算失败不能作为零值处理。
-pub fn long_action<E>(
+impl LongAction {
+    /// 净多现货按目标总量表达，平仓目标为零。
+    pub fn spot_decision(
+        self,
+        ctx: &InstrumentContext<'_>,
+        [open, close, hold]: [&str; 3],
+    ) -> StrategyResult<InstrumentDecision> {
+        match self {
+            LongAction::Open => {
+                let q = match ctx.params.get("target_quantity") {
+                    Some(StrategyParameter::Decimal(q)) if !q.is_negative() && !q.is_zero() => q,
+                    _ => {
+                        return Err(StrategyError::InvalidInput(
+                            "positive target quantity required",
+                        ));
+                    }
+                };
+                InstrumentDecision::target_quantity(q.clone(), open)
+            }
+            LongAction::Close(_) => InstrumentDecision::target_quantity("0".parse()?, close),
+            LongAction::Hold => InstrumentDecision::hold(hold),
+        }
+    }
+    /// 单向净仓合约使用限价，按已持有数量只减仓。
+    pub fn contract_decision(
+        self,
+        ctx: &InstrumentContext<'_>,
+        [open, close, hold]: [&str; 3],
+    ) -> StrategyResult<InstrumentDecision> {
+        let decimal = |name: &str| match ctx.params.get(name) {
+            Some(StrategyParameter::Decimal(q)) if !q.is_negative() && !q.is_zero() => {
+                Ok(q.clone())
+            }
+            _ => Err(StrategyError::InvalidInput("positive decimal required")),
+        };
+        let (side, effect, constraint, quantity, price, reason) = match self {
+            LongAction::Open => (
+                OnlyOrderSide::Buy,
+                OnlyPositionEffect::Open,
+                OnlyExposureConstraint::None,
+                decimal("quantity")?,
+                decimal("buy_limit")?,
+                open,
+            ),
+            LongAction::Close(actual) => (
+                OnlyOrderSide::Sell,
+                OnlyPositionEffect::Close,
+                OnlyExposureConstraint::ReduceOnly,
+                actual,
+                decimal("sell_limit")?,
+                close,
+            ),
+            LongAction::Hold => return InstrumentDecision::hold(hold),
+        };
+        let execution = OnlyExecutionIntent::new(
+            side,
+            OnlyPositionSide::Long,
+            effect,
+            OnlyCloseScope::Any,
+            constraint,
+            OnlyPositionMode::Netting,
+        )?;
+        InstrumentDecision::contract_order(OrderIntent::contract_limit(
+            ctx.instrument.clone(),
+            execution,
+            quantity,
+            price,
+            OnlyTimeInForce::Gtc,
+            reason,
+        )?)
+    }
+}
+
+/// 缺值、持平或有在途委托时维持。每次只允许从空仓开多或按实际仓位平多。
+pub fn long_when(
     ctx: &InstrumentContext<'_>,
-    combine: impl FnOnce(&[(String, String)]) -> Result<String, E>,
+    open: bool,
+    close: bool,
 ) -> StrategyResult<LongAction> {
     if ctx.time.as_of != ctx.time.visible_until || ctx.account.timestamp != ctx.time.as_of {
         return Err(StrategyError::InvalidInput("decision time mismatch"));
@@ -98,6 +180,84 @@ pub fn long_action<E>(
         return Err(StrategyError::InvalidInput("expected net long position"));
     }
     let position = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
+    if open && close {
+        return Err(StrategyError::InvalidInput("conflicting long signals"));
+    }
+    if !ctx.open_orders.is_empty() {
+        return Ok(LongAction::Hold);
+    }
+    Ok(match position {
+        None if open => LongAction::Open,
+        Some(p) if close => LongAction::Close(p.quantity().clone()),
+        _ => LongAction::Hold,
+    })
+}
+
+/// 两个阈值均用因子自身的计量单位。等于任一边界时不触发交易。
+pub fn thresholds(
+    params: &BTreeMap<String, StrategyParameter>,
+) -> StrategyResult<(&OnlyDecimal, &OnlyDecimal)> {
+    match (params.get("open_threshold"), params.get("close_threshold")) {
+        (Some(StrategyParameter::Decimal(open)), Some(StrategyParameter::Decimal(close)))
+            if open >= close =>
+        {
+            Ok((open, close))
+        }
+        _ => Err(StrategyError::InvalidInput(
+            "ordered decimal thresholds required",
+        )),
+    }
+}
+
+/// 组合不显式配置时按零轴决策。反向组合在下阈值开多、上阈值平多。
+pub struct BlendThresholds<'a> {
+    pub open: &'a OnlyDecimal,
+    pub close: &'a OnlyDecimal,
+    pub reverse: bool,
+}
+
+pub fn blend_thresholds(
+    params: &BTreeMap<String, StrategyParameter>,
+) -> StrategyResult<Option<BlendThresholds<'_>>> {
+    match (
+        params.get("open_threshold"),
+        params.get("close_threshold"),
+        params.get("signal_direction"),
+    ) {
+        (None, None, None) => Ok(None),
+        (
+            Some(StrategyParameter::Decimal(open)),
+            Some(StrategyParameter::Decimal(close)),
+            Some(StrategyParameter::Integer(dir)),
+        ) if (*dir == 1 && open >= close) || (*dir == -1 && open <= close) => {
+            Ok(Some(BlendThresholds {
+                open,
+                close,
+                reverse: *dir == -1,
+            }))
+        }
+        _ => Err(StrategyError::InvalidDefinition(
+            "invalid blend thresholds or signal direction",
+        )),
+    }
+}
+
+pub fn threshold_action(ctx: &InstrumentContext<'_>) -> StrategyResult<LongAction> {
+    let signal = ctx.factors.get("signal")?;
+    let (open, close) = thresholds(ctx.params)?;
+    long_when(
+        ctx,
+        signal.is_some_and(|v| v > open),
+        signal.is_some_and(|v| v < close),
+    )
+}
+
+/// 只使用当前可见值。组合计算失败不能作为零值处理。
+pub fn long_action<E>(
+    ctx: &InstrumentContext<'_>,
+    combine: impl FnOnce(&[(String, String)]) -> Result<String, E>,
+) -> StrategyResult<LongAction> {
+    let bounds = blend_thresholds(ctx.params)?;
     let inputs = signal_inputs(
         ctx.params,
         ctx.factors.iter().map(|(name, value)| {
@@ -111,18 +271,20 @@ pub fn long_action<E>(
         }),
     )?;
     let Some(inputs) = inputs.filter(|_| ctx.open_orders.is_empty()) else {
-        return Ok(LongAction::Hold);
+        return long_when(ctx, false, false);
     };
     let signal: OnlyDecimal = combine(&inputs)
         .map_err(|_| StrategyError::InvalidInput("invalid weighted signal"))?
         .parse()?;
-    Ok(match position {
-        None if !signal.is_negative() && !signal.is_zero() => LongAction::Open,
-        Some(p) if signal.is_negative() && !signal.is_zero() => {
-            LongAction::Close(p.quantity().clone())
-        }
-        _ => LongAction::Hold,
-    })
+    let (open, close) = match bounds {
+        Some(b) if b.reverse => (&signal < b.open, &signal > b.close),
+        Some(b) => (&signal > b.open, &signal < b.close),
+        None => (
+            !signal.is_zero() && !signal.is_negative(),
+            signal.is_negative(),
+        ),
+    };
+    long_when(ctx, open, close)
 }
 
 #[cfg(test)]
@@ -227,5 +389,98 @@ mod tests {
         assert!(matches!(action(&ctx, "-1"), Ok(LongAction::Hold)));
         ctx.position = Some(&unrelated);
         assert!(action(&ctx, "1").is_err());
+        let mut custom = params.clone();
+        custom.insert("signal_direction".into(), Integer(-1));
+        assert!(blend_thresholds(&custom).is_err());
+        custom.insert(
+            "open_threshold".into(),
+            StrategyParameter::Decimal("-2".parse().unwrap()),
+        );
+        custom.insert(
+            "close_threshold".into(),
+            StrategyParameter::Decimal("1".parse().unwrap()),
+        );
+        ctx.params = &custom;
+        ctx.position = None;
+        ctx.open_orders = &[];
+        assert!(matches!(action(&ctx, "-2"), Ok(LongAction::Hold)));
+        assert!(matches!(action(&ctx, "-2.1"), Ok(LongAction::Open)));
+        ctx.position = Some(&position);
+        assert!(matches!(action(&ctx, "1"), Ok(LongAction::Hold)));
+        assert!(matches!(action(&ctx, "1.01"), Ok(LongAction::Close(_))));
+        custom.insert("signal_direction".into(), Integer(1));
+        assert!(blend_thresholds(&custom).is_err());
+    }
+
+    #[test]
+    fn thresholds_respect_boundaries_missing_values_and_pending_orders() {
+        use crate::callback::{
+            AccountSummary, DecisionTime, MissingFactor, OpenOrder, OpenOrderStatus,
+            StrategyFactors,
+        };
+        use onlyalpha_domain::{
+            identifiers::OnlyInstrumentId, strategy::ReadonlyPosition, time::OnlyTimestamp,
+        };
+        let at = OnlyTimestamp::from_unix_nanos(60_000_000_000_i64.into());
+        let cash: OnlyDecimal = "100".parse().unwrap();
+        let instrument: OnlyInstrumentId = "A.X".parse().unwrap();
+        let position =
+            ReadonlyPosition::new(instrument.clone(), "0.07".parse().unwrap(), None).unwrap();
+        let params = BTreeMap::from([
+            (
+                "open_threshold".into(),
+                StrategyParameter::Decimal("2".parse().unwrap()),
+            ),
+            (
+                "close_threshold".into(),
+                StrategyParameter::Decimal("-1".parse().unwrap()),
+            ),
+        ]);
+        let pending = [OpenOrder {
+            request_id: "previous".parse().unwrap(),
+            instrument: instrument.clone(),
+            side: OnlyOrderSide::Sell,
+            status: OpenOrderStatus::Unknown,
+            filled_quantity: "0".parse().unwrap(),
+            remaining_quantity: None,
+        }];
+        let decide = |raw: Option<&str>, long: bool, blocked: bool| {
+            let value = raw.map_or(StrategyFactor::Missing(MissingFactor::Warmup), |s| {
+                StrategyFactor::Value(s.parse().unwrap())
+            });
+            let factors = StrategyFactors::new(BTreeMap::from([("signal".into(), value)]));
+            threshold_action(&InstrumentContext {
+                time: DecisionTime {
+                    as_of: &at,
+                    visible_until: &at,
+                    calendar_version: "controlled",
+                },
+                instrument: &instrument,
+                factors: &factors,
+                position: long.then_some(&position),
+                open_orders: if blocked { &pending } else { &[] },
+                account: AccountSummary {
+                    timestamp: &at,
+                    cash_available: &cash,
+                    total_equity: &cash,
+                },
+                params: &params,
+            })
+            .unwrap()
+        };
+        for raw in [None, Some("2"), Some("0"), Some("-1")] {
+            for long in [false, true] {
+                assert!(matches!(decide(raw, long, false), LongAction::Hold));
+            }
+        }
+        assert!(matches!(
+            decide(Some("2.000000000001"), false, false),
+            LongAction::Open
+        ));
+        assert!(
+            matches!(decide(Some("-1.000000000001"),true,false),LongAction::Close(q) if &q==position.quantity())
+        );
+        assert!(matches!(decide(Some("3"), false, true), LongAction::Hold));
+        assert!(matches!(decide(Some("-2"), true, true), LongAction::Hold));
     }
 }

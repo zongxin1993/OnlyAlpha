@@ -54,7 +54,11 @@ pub(super) fn validate_close(expr: &FactorExpr, effective: &str) -> Result<()> {
 
 /// 参数化资产的规范表达式只供核对。重开必须以原声明和请求参数重新绑定。
 pub(super) fn frozen_factor(alias: &str, field: &Value) -> Result<FrozenFactor> {
-    let source = text(&field["expression"])?;
+    // 导入子图展开后的规范式由表达式编译器约束，不能套用普通身份字段的长度。
+    let source = field["expression"]
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= onlyalpha_calculation::factor_expr::MAX_EXPR_BYTES)
+        .ok_or(Error::Invalid)?;
     let expression = if let Some(asset) = field.get("asset") {
         exact_fields(field, &["revision", "expression", "asset"])?;
         let bound = crate::admission::bind_frozen_asset(asset)?;
@@ -84,13 +88,14 @@ pub(crate) fn minute_factors(
         let field = &record[name];
         let factor = frozen_factor(name, field)?;
         let expr = factor.expression.expr();
-        if is_blend(entry) {
+        if is_blend(entry) || is_threshold(entry) {
             weighted::nodes(expr)?;
             if expr.minimum_observations() > count {
                 return Err(Error::Conflict);
             }
-        } else if entry == MOVING_AVERAGE_ENTRY {
-            if !crate::factor_build::is_close_mean(expr) || expr.minimum_observations() > count {
+        } else if is_average(entry) {
+            if !crate::factor_build::is_minute_average(expr) || expr.minimum_observations() > count
+            {
                 return Err(Error::Conflict);
             }
         } else if field.get("asset").is_some() || expr.canonical() != "$close" {
@@ -98,13 +103,35 @@ pub(crate) fn minute_factors(
         }
         factors.push(factor);
     }
-    if entry == MOVING_AVERAGE_ENTRY
+    if is_average(entry)
         && factors[0].expression.expr().minimum_observations()
             >= factors[1].expression.expr().minimum_observations()
     {
         return Err(Error::Conflict);
     }
     Ok(factors)
+}
+
+pub(super) fn threshold_parameters(definition: &StrategyDefinition, entry: &str) -> Result<()> {
+    let quantity = match entry {
+        SPOT_THRESHOLD_ENTRY => "target_quantity",
+        USDM_THRESHOLD_ENTRY => "quantity",
+        _ => return Err(Error::Invalid),
+    };
+    let params = definition.params();
+    if params.len()!=5 || ![quantity,"buy_limit","sell_limit"].iter().all(|name|
+        matches!(params.get(*name),Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())) {
+        return Err(Error::Invalid);
+    }
+    onlyalpha_strategy::weighted::thresholds(params).map_err(|_| Error::Invalid)?;
+    Ok(())
+}
+
+pub(super) fn contract_mean_parameters(definition: &StrategyDefinition) -> Result<()> {
+    validate_trade_parameters(
+        definition.params(),
+        &["quantity", "buy_limit", "sell_limit"],
+    )
 }
 
 pub(super) fn mean_parameters(definition: &StrategyDefinition, limit: bool) -> Result<()> {
@@ -114,6 +141,13 @@ pub(super) fn mean_parameters(definition: &StrategyDefinition, limit: bool) -> R
     } else {
         &["target_quantity"]
     };
+    validate_trade_parameters(params, names)
+}
+
+fn validate_trade_parameters(
+    params: &BTreeMap<String, StrategyParameter>,
+    names: &[&str],
+) -> Result<()> {
     if params.len()!=names.len() || !names.iter().all(|name|
         matches!(params.get(*name),Some(StrategyParameter::Decimal(q)) if !q.is_zero() && !q.is_negative())) {
         return Err(Error::Invalid);
@@ -131,15 +165,23 @@ pub(crate) fn minute_callback(
     calendar: &OnlyTradingCalendar,
 ) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
     let valid = |id: &str| match entry {
-        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY => {
+        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY => {
             crate::market_source::spot_pair(id)
         }
-        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY => id == crate::integration::USDM_INSTRUMENT,
+        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_MEAN_ENTRY => {
+            id == crate::integration::USDM_INSTRUMENT
+        }
         _ => false,
     };
     let parsed = StrategyDefinition::from_record(definition).map_err(|_| Error::Invalid)?;
     let times = if is_blend(entry) {
         blend_weights(&parsed, entry)?;
+        None
+    } else if is_threshold(entry) {
+        threshold_parameters(&parsed, entry)?;
+        None
+    } else if entry == USDM_MEAN_ENTRY {
+        contract_mean_parameters(&parsed)?;
         None
     } else if entry == MOVING_AVERAGE_ENTRY {
         mean_parameters(&parsed, true)?;
@@ -542,7 +584,7 @@ mod tests {
             crate::runtime_generation::minute_rule_binding(&installation, model, start, end)
                 .unwrap();
         let mut submitted = json!({
-            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY]},"model":sample,"model_sha256":digest(&sample),
+            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY,SPOT_THRESHOLD_ENTRY]},"model":sample,"model_sha256":digest(&sample),
                 "market_rule":installation,"runtime_generation_fingerprint":request["generation"],"release_manifest_fingerprint":pin,"artifact_sha256":image},
             "start_ns":start,"end_ns":end,"source":request["source"],"strategy_revision":pin,"definition":definition,
             "runtime_work_id":request["run_id"],"generation":request["generation"],"factors":request["factors"],

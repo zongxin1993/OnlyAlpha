@@ -27,6 +27,7 @@ use crate::{
     },
 };
 
+pub(super) mod editor;
 mod history;
 mod product;
 pub(super) use product::{author_strategy, public_parameters};
@@ -43,6 +44,12 @@ pub(super) use weighted::{bound_aliases, verify_blend_instrument};
 mod minute_round_trip;
 #[path = "../../examples/strategy/moving_average_strategy.rs"]
 mod moving_average_strategy;
+#[path = "../../examples/strategy/moving_average_usdm_strategy.rs"]
+mod moving_average_usdm_strategy;
+#[path = "../../examples/strategy/threshold_spot_strategy.rs"]
+mod threshold_spot_strategy;
+#[path = "../../examples/strategy/threshold_usdm_strategy.rs"]
+mod threshold_usdm_strategy;
 #[path = "../../examples/strategy/weighted_spot_strategy.rs"]
 mod weighted_spot_strategy;
 #[path = "../../examples/strategy/weighted_usdm_strategy.rs"]
@@ -53,10 +60,24 @@ pub(crate) use minute::{minute_callback, minute_factors};
 use history::original_revision;
 use moving_average_strategy::MovingAverageStrategy;
 pub(crate) const MOVING_AVERAGE_ENTRY: &str = MovingAverageStrategy::ENTRY_POINT;
+pub(crate) const USDM_MEAN_ENTRY: &str =
+    moving_average_usdm_strategy::MovingAverageUsdmStrategy::ENTRY_POINT;
+pub(crate) fn is_average(entry: &str) -> bool {
+    matches!(entry, MOVING_AVERAGE_ENTRY | USDM_MEAN_ENTRY)
+}
 pub(crate) const SPOT_MINUTE_ENTRY: &str = minute_round_trip::SpotRoundTrip::ENTRY_POINT;
 pub(crate) const USDM_MINUTE_ENTRY: &str = minute_round_trip::UsdmDayLong::ENTRY_POINT;
 pub(crate) const SPOT_BLEND_ENTRY: &str = weighted_spot_strategy::WeightedSpotStrategy::ENTRY_POINT;
 pub(crate) const USDM_BLEND_ENTRY: &str = weighted_usdm_strategy::WeightedUsdmStrategy::ENTRY_POINT;
+
+pub(crate) const SPOT_THRESHOLD_ENTRY: &str =
+    threshold_spot_strategy::ThresholdSpotStrategy::ENTRY_POINT;
+pub(crate) const USDM_THRESHOLD_ENTRY: &str =
+    threshold_usdm_strategy::ThresholdUsdmStrategy::ENTRY_POINT;
+
+pub(crate) fn is_threshold(entry: &str) -> bool {
+    matches!(entry, SPOT_THRESHOLD_ENTRY | USDM_THRESHOLD_ENTRY)
+}
 
 pub(super) fn is_blend(entry: &str) -> bool {
     matches!(entry, SPOT_BLEND_ENTRY | USDM_BLEND_ENTRY)
@@ -76,12 +97,11 @@ pub(super) fn market_input(
     use onlyalpha_domain::market::OnlyBarSemantic;
     use onlyalpha_runtime::trading::backtest::single_instrument_input_binding;
     let profile = match (entry, market) {
-        (MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY, "SPOT")
-            if crate::market_source::spot_pair(instrument) =>
-        {
-            MINUTE_SPOT_PROFILE
-        }
-        (USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY, "USDM")
+        (
+            MOVING_AVERAGE_ENTRY | SPOT_MINUTE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY,
+            "SPOT",
+        ) if crate::market_source::spot_pair(instrument) => MINUTE_SPOT_PROFILE,
+        (USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_MEAN_ENTRY, "USDM")
             if instrument == crate::integration::USDM_INSTRUMENT =>
         {
             MINUTE_USDM_PROFILE
@@ -104,6 +124,9 @@ struct NativeCallback {
 pub(super) fn callback_factors(entry: &str) -> Result<&'static [&'static str]> {
     match entry {
         MOVING_AVERAGE_ENTRY => Ok(MovingAverageStrategy::FACTORS),
+        USDM_MEAN_ENTRY => Ok(moving_average_usdm_strategy::MovingAverageUsdmStrategy::FACTORS),
+        SPOT_THRESHOLD_ENTRY => Ok(threshold_spot_strategy::ThresholdSpotStrategy::FACTORS),
+        USDM_THRESHOLD_ENTRY => Ok(threshold_usdm_strategy::ThresholdUsdmStrategy::FACTORS),
         SPOT_MINUTE_ENTRY => Ok(minute_round_trip::SpotRoundTrip::FACTORS),
         USDM_MINUTE_ENTRY => Ok(minute_round_trip::UsdmDayLong::FACTORS),
         _ => Err(Error::Invalid),
@@ -118,8 +141,11 @@ pub(crate) fn registry_for_executable(
     static REGISTRY: OnceLock<Result<(String, &'static NativeInstrumentRegistry)>> =
         OnceLock::new();
     // 安装只绑定映像和作者入口。执行能力、准备和签发仍须逐项通过对应契约。
-    static ENTRIES: [NativeInstrumentEntry; 5] = [
+    static ENTRIES: [NativeInstrumentEntry; 8] = [
         NativeInstrumentEntry::of::<MovingAverageStrategy>(),
+        NativeInstrumentEntry::of::<moving_average_usdm_strategy::MovingAverageUsdmStrategy>(),
+        NativeInstrumentEntry::of::<threshold_spot_strategy::ThresholdSpotStrategy>(),
+        NativeInstrumentEntry::of::<threshold_usdm_strategy::ThresholdUsdmStrategy>(),
         NativeInstrumentEntry::of::<minute_round_trip::SpotRoundTrip>(),
         NativeInstrumentEntry::of::<minute_round_trip::UsdmDayLong>(),
         NativeInstrumentEntry::of::<weighted_spot_strategy::WeightedSpotStrategy>(),
@@ -282,11 +308,16 @@ pub(super) fn callback_definition(callback: &Value) -> Result<StrategyDefinition
         pin(&callback["blend_revision_fingerprint"])?;
         pin(&callback["configuration_fingerprint"])?;
         blend_weights(&definition, entry)?;
+    } else if is_threshold(entry) {
+        minute::threshold_parameters(&definition, entry)?;
+    } else if entry == USDM_MEAN_ENTRY {
+        minute::contract_mean_parameters(&definition)?;
     } else if entry == MOVING_AVERAGE_ENTRY {
         minute::mean_parameters(&definition, definition.params().len() != 1)?;
     } else {
         minute::signals(entry, &definition)?;
     }
+    editor::verify_target(callback, &definition)?;
     Ok(definition)
 }
 
@@ -300,7 +331,7 @@ pub(super) fn publication_commands(entry: &str, source: &Value) -> Result<(Comma
             "parameters",
         ],
     )?;
-    if !is_blend(entry) && entry != MOVING_AVERAGE_ENTRY {
+    if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY) {
         exact_fields(&source["parameters"], &[])?;
     }
     Ok((
@@ -316,19 +347,20 @@ pub(super) fn verify_factor_expression(
     effective: &str,
     bound_asset: bool,
 ) -> Result<()> {
-    // 分钟组合和分钟双均线冻结原资产。其余入口无法仅从表达式文本重开资产绑定。
-    if is_blend(entry) {
+    // 信号策略可以绑定已认证的原资产和参数，定时入口只接受原始收盘价。
+    if is_blend(entry) || is_threshold(entry) {
         weighted::nodes(expr)?;
         return Ok(());
     }
     if bound_asset && !minute_mean {
         return Err(Error::Conflict);
     }
-    if entry != MOVING_AVERAGE_ENTRY {
+    if !is_average(entry) {
         return minute::validate_close(expr, effective);
     }
-    if !crate::factor_build::is_close_mean(expr)
-        || (!minute_mean && expr.minimum_observations() > 4)
+    if minute_mean && !crate::factor_build::is_minute_average(expr)
+        || (!minute_mean
+            && (!crate::factor_build::is_close_mean(expr) || expr.minimum_observations() > 4))
     {
         return Err(Error::Conflict);
     }
@@ -358,7 +390,7 @@ async fn verify_published_factors(
     let definition = callback_definition(callback)?;
     let blend = weighted::linked(tx, subject, callback, &definition).await?;
     let factors = definition.factors().clone();
-    let minute_mean = entry == MOVING_AVERAGE_ENTRY && definition.params().len() == 3;
+    let minute_mean = is_average(entry) && definition.params().len() == 3;
     if let Some(registry) = loaded {
         registry
             .load(entry, definition)
@@ -397,13 +429,12 @@ async fn verify_published_factors(
             &published,
             &plan,
             &source["parameters"],
-            minute_mean || is_blend(entry),
+            minute_mean || is_blend(entry) || is_threshold(entry),
         )?;
         if binding.expression_sha256 != plan.binding().expression_sha256() {
             return Err(Error::Conflict);
         }
-        if !is_blend(entry)
-            && entry != MOVING_AVERAGE_ENTRY
+        if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY)
             && (!plan.requests_default || plan.request.payload != "{}")
         {
             return Err(Error::Conflict);
@@ -427,7 +458,7 @@ async fn verify_published_factors(
         records.insert(alias.clone(), record);
         plans.insert(alias, plan);
     }
-    if entry == MOVING_AVERAGE_ENTRY
+    if is_average(entry)
         && (plans
             .get("fast")
             .ok_or(Error::Invalid)?

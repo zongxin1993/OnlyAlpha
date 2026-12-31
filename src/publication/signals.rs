@@ -140,7 +140,7 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let factors = if let Some(values) = row.get("factors") {
                 ensure(
-                    aliases.len() >= 2
+                    (aliases.len() >= 2 || aliases.contains_key("signal"))
                         && values.as_object().is_some_and(|v| v.len() == aliases.len()),
                 )?;
                 for alias in aliases.keys() {
@@ -160,6 +160,10 @@ fn minute(members: &[Member], bars: usize, range: Range<usize>, spot: bool) -> R
             let order = by_time.remove(&at);
             if intent.is_null() {
                 ensure(order.is_none())?;
+                if !row["decision"]["blocked"].is_null() {
+                    ensure(spot && row["decision"]["blocked"] == "CALLBACK_OPEN_ORDER_CONFLICT")?;
+                    signal.row["unfilled_reason"] = row["decision"]["blocked"].clone();
+                }
                 return Ok(signal);
             }
             let order = order.ok_or(Error::MissingEvidence)?;
@@ -263,7 +267,9 @@ fn next_open_signal(bar: &Value, outcome: &Value, last: bool) -> Result<Signal> 
                     &result["trade"],
                     &pending["quantity"]["value"],
                 )?,
-                (false, "REJECTED") => {}
+                (false, "REJECTED") => {
+                    row.row["unfilled_reason"] = json!(text(&result["reason"])?);
+                }
                 (true, "CANCELLED") if result["reason"] == "INPUT_EXHAUSTED" => {}
                 _ => return Err(Error::Mismatch),
             }
@@ -293,6 +299,10 @@ mod tests {
         let observations = EconomicPages::encode((1..=129).map(|i| {
             let mut row = json!({"timestamp_ns":i,"close":"20","factors":{"fast":"19","slow":null},
                 "decision":{"reason":"均线缺值","target_quantity":null,"identity":"hold"},"intent":null});
+            if i == 127 {
+                row["factors"]["slow"]=json!("20");
+                row["decision"]=json!({"reason":"快线低于慢线","target_quantity":"0","identity":"wait","blocked":"CALLBACK_OPEN_ORDER_CONFLICT"});
+            }
             if i == 129 {
                 row["factors"]["slow"] = json!("18");
                 row["decision"] = json!({"reason":"快线高于慢线","target_quantity":"1","identity":"a"});
@@ -319,13 +329,15 @@ mod tests {
                     member("close_curve", &curve),
                 ],
                 &stats,
-                127..129,
+                126..129,
             )
         };
         let page = read(&order).unwrap();
-        assert_eq!(page[0]["factors"], json!({"fast":"19","slow":null}));
+        assert_eq!(page[0]["factors"], json!({"fast":"19","slow":"20"}));
+        assert_eq!(page[1]["factors"], json!({"fast":"19","slow":null}));
+        assert_eq!(page[0]["unfilled_reason"], "CALLBACK_OPEN_ORDER_CONFLICT");
         assert_eq!(
-            page[1],
+            page[2],
             json!({"timestamp_ns":"129","factors":{"fast":"19","slow":"18"},
             "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[]})
         );
@@ -385,7 +397,16 @@ mod tests {
         assert_eq!(row.finish().unwrap()["order_id"], "o");
         facts[3]["body"]["signal"]["decision_identity"] = json!("b");
         assert!(read(&facts).is_err());
-        let rejected = json!({"status":"REJECTED","signal":pending});
+        let mut rejected = json!({"status":"REJECTED","signal":pending});
+        assert!(next_open_signal(&bar, &rejected, false).is_err());
+        rejected["reason"] = json!("INSUFFICIENT_FUNDS");
+        assert_eq!(
+            next_open_signal(&bar, &rejected, false)
+                .unwrap()
+                .finish()
+                .unwrap()["unfilled_reason"],
+            "INSUFFICIENT_FUNDS"
+        );
         let cancelled =
             json!({"signal":{"status":"CANCELLED","reason":"INPUT_EXHAUSTED","signal":pending}});
         for (result, last, status) in [
