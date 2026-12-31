@@ -180,6 +180,38 @@ fn window_statistics_certify_first_full_window_and_restart_after_gap() {
 }
 
 #[test]
+fn continuous_vector_pages_keep_seeded_state_and_reject_bad_columns() {
+    use crate::algebra::ExponentialFilterPages;
+    let filter = kernel(Operator::ExponentialFilter, 3);
+    let series = values("10 14 10 18 21 8 _ 3 6 9 5");
+    let columns = |v: &[Cell]| [v.to_vec(), v.to_vec()];
+    let expected = VectorKernel::evaluate(&filter, &columns(&series)).unwrap();
+    let mut event = Stream::new(filter.clone()).unwrap();
+    for (cell, answer) in series.iter().zip(&expected) {
+        assert_eq!(
+            &EventKernel::step(&mut event, &[cell.clone(), cell.clone()]).unwrap(),
+            answer
+        );
+    }
+    for cut in 0..=series.len() {
+        let mut pages = ExponentialFilterPages::new(filter.clone()).unwrap();
+        assert_eq!(
+            pages.evaluate(&columns(&series[..cut])).unwrap(),
+            expected[..cut]
+        );
+        assert_eq!(
+            pages.evaluate(&[series.clone(), Vec::new()]),
+            Err(Error::InvalidInputs)
+        );
+        assert_eq!(
+            pages.evaluate(&columns(&series[cut..])).unwrap(),
+            expected[cut..]
+        );
+    }
+    assert!(ExponentialFilterPages::new(kernel(Operator::Delay, 2)).is_err());
+}
+
+#[test]
 fn seeded_filters_follow_ready_input_and_resume_the_precise_prior() {
     use Operator::*;
     certify(
@@ -256,6 +288,10 @@ fn gaussian_operator_charges_first_dot_product_after_prewarm() {
     );
     assert!(wide.vector_work(101_000) > MAX_WINDOW_WORK);
     assert!(wide.work_per_row() < MAX_WINDOW_WORK);
+    assert!(matches!(
+        crate::algebra::ExponentialFilterPages::new(wide),
+        Err(Error::InvalidParameters)
+    ));
 }
 
 #[test]

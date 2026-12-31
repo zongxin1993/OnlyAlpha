@@ -650,13 +650,18 @@ mod tests {
             .collect()
     }
 
-    fn weighted_usdm(buy: &str, sell: &str, check: impl FnOnce(&[&Value])) -> (Value, Value) {
+    fn weighted_usdm(
+        buy: &str,
+        sell: &str,
+        bind: fn(&mut Value),
+        check: impl FnOnce(&[&Value]),
+    ) -> (Value, Value) {
         use calculation::{official_history, slices};
 
         // 原始成交柱、MARK、INDEX 和资金费按相同日界冻结。限价、零延迟和手续费率受控。
         let frozen = slices::freeze(None, 3);
         let mut request = usdm_header(4320, official_history::VERSION, buy, sell, &frozen.pin);
-        official_history::bind_weighted(&mut request);
+        bind(&mut request);
         let replay = frozen.replay(&request).unwrap();
         official_history::check_weighted_window(&request, replay.as_ref());
         let mut execution = request.clone();
@@ -675,20 +680,57 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_price_signals_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            official_history::bind_price_signals,
+            |events| {
+                official_history::check_weighted_orders(
+                    events,
+                    false,
+                    &[(6, 7, "BUY", "59900.00")],
+                    None,
+                );
+            },
+        );
+        // 首次完整信号后按 59900 × 0.002 成交，持有至期末，资金费与三次成交场景相同。
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.05990000");
+        assert_eq!(account["cash"], "999.91793012");
+        assert_eq!(account["equity"], "966.26273012");
+        assert_eq!(account["reserved_margin"], "0.00000000");
+        assert_eq!(
+            result["execution_facts"]["funding"]
+                .as_object()
+                .unwrap()
+                .len(),
+            9
+        );
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
     fn official_three_day_weighted_usdm_expires_unfilled_buy() {
         // 前 3669 根最低 41013，第 3670 根首次触及买价并在收盘发出平仓意图。
         // 3671 最高 41304.80，下一根才成交。3674 信号转正，此后的最低价为 41420。
-        let (result, _) = weighted_usdm("41000", "41305", |events| {
-            calculation::official_history::check_weighted_orders(
-                events,
-                false,
-                &[
-                    (20, 3670, "BUY", "41000.00"),
-                    (3670, 3672, "SELL", "41305.00"),
-                ],
-                (3674, "BUY"),
-            );
-        });
+        let (result, _) = weighted_usdm(
+            "41000",
+            "41305",
+            calculation::official_history::bind_weighted,
+            |events| {
+                calculation::official_history::check_weighted_orders(
+                    events,
+                    false,
+                    &[
+                        (20, 3670, "BUY", "41000.00"),
+                        (3670, 3672, "SELL", "41305.00"),
+                    ],
+                    Some((3674, "BUY")),
+                );
+            },
+        );
         let account = &result["economic_result"]["final_account"];
         // 两次成交之间无资金费槽。毛收益 0.61，双边合计手续费 0.082305。
         assert_eq!(account["fees"], "0.08230500");
@@ -705,9 +747,14 @@ mod tests {
 
     #[test]
     fn official_three_day_weighted_usdm() {
-        let (result, projected) = weighted_usdm("59900", "59600", |events| {
-            calculation::official_history::check_weighted_events(events, false);
-        });
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59600",
+            calculation::official_history::bind_weighted,
+            |events| {
+                calculation::official_history::check_weighted_events(events, false);
+            },
+        );
         // 1000 + (59600 - 59900) × 0.002，三笔手续费与八个持仓槽资金费。
         // 第二次开仓到期未平，末分钟按 MARK 43072.40 计浮亏。
         let account = &result["economic_result"]["final_account"];

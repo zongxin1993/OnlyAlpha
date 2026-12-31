@@ -3,6 +3,57 @@ use super::*;
 use crate::worker::{minute::calculation::official_history::research_days, research};
 use bigdecimal::{BigDecimal, RoundingMode};
 
+// 从官方收盘价独立运行研究 Worker，核对回测两个日界及检查点恢复前后的所有信号。
+pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
+    let days = research_days(perpetual);
+    let rows = days
+        .iter()
+        .flatten()
+        .map(|bar| {
+            let time = i64::try_from(bar.bar_end().timestamp().total_nanoseconds()).unwrap();
+            json!([time, bar.close().value().to_string()])
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), rows.len());
+    let mut input = research::probe_input().unwrap();
+    input["snapshot"] = json!(onlyalpha_domain::execution_history::record_digest(&json!(
+        rows
+    )));
+    input["instrument"] = json!(days[0][0].instrument_id().to_string());
+    input["observations_end_ns"] = json!(rows.last().unwrap()[0].as_i64().unwrap() + BAR_NS);
+    input["sampling"]["replicates"] = json!(400);
+    input["rows"] = Value::Array(rows);
+    let parameters = BTreeMap::from([("period".into(), FactorParameter::Integer(5))]);
+    for (name, source, lag) in crate::factor_build::PRICE_ASSETS {
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(&"a".repeat(64), &published, source, &parameters).unwrap();
+        let warmup = 4 + lag as usize;
+        input["warmup"] = json!(warmup);
+        input["observations_start_ns"] = input["rows"][warmup][0].clone();
+        input["study"] = study_for(&input).unwrap().to_record();
+        input["revision"] = json!(published.revision_fingerprint());
+        input["expression"] = execution::expression_input(&plan, &published, &json!({"period":5}));
+        input["graph"] = json!(plan.expression().fingerprint());
+        let result = research::compute(&input).unwrap().into_members();
+        let values = result["CALCULATION_VALUES"].as_array().unwrap();
+        assert_eq!(values.len(), events.len());
+        for (i, (value, event)) in values.iter().zip(events).enumerate() {
+            // 研究成员保存 i64，信号页为防止客户端损失精度使用十进制字符串。
+            assert_eq!(
+                event["timestamp_ns"],
+                value["timestamp_ns"].as_i64().unwrap().to_string()
+            );
+            assert_eq!(value["feature"].is_string(), i >= warmup);
+            assert_eq!(
+                event["factors"].get(name).unwrap(),
+                &value["feature"],
+                "{name} 第 {} 根",
+                i + 1
+            );
+        }
+    }
+}
+
 fn request_for(
     dataset: &MaterializedDataset,
     period: usize,

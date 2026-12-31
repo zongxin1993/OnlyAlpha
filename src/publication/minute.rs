@@ -134,7 +134,13 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["factors"].as_object().is_some_and(|m| m.len() == 3) {
+    if input["factors"].get("ema").is_some() {
+        assert_eq!(days, 3);
+        assert_eq!(fills, 1);
+        assert_eq!(rows[5]["action"], "BUY");
+        assert_eq!(rows[5]["trades"][0]["applied_ns"], rows[6]["timestamp_ns"]);
+        crate::admission::check_price_rows(&rows, perpetual);
+    } else if input["factors"].as_object().is_some_and(|m| m.len() == 3) {
         assert_eq!(days, 3);
         assert_eq!(fills, 3);
         assert!(rows[..4].iter().all(|r| r["factors"]["close"].is_null()));

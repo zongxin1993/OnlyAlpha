@@ -45,7 +45,7 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 #### 分钟权重组合
 
 1. 用 [组合版本接口](architecture/product-transport-contracts.md#保存与查询组合版本) 选定本人组合修订。使用原 `market` 和 `instrument_id`，分别选择现货 `weighted_spot_strategy` 或 USD-M `weighted_usdm_strategy`。安装探针核对该市场的全部入口均已注册，定时样例只验证市场执行。新增入口要求用当前映像重新验证并签发。
-2. 在本地草稿的 `callback` 中填写 `blend_id`、`blend_revision_fingerprint`（所选版本的 `revision_fingerprint`）及 `configuration_fingerprint`。按 2 至 8 个原别名逐一提供因子发布命令、确认命令、修订、精确参数和表达式绑定。核对有效参数、计算图及对应的 READY 证书。只接受当前有认证路径的收盘价、收盘均线和三周期收盘均线减收盘价。
+2. 在本地草稿的 `callback` 中填写 `blend_id`、`blend_revision_fingerprint`（所选版本的 `revision_fingerprint`）及 `configuration_fingerprint`。按 2 至 8 个原别名逐一提供因子发布命令、确认命令、修订、精确参数和表达式绑定。核对有效参数、计算图及对应的 READY 证书。可选[已覆盖的收盘信号](factor-program.md#收盘信号)，包括 EMA、ROC、动量和收盘价偏离。组合按预热最长的成员确定首次完整信号，跨日保持递推状态。
 3. `definition.params` 对每个别名声明 `weight_q18_<别名>`，用有符号整数表示原十进制权重乘以 10¹⁸。例如权重 `-0.4` 对应 `{"integer":-400000000000000000}`。不能取近似值或自动归一化。另给十进制的 `buy_limit`、`sell_limit` 及现货 `target_quantity` 或永续 `quantity`。沿用原草稿和发布流程。
 4. 选取本人获准的同市场同标的回测行情，独立核对时间轴、全体别名预热、窗口内逐点信号和恢复检查点。研究引用不决定回测窗口，也不授予执行资格。改权重或研究成员须先另存组合修订并重新发布策略。
 

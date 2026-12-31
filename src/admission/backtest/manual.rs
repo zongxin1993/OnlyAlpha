@@ -174,17 +174,61 @@ fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Val
     for (alias, value) in aliases.into_iter().zip(values) {
         let proof = &factors[alias];
         let nodes = proof["nodes"].as_array().ok_or(Error::Corrupt)?;
-        let minimum = match nodes.as_slice() {
-            [close] if close["field"] == "close" => 1,
-            [close, mean] | [close, mean, _] if close["field"] == "close" => {
-                mean["window"].as_u64().ok_or(Error::Corrupt)?
-            }
-            _ => return Err(Error::Corrupt),
-        };
+        let minimum = signal_minimum(nodes)?;
         ensure(minimum > 0 && proof["minimum_observations"] == minimum && *value == minimum)?;
         longest = longest.max(minimum);
     }
     Ok(longest)
+}
+
+fn signal_minimum(nodes: &[Value]) -> Result<u64> {
+    use onlyalpha_operators::algebra::Operator;
+    let [close, rest @ ..] = nodes else {
+        return Err(Error::Corrupt);
+    };
+    ensure(close["field"] == "close")?;
+    let op = |node: &Value| Operator::from_type_id(node["type_id"].as_str()?);
+    let window = match rest {
+        [] => return Ok(1),
+        [filter]
+            if matches!(
+                op(filter),
+                Some(
+                    Operator::RollingMean
+                        | Operator::ExactRollingMean
+                        | Operator::ExponentialFilter
+                )
+            ) =>
+        {
+            filter
+        }
+        [zero, roc]
+            if zero["constant"] == "0" && op(roc) == Some(Operator::LaggedPercentChange) =>
+        {
+            roc
+        }
+        [input, sub]
+            if op(sub) == Some(Operator::Subtract)
+                && matches!(
+                    op(input),
+                    Some(Operator::RollingMean | Operator::ExactRollingMean | Operator::Delay)
+                ) =>
+        {
+            input
+        }
+        _ => return Err(Error::Corrupt),
+    };
+    let period = window["window"]
+        .as_u64()
+        .and_then(|v| usize::try_from(v).ok())
+        .filter(|p| *p <= onlyalpha_operators::algebra::MAX_WINDOW)
+        .and_then(std::num::NonZeroUsize::new)
+        .ok_or(Error::Corrupt)?;
+    Ok(op(window)
+        .ok_or(Error::Corrupt)?
+        .spec()
+        .minimum_observations(Some(period))
+        .ok_or(Error::Corrupt)? as u64)
 }
 
 fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Result<Value> {
@@ -931,12 +975,32 @@ pub(crate) async fn verify_manual_decision(
 mod range_tests {
     use super::*;
     #[test]
+    fn price_graphs_keep_period_and_minimum_separate() {
+        use crate::factor_build::{FactorParameter, PRICE_ASSETS};
+        use onlyalpha_calculation::factor_expr::FactorAsset;
+        use std::collections::{BTreeMap, BTreeSet};
+        let fields = BTreeSet::from(["close".to_string()]);
+        let params = BTreeMap::from([("period".into(), FactorParameter::Integer(5))]);
+        for (name, source, lag) in PRICE_ASSETS {
+            let asset = FactorAsset::from_json(&format!("{name}.json"), source).unwrap();
+            let bound = crate::factor_build::bind_parameterized(&asset, &fields, &params).unwrap();
+            let mut proof = strategy::blend_nodes(bound.expr()).unwrap();
+            let nodes = proof.as_array_mut().unwrap();
+            assert_eq!(signal_minimum(nodes).unwrap(), 5 + lag, "{name}");
+            let window = if name == "roc" { 2 } else { 1 };
+            assert_eq!(nodes[window]["window"], 5);
+            nodes[window]["window"] = json!(0);
+            assert!(signal_minimum(nodes).is_err());
+        }
+    }
+
+    #[test]
     fn blend_windows_bind_market_alias_order_and_longest_warmup() {
         let build = json!({"native":{"entry_point":strategy::SPOT_BLEND_ENTRY},
         "blend":{"blend_id":"private.blend.test","blend_revision_fingerprint":"d".repeat(64),
             "configuration_fingerprint":"e".repeat(64),"market":"SPOT","instrument_id":"BTCUSDT.BINANCE"},
         "factors":{"price":{"nodes":[{"field":"close"}],"minimum_observations":1},
-            "average":{"nodes":[{"field":"close"},{"window":20}],"minimum_observations":20}}});
+            "average":{"nodes":[{"field":"close"},{"type_id":onlyalpha_operators::algebra::Operator::RollingMean.type_id(),"window":20}],"minimum_observations":20}}});
         let check = |b: &Value, m: Value| {
             blend_minimum(b, &json!("BINANCE_SPOT"), &json!("BTCUSDT.BINANCE"), &m)
         };

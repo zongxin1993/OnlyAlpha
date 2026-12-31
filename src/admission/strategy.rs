@@ -33,6 +33,8 @@ mod minute;
 mod weighted;
 #[cfg(test)]
 pub(crate) use minute::official_signals;
+#[cfg(test)]
+pub(super) use weighted::nodes as blend_nodes;
 pub(crate) use weighted::{blend_value, blend_weights};
 pub(super) use weighted::{bound_aliases, verify_blend_instrument};
 #[path = "../../examples/strategy/minute_round_trip.rs"]

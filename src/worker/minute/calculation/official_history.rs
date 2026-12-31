@@ -28,9 +28,52 @@ pub(crate) const VERSION: &str = "official-minute-usdm-2026-12-01-v1";
 
 // 受控三因子策略。刻意将 close 绑定到五期均线，证明该别名不会覆盖成交柱收盘价。
 pub(crate) fn bind_weighted(request: &mut Value) {
+    use onlyalpha_calculation::factor_expr::FactorExpr;
+    let mut records = json!({});
+    for (name, expr) in [
+        ("close", "Mean($close, 5)"),
+        ("fast", "$close"),
+        ("slow", "Mean($close, 20)"),
+    ] {
+        let expression = FactorExpr::compile(expr).unwrap();
+        records[name] =
+            json!({"expression": expression.canonical(), "revision": sha256_hex(expr.as_bytes())});
+    }
+    bind_components(request, records, &[("close", 3), ("fast", 2), ("slow", -5)]);
+}
+
+// 明确使用已发布资产的五期参数，三日内组合保持正值，首次完整信号只开仓一次。
+pub(crate) fn bind_price_signals(request: &mut Value) {
+    use crate::factor_build::{FactorParameter, PRICE_ASSETS, PreparedBuild};
+    use crate::factor_confirmation::PublishedFactor;
+    let mut records = json!({});
+    let params =
+        std::collections::BTreeMap::from([("period".to_string(), FactorParameter::Integer(5))]);
+    for (name, source, _) in PRICE_ASSETS {
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &params,
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        records[name] = json!({
+            "asset":{"name":name,"source":source,"parameters":{"period":5}},
+            "revision":published.revision_fingerprint(), "expression":plan.expression().canonical()
+        });
+    }
+    bind_components(
+        request,
+        records,
+        &[("ema", 4), ("roc", 2), ("mom", 2), ("close_deviation", 2)],
+    );
+}
+
+fn bind_components(request: &mut Value, records: Value, weights: &[(&str, i64)]) {
     use super::{FactorBinding, StrategyDefinition, StrategyParameter, StrategySchedule};
     use crate::admission::{SPOT_BLEND_ENTRY, USDM_BLEND_ENTRY};
-    use onlyalpha_calculation::factor_expr::FactorExpr;
     let entry = if request["profile"] == super::SPOT {
         SPOT_BLEND_ENTRY
     } else {
@@ -46,15 +89,7 @@ pub(crate) fn bind_weighted(request: &mut Value) {
             StrategyParameter::Decimal("59600".parse().unwrap()),
         );
     }
-    let mut records = json!({});
-    for (name, expr, tenths) in [
-        ("close", "Mean($close, 5)", 3_i64),
-        ("fast", "$close", 2),
-        ("slow", "Mean($close, 20)", -5),
-    ] {
-        let expression = FactorExpr::compile(expr).unwrap();
-        records[name] =
-            json!({"expression": expression.canonical(), "revision": sha256_hex(expr.as_bytes())});
+    for &(name, tenths) in weights {
         params.insert(
             format!("weight_q18_{name}"),
             StrategyParameter::Integer(tenths * 100_000_000_000_000_000),
@@ -120,8 +155,13 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         &model["initial_cash"].as_str().unwrap().parse().unwrap(),
     )
     .unwrap();
-    assert_eq!(report["minimum_observations"], json!([5, 1, 20]));
-    assert_eq!(report["complete_rows"], 4301);
+    if request["factors"].get("ema").is_some() {
+        assert_eq!(report["minimum_observations"], json!([5, 5, 6, 6]));
+        assert_eq!(report["complete_rows"], 4315);
+    } else {
+        assert_eq!(report["minimum_observations"], json!([5, 1, 20]));
+        assert_eq!(report["complete_rows"], 4301);
+    }
     assert_eq!(report["callback_count"], 4320);
 }
 
@@ -137,7 +177,7 @@ pub(crate) fn check_weighted_events(events: &[&Value], spot: bool) {
             (43, sell, "SELL", "59600.00"),
             (sell, sell + 1, "BUY", "59900.00"),
         ],
-        (133, "SELL"),
+        Some((133, "SELL")),
     );
 }
 
@@ -145,7 +185,7 @@ pub(crate) fn check_weighted_orders(
     events: &[&Value],
     spot: bool,
     trades: &[(i64, i64, &str, &str)],
-    last: (i64, &str),
+    last: Option<(i64, &str)>,
 ) {
     let start = (DECEMBER + 2 * DAY_MS) * 1_000_000;
     let at = |minute| start + minute * super::MINUTE;
@@ -171,11 +211,16 @@ pub(crate) fn check_weighted_orders(
             if spot { "0.00300" } else { "0.002" }
         );
     }
+    assert!(fills.next().is_none());
+    let mut terminals = events.iter().filter(|row| row["op"] == "TERMINAL");
+    let Some(last) = last else {
+        assert!(admits.next().is_none() && terminals.next().is_none());
+        return;
+    };
     let pending = admits.next().unwrap();
     assert_eq!(pending["time"], at(last.0));
     assert_eq!(pending["payload"]["request"]["side"], last.1);
-    assert!(admits.next().is_none() && fills.next().is_none());
-    let mut terminals = events.iter().filter(|row| row["op"] == "TERMINAL");
+    assert!(admits.next().is_none());
     let expired = terminals.next().unwrap();
     assert!(terminals.next().is_none());
     assert_eq!(expired["payload"]["order"], pending["payload"]["order"]);

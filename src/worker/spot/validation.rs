@@ -1,5 +1,6 @@
 //! 准备验证只消费原窗口并检查回调输出，执行端口无下单和入账能力。
 use super::*;
+use onlyalpha_calculation::factor_expr::{FactorExpr, Instruction};
 use onlyalpha_domain::{
     enums::{OnlyOrderSide, OnlyTimeInForce},
     identifiers::OnlyInstrumentId,
@@ -7,7 +8,7 @@ use onlyalpha_domain::{
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
     trading::{OnlyPositionEffect, OnlyPositionMode, OnlyPositionSide},
 };
-use onlyalpha_operators::algebra::Decimal;
+use onlyalpha_operators::algebra::{Decimal, ExponentialFilterPages, Operator, quantize_output};
 use onlyalpha_runtime::{
     Error as RuntimeError, EventOutcome, ExecutionPort, OnlyAlphaRuntime, StrategyPort, Submission,
     TradingEvent, TradingEventPort, TradingRunState,
@@ -269,27 +270,76 @@ pub(crate) fn validate_minute(
     )
 }
 
+// 有限窗口重算上页末尾的输入。EMA 的预热长度不足以恢复递推值，必须连续推进向量内核。
+#[derive(Clone)]
+struct ClosePages<'a> {
+    expr: &'a FactorExpr,
+    ema: Option<ExponentialFilterPages>,
+}
+
+impl<'a> ClosePages<'a> {
+    fn new(expr: &'a FactorExpr) -> Result<Self> {
+        let ema = match expr.instructions() {
+            [
+                Instruction::Input(field),
+                Instruction::Op { kernel, inputs, .. },
+            ] if kernel.operator() == Operator::ExponentialFilter => {
+                if field != "close" || inputs != &[0, 0] {
+                    return Err(Error::Invalid);
+                }
+                Some(checked(ExponentialFilterPages::new(kernel.clone()))?)
+            }
+            _ => None,
+        };
+        Ok(Self { expr, ema })
+    }
+
+    fn overlap(&self) -> usize {
+        if self.ema.is_some() {
+            0
+        } else {
+            self.expr.minimum_observations().saturating_sub(1)
+        }
+    }
+
+    fn evaluate(&mut self, cells: &[Option<Decimal>]) -> RuntimeResult<Vec<Option<Decimal>>> {
+        if let Some(filter) = &mut self.ema {
+            // 两个输入都绑定收盘价。仅在输出端量化，跨页保留内核自己的精度。
+            filter
+                .evaluate(&[cells.to_vec(), cells.to_vec()])
+                .and_then(|column| column.into_iter().map(quantize_output).collect())
+                .map_err(|_| mismatch())
+        } else {
+            self.expr
+                .evaluate_vector(&BTreeMap::from([("close".into(), cells.to_vec())]))
+                .map_err(|_| mismatch())
+        }
+    }
+}
+
 fn window_values(
-    expr: &onlyalpha_calculation::factor_expr::FactorExpr,
+    expr: &FactorExpr,
     columns: &BTreeMap<String, Vec<Option<Decimal>>>,
     window: Window<'_>,
     through: usize,
 ) -> Result<Vec<Option<Decimal>>> {
-    // 分页仅用于已认证的收盘价、均线和均线偏离信号。每页只重算其首个输出所需的过去输入。
-    let width = match window {
-        Window::Average(_) => through.max(1),
-        Window::Minute | Window::MinuteAverage(_) | Window::MinuteBlend => 1440,
-    };
-    let overlap = expr.minimum_observations().saturating_sub(1);
-    let mut values = Vec::with_capacity(through);
-    for begin in (0..through).step_by(width) {
-        let end = through.min(begin + width);
-        let from = begin.saturating_sub(overlap);
-        let page = columns
+    if matches!(window, Window::Average(_)) {
+        let prefix = columns
             .iter()
-            .map(|(name, cells)| (name.clone(), cells[from..end].to_vec()))
+            .map(|(name, cells)| (name.clone(), cells[..through].to_vec()))
             .collect();
-        let evaluated = checked(expr.evaluate_vector(&page))?;
+        return checked(expr.evaluate_vector(&prefix));
+    }
+    let close = columns
+        .get("close")
+        .and_then(|v| v.get(..through))
+        .ok_or(Error::Invalid)?;
+    let mut pages = ClosePages::new(expr)?;
+    let mut values = Vec::with_capacity(through);
+    for begin in (0..through).step_by(1440) {
+        let end = through.min(begin + 1440);
+        let from = begin.saturating_sub(pages.overlap());
+        let evaluated = checked(pages.evaluate(&close[from..end]))?;
         if evaluated.len() != end - from {
             return Err(Error::RuleExecution);
         }
@@ -324,7 +374,7 @@ fn minute_capacity_rolling_vector_retains_the_previous_close_prefix() {
 fn close_page(
     history: &mut Vec<Option<Decimal>>,
     prices: impl Iterator<Item = RuntimeResult<Decimal>>,
-    factors: &[FrozenFactor],
+    pages: &mut [ClosePages<'_>],
     first: usize,
     split: usize,
 ) -> RuntimeResult<Vec<Vec<Option<Decimal>>>> {
@@ -334,25 +384,21 @@ fn close_page(
     }
     let size = history.len() - retained;
     let prefix = split.saturating_sub(first);
-    let mut vectors = Vec::with_capacity(factors.len());
+    let mut vectors = Vec::with_capacity(pages.len());
     let mut keep = 0;
-    for factor in factors {
-        let expr = factor.expression.expr();
-        let minimum = expr.minimum_observations();
-        let warmup = minimum.saturating_sub(1);
+    for page in pages {
+        let minimum = page.expr.minimum_observations();
+        let warmup = page.overlap();
         keep = keep.max(warmup);
         let before = first.min(warmup);
         let cells = &history[retained.checked_sub(before).ok_or_else(mismatch)?..];
-        let evaluate = |through| {
-            let columns = BTreeMap::from([("close".to_owned(), cells[..through].to_vec())]);
-            expr.evaluate_vector(&columns).map_err(|_| mismatch())
-        };
-        let values = evaluate(cells.len())?;
+        let partial = (prefix > 0 && prefix < size)
+            .then(|| page.clone().evaluate(&cells[..before + prefix]))
+            .transpose()?;
+        let values = page.evaluate(cells)?;
         if values.len() != cells.len()
-            || (minimum == 1 && values != cells)
-            || (prefix > 0
-                && prefix < size
-                && evaluate(before + prefix)? != values[..before + prefix])
+            || (page.expr.canonical() == "$close" && values != cells)
+            || partial.is_some_and(|v| v != values[..before + prefix])
         {
             return Err(mismatch());
         }
@@ -479,6 +525,10 @@ fn validate_window(
     let mut row = 0;
     let mut offset = 0;
     let mut history = Vec::new();
+    let mut pages = factors
+        .iter()
+        .map(|f| ClosePages::new(f.expression.expr()))
+        .collect::<Result<Vec<_>>>()?;
     let mut compare = |_: &TradingEvent, outcome: EventOutcome| {
         let EventOutcome::Market(outcome) = outcome else {
             return Err(mismatch());
@@ -492,7 +542,7 @@ fn validate_window(
                 let raw = cursor.get(index)?.bar().close().value();
                 Ok(raw.as_big_decimal().clone())
             });
-            vectors = close_page(&mut history, prices, factors, row, split)?;
+            vectors = close_page(&mut history, prices, &mut pages, row, split)?;
         }
         if replay.index_of(outcome.timestamp()) != Some(row)
             || values.len() != vectors.len()

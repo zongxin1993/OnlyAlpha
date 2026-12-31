@@ -2,6 +2,34 @@
 
 mod certification;
 
+pub(crate) fn supports_certification(expr: &FactorExpr) -> bool {
+    CaseSuite::supports(expr)
+}
+
+#[cfg(test)]
+pub(crate) const PRICE_ASSETS: [(&str, &str, u64); 4] = [
+    (
+        "ema",
+        include_str!("../examples/tb-lib/indicator/ema.json"),
+        0,
+    ),
+    (
+        "roc",
+        include_str!("../examples/tb-lib/indicator/roc.json"),
+        1,
+    ),
+    (
+        "mom",
+        include_str!("../examples/tb-lib/indicator/mom.json"),
+        1,
+    ),
+    (
+        "close_deviation",
+        include_str!("../examples/factor/onlyalpha/price/close_deviation.json"),
+        0,
+    ),
+];
+
 /// 构建请求的已提交状态。未观察到记录时，仍可能有未提交的构建事务。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BuildState {
@@ -356,7 +384,7 @@ pub(crate) struct ParameterPreview {
 
 impl ParameterPreview {
     pub(crate) fn certification_supported(&self) -> bool {
-        CaseSuite::supports(&self.expression)
+        supports_certification(&self.expression)
     }
 }
 

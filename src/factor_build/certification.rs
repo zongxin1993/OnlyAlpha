@@ -49,6 +49,95 @@ const DISTANCE_3: Golden = Golden {
 enum CasePlan {
     Fixed(&'static Golden),
     Step,
+    Price(PriceSignal),
+}
+
+#[derive(Clone, Copy)]
+enum PriceSignal {
+    Ema,
+    Deviation,
+    Momentum,
+    Roc,
+}
+
+impl PriceSignal {
+    fn select(expr: &FactorExpr) -> Option<Self> {
+        let n = expr.minimum_observations();
+        let lag = n.checked_sub(1)?;
+        let formula = expr.canonical();
+        if formula == format!("SeededEMA($close, {n}, $close)") {
+            Some(Self::Ema)
+        } else if n > 1 && formula == format!("Sub($close, exact_rolling_mean($close, {n}))") {
+            Some(Self::Deviation)
+        } else if lag > 0 && formula == format!("Sub($close, Ref($close, {lag}))") {
+            Some(Self::Momentum)
+        } else if lag > 0 && formula == format!("lagged_percent_change($close, 0, {lag})") {
+            Some(Self::Roc)
+        } else {
+            None
+        }
+    }
+
+    // 从阶跃的整值解推导预期，不调用被测算子。两组输入分别验证实例隔离和缺口后重启。
+    fn series(self, n: usize, base: usize) -> (String, String) {
+        let repeat = |price: usize, count| format!("{price} ").repeat(count);
+        let warmup = "_ ".repeat(n - 1);
+        match self {
+            Self::Ema => {
+                // 前 n 项均值为 base+1。与前值差 n+1 或 2(n+1) 时分别上移 2 和 4。
+                let b = base + 6;
+                (
+                    format!(
+                        "{} {}{} _ {}{}",
+                        base + n,
+                        repeat(base, n - 1),
+                        base + n + 2,
+                        repeat(b, n),
+                        b + 2 * (n + 1)
+                    ),
+                    format!("{warmup}{} {} _ {warmup}{b} {}", base + 1, base + 3, b + 4),
+                )
+            }
+            Self::Deviation => {
+                // 一根高出 n 的柱令均值增加 1，回落当根仍在窗口内。缺口后改成向下阶跃。
+                let b = base + n;
+                (
+                    format!(
+                        "{}{} {b} _ {}{base}",
+                        repeat(b, n - 1),
+                        b + n,
+                        repeat(b, n - 1)
+                    ),
+                    format!("{warmup}{} -1 _ {warmup}-{}", n - 1, n - 1),
+                )
+            }
+            Self::Momentum | Self::Roc => {
+                // 滞后 n-1 根，分母为零的 ROC 使用声明中的 0。其后分别下跌一半、上涨两倍。
+                let p = n - 1;
+                let (first, second, last) = if matches!(self, Self::Roc) {
+                    (0, 50, 200)
+                } else {
+                    (base, base / 2, base * 2)
+                };
+                // ROC 遇缺口重新预热，Ref 只在滞后位置缺失时为空。
+                let restart = if matches!(self, Self::Momentum) && p > 1 {
+                    format!("{}{} _ ", repeat(0, p - 2), base / 2)
+                } else {
+                    warmup.clone()
+                };
+                (
+                    format!(
+                        "0 {}{} _ {}{}",
+                        repeat(base, p),
+                        base / 2,
+                        repeat(base, p),
+                        3 * base
+                    ),
+                    format!("{warmup}{first} -{second} _ {restart}{last}"),
+                )
+            }
+        }
+    }
 }
 
 pub(super) struct CaseSuite {
@@ -64,6 +153,14 @@ impl CaseSuite {
     // 预检和构建按同一份绑定图选择用例。仅在实际构建时按周期展开阶跃序列。
     fn plan(expr: &FactorExpr) -> Option<CasePlan> {
         let n = expr.minimum_observations();
+        if let Some(signal) = PriceSignal::select(expr) {
+            return (!expr.has_cross_section()
+                && expr.inputs().len() == 1
+                && expr.inputs().contains("close")
+                && expr.vector_work(2 * n + 3, 1)
+                    <= onlyalpha_operators::algebra::MAX_WINDOW_WORK)
+                .then_some(CasePlan::Price(signal));
+        }
         if n > 4 && super::is_close_mean(expr) {
             return (n <= onlyalpha_operators::algebra::MAX_WINDOW
                 && expr.vector_work(2 * n + 2, 1)
@@ -94,6 +191,17 @@ impl CaseSuite {
 
     pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
         let plan = Self::plan(expr).ok_or(BuildError::UnsupportedCertification)?;
+        if let CasePlan::Price(signal) = plan {
+            let n = expr.minimum_observations();
+            return Ok(Self {
+                formula: expr.canonical().to_owned(),
+                primary: signal.series(n, 10),
+                alternate: signal.series(n, 48),
+                minimum: n,
+                prefixes: [1, n + 1, n + 2],
+                checkpoints: [n, n + 2],
+            });
+        }
         // 独立构造阶跃与缺口。首项比基线多 n，首个完整均值必为基线 + 1，
         // 下一步异常值滚出，缺口后的第 n 根才重新得到新基线。
         let CasePlan::Fixed(golden) = plan else {
@@ -192,6 +300,51 @@ impl CaseSuite {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn price_assets_certify_exact_bindings_and_reject_uncovered_graphs() {
+    use crate::factor_confirmation::PublishedFactor;
+    let fields = std::collections::BTreeSet::from(["close".to_string()]);
+    for (name, source, lag) in super::PRICE_ASSETS {
+        let published = PublishedFactor::test_publication(name, source);
+        for period in [1, 2, 5, 20, 30] {
+            let values = BTreeMap::from([(
+                "period".to_string(),
+                super::FactorParameter::Integer(period),
+            )]);
+            if period == 1 && name == "close_deviation" {
+                assert!(super::preview_parameters(&published, &values).is_err());
+                continue;
+            }
+            let preview = super::preview_parameters(&published, &values).unwrap();
+            let formula = preview.expression.canonical();
+            assert!(
+                preview.certification_supported(),
+                "{name} {period}: {formula}"
+            );
+            assert_eq!(preview.warmup_rows as u64, period + lag - 1);
+            let plan =
+                super::PreparedBuild::new(&"a".repeat(64), &published, source, &values).unwrap();
+            assert_eq!(
+                plan.expression().fingerprint(),
+                preview.expression.fingerprint()
+            );
+            assert_eq!(
+                plan.binding().expression_sha256(),
+                preview.expression_sha256
+            );
+            plan.certify()
+                .unwrap_or_else(|error| panic!("{formula}: {error}"));
+        }
+        if name == "roc" {
+            let other = source.replace("$close, 0,", "$close, 1,");
+            let asset = super::FactorAsset::from_json("roc.json", &other).unwrap();
+            let bound = super::bind_parameterized(&asset, &fields, &BTreeMap::new()).unwrap();
+            assert!(!CaseSuite::supports(bound.expr()));
+        }
     }
 }
 

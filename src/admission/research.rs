@@ -34,6 +34,8 @@ type Result<T> = std::result::Result<T, Error>;
 mod execution;
 #[cfg(test)]
 mod official_days;
+#[cfg(test)]
+pub(crate) use official_days::check_price_rows;
 mod preparation;
 pub(crate) use execution::Execution;
 use preparation::reserve_inputs;
