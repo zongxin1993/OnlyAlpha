@@ -81,8 +81,8 @@ impl Contract {
                 json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false})
             }
         };
-        // 保存草稿经 plan、因子别名和参数名两层映射，展开 Parameter 的 oneOf 到叶节点共 17 层。
-        inline(&mut schema, schemas, 17)?;
+        // SaveStrategyDraft 展开至条件组的操作数 oneOf 叶节点共 25 层。
+        inline(&mut schema, schemas, 25)?;
         // MCP 工具入参需要根对象类型。带标签的枚举仍逐个分支限制字段。
         if schema.get("oneOf").is_some() {
             schema["type"] = json!("object");
@@ -173,7 +173,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (save_strategy_draft::CONTRACT, "凭预检指纹和原发布、草稿双指纹保存本人分钟策略。首次两个预期指纹均传 null。"),
         (list_strategy_drafts::CONTRACT, "按当前授权分页列出本人保存的分钟策略草稿及发布状态。"),
         (current_strategy_draft::CONTRACT, "按策略 ID 取回当前保存命令、双指纹和可重新预检的计划。"),
-        (strategy_from_research::CONTRACT, "按已发布的单因子或双均线研究生成可编辑的计划。只读，不保存或发布。"),
+        (strategy_from_research::CONTRACT, "从本人已发布的研究生成单因子、双均线、独立开平或条件策略的可编辑计划。只读，不保存或发布。"),
         (strategy_revision_history::CONTRACT, "按策略 ID 沿发布父链从新到旧列出版本、定义和可编辑状态。"),
         (copy_strategy_revision::CONTRACT, "从本人指定发布版本复制编辑计划，重新预检后另行保存。"),
         (compare_strategy_revisions::CONTRACT, "比较本人同一策略的两个指定版本，核对目标、参数、因子和组合。"),
@@ -280,7 +280,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_signals::CONTRACT,
-            "按回测发布查看逐柱信号、限价、数量、等待时间和未成交原因。可按开平方向和成交状态筛选，全窗口汇总不随筛选变化。",
+            "按回测发布查看逐柱信号、条件明细、限价、数量、等待时间和未成交原因。可按开平方向、成交状态、退出原因和冷却筛选，全窗口汇总不随筛选变化。",
         ),
         (
             backtest_curve::CONTRACT,
@@ -288,7 +288,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             compare_backtests::CONTRACT,
-            "比较两份固定回测发布的输入、策略参数和因子绑定。仅输入相同时提供右侧减左侧的结果差额。",
+            "比较两份固定回测发布的输入、策略参数和因子绑定。输入相同时提供首个不同信号的两侧决策、各项首次差异时间和右侧减左侧的结果差额。",
         ),
         (
             backtest_history::CONTRACT,

@@ -104,14 +104,7 @@ fn observation(
         "decision":{"reason":decision.reason(),"target_quantity":decision.quantity().map(ToString::to_string)},
         "intent":intent.map(intent_record),"open_orders":orders,"account":{"cash_available":account.cash_available().to_string(),
         "total_equity":account.total_equity().to_string(),"positions":positions}});
-    if observed
-        .as_object()
-        .is_some_and(|f| f.len() == 1 && f.contains_key("close"))
-    {
-        row["close"] = observed["close"].take();
-    } else {
-        row["factors"] = observed;
-    }
+    row["factors"] = observed;
     Ok(row)
 }
 
@@ -149,6 +142,16 @@ fn weighted_observation_keeps_small_decimals_distinct_from_warmup() {
         json!({"close":"-0.000000000001","fast":"1.23","slow":null})
     );
     assert!(row.get("close").is_none());
+    let single = StrategyFactors::new(
+        [(
+            "close".into(),
+            StrategyFactor::Value("321".parse().unwrap()),
+        )]
+        .into(),
+    );
+    let row = observation(&single, &account, &[], &decision, None).unwrap();
+    assert_eq!(row["factors"], json!({"close":"321"}));
+    assert!(row.get("close").is_none());
 }
 
 pub(super) fn run(
@@ -175,6 +178,7 @@ pub(super) fn run(
         || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
         || run.model.get("weights_q18").is_some()
         || crate::admission::is_threshold(super::text(run.model, "entry_point")?)
+        || crate::admission::is_conditional(super::text(run.model, "entry_point")?)
         || crate::admission::is_dual(super::text(run.model, "entry_point")?);
     let mut outcomes = Vec::new();
     let mut decisions = super::super::pages::Builder::default();
@@ -202,8 +206,8 @@ pub(super) fn run(
                     },
                 "MINUTE_CALLBACK_INPUT",
             )?;
+            require(row["factors"] == values, "MINUTE_CALLBACK_FACTOR")?;
             if continuous {
-                require(row["factors"] == values, "MINUTE_CALLBACK_FACTOR")?;
                 if let Some(input) = input {
                     row["close"] = json!(
                         canonical_decimal(input.bar().close().value()).ok_or("MINUTE_CLOSE")?
@@ -211,6 +215,12 @@ pub(super) fn run(
                 }
                 require(row["close"].is_string(), "MINUTE_CLOSE")?;
             } else {
+                // 只有定时策略直接使用原始收盘列。条件里的 close 可以绑定其他已认证信号。
+                let timed = row
+                    .as_object_mut()
+                    .and_then(|r| r.remove("factors"))
+                    .ok_or("MINUTE_CALLBACK_FACTOR")?;
+                row["close"] = timed["close"].clone();
                 require(
                     row["close"] == values["close"] && row["close"].is_string(),
                     "MINUTE_CALLBACK_FACTOR",

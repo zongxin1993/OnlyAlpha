@@ -46,11 +46,20 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 [现货独立开平](../examples/strategy/dual_spot_strategy.rs)和[永续独立开平](../examples/strategy/dual_usdm_strategy.rs)各绑定两项信号。空仓时等两项均就绪，再按 `entry_direction` 比较 `entry_signal` 与 `open_threshold`。持有多仓后只按 `exit_direction` 比较 `exit_signal` 与 `close_threshold`。方向 1 表示严格大于，−1 表示严格小于。阈值各用本信号的单位。MACD 金叉开仓、死叉平仓时，两项方向都设 1，两项阈值都设 0.5。
 
+[现货条件策略](../examples/strategy/conditional_spot_strategy.rs)和[永续条件策略](../examples/strategy/conditional_usdm_strategy.rs)通过 `conditions` 分别声明开仓组 `entry`、平仓组 `exit`。两组各含非空的 `items`，`mode` 取 `ALL`（全部成立）或 `ANY`（至少一项成立）。每项用 `left`、`op`、`right` 表达比较，至少一侧引用因子。
+
+- `factor` 取当前已闭合柱的因子，`previous` 只取紧邻的前一根，`decimal` 用规范十进制字符串。比较符 `GT`、`GE`、`LT`、`LE` 分别表示大于、大于等于、小于、小于等于。左右两侧使用相同单位。
+- `CROSS_ABOVE` 要求前一根左值小于等于右值，当前左值严格大于右值。`CROSS_BELOW` 反之。交叉只接受 `factor` 和 `decimal`，缺柱后不跨缺口判断。
+- 预热按别名分别计算。使用前值的因子在自身预热期上增加一根，策略取各项最大值。
+- 任一必要输入缺失时整组未就绪，即使是 `ANY` 也不提前触发。空仓时两组都就绪且开仓组成立即开多，持仓时只看退出组。在途委托仍受撤单规则约束。见[条件策略示例](manual-backtest-strategy-validation.md#条件策略)。
+
 分钟限价策略可分别启用下列整数参数，省略时不启用。它们随策略一起冻结，修改后须重新发布。
 
 - `max_pending_bars` 为正整数。下单当根不计，下一根是第一次撮合机会。第 N 根撮合完成后仍有余单才申请撤单。缺省按 GTC 保留至期末。
 - `cancel_on_reverse` 取 0 或 1。设为 1 时，平仓信号可以撤回尚未成交的买单。同一根优先处理到期撤单。撤单期间不补发，确认后按实际仓位重新决策。订单状态未知时等待核对。
-- `stop_loss_bps` 取 1 至 9999，`take_profit_bps` 为正整数。按已成交仓位平均成本和已闭合成交柱的收盘价比较，达到阈值即触发。费用和资金费单独入账。持仓成交可见当根计为 0，之后每根加 1，达到正整数 `max_holding_bars` 时退出。没有挂单时依次检查止损、止盈、最长持仓和原平仓信号。退出仍发限价单，最早下一根撮合，不从高低价推断柱内触发顺序。
+- `stop_loss_bps` 取 1 至 9999，`take_profit_bps` 为正整数。按已成交仓位平均成本和已闭合成交柱的收盘价比较，达到阈值即触发。费用和资金费单独入账。持仓成交可见当根计为 0，之后每根加 1，达到正整数 `max_holding_bars` 时退出。没有挂单时依次检查固定止损、移动止损、止盈、最长持仓和原平仓信号。退出仍发限价单，最早下一根撮合，不从高低价推断柱内触发顺序。
+- `trailing_stop_bps` 取 1 至 9999。从开仓成交可见当根起记录最高收盘价。当前收盘价乘以 10000 小于等于最高收盘价乘以（10000 − 设定基点）时触发移动止损。确认平仓后清空最高值。
+- `cooldown_bars` 为正整数。持仓由多转空仓后，首次观察到空仓的收盘回调计为第 1 根，连续 N 根不允许开仓，第 N+1 根按当时信号重新判断。仅提交卖单、买单到期或撤回不会启动冷却。
 
 [单因子现货](../examples/strategy/threshold_spot_strategy.rs)和[单因子永续](../examples/strategy/threshold_usdm_strategy.rs)绑定一个已认证的 `signal`。默认高于 `open_threshold` 时空仓开多，低于 `close_threshold` 时平多。两个阈值使用因子本身的单位，可为负数。默认方向或显式指定 `signal_direction=1` 时开仓阈值不得小于平仓阈值。指定 `signal_direction=-1` 时开仓阈值不得大于平仓阈值，严格低于开仓阈值开多，严格高于平仓阈值平多。等于边界、预热缺值、区间内或有未完成委托时维持。阈值变化须重新发布。
 

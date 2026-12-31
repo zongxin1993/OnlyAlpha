@@ -173,7 +173,12 @@ pub(super) fn invalid_strategy_queries(wire: &Value) -> Vec<Value> {
 fn invalid_research_references(wire: &Value, invalid: &mut Vec<Value>) {
     if let Some(pins) = wire.get("research") {
         let too_many=(0..9).map(|i|json!({"alias":format!("f{i}"),"run_id":format!("1c1dd957-907f-4a3d-b0f3-8798c2d9a1e{i}"),"publication_fingerprint":"f".repeat(64)})).collect::<Vec<_>>();
-        for entries in [json!([]), json!([pins[0]]), json!(too_many)] {
+        // 单个自定义别名可以是完整条件策略。缺少成员由读取冻结版本后的 check_aliases 拒绝。
+        for entries in [
+            json!([]),
+            json!([{"alias":"1bad","run_id":ID,"publication_fingerprint":"a".repeat(64)}]),
+            json!(too_many),
+        ] {
             let mut body = wire.clone();
             body["research"] = entries;
             invalid.push(body);
@@ -434,7 +439,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     signals["summary"] = json!({"bar_count":"1440","trigger_count":"0","no_order_count":"1440",
         "open_count":"0","close_count":"0","order_count":"0","filled_count":"0","expired_count":"0",
         "fill_rate":null,"expiry_rate":null,"unfilled_reasons":{}});
-    signals["items"] = json!([{"lifecycle":null,"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
+    signals["items"] = json!([{"conditions":null,"lifecycle":null,"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
         "target_quantity":null,"action":null,"reason":"预热","order_id":null,"order_status":null,"unfilled_reason":"NO_ORDER","trades":[]}]);
     let mut curve = page;
     curve["total"] = json!("1440");
@@ -444,7 +449,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "execution_prefix":"2","nav":"1000.00000000","high_water_mark":"1000.00000000","drawdown":null}]);
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
-        "first_divergence":{"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "first_divergence":{"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
@@ -1348,6 +1353,29 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let history = json!({"strategy_id":id,"limit":2,"cursor":null});
     let history_reply = json!({"items":[{"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64),"parent_revision_fingerprint":null,"entry_point":target["entry_point"],"definition_fingerprint":detail["definition_fingerprint"],"editable":true,"blend":null}],"next_cursor":null});
     let template = plan.clone();
+    let mut conditional = plan.clone();
+    conditional["target"]["entry_point"] = json!("conditional_spot_strategy");
+    conditional["strategy_parameters"]["conditions"] = json!({
+        "entry":{"mode":"ALL","items":[{"left":{"factor":"fast"},"op":"CROSS_ABOVE","right":{"factor":"slow"}}]},
+        "exit":{"mode":"ANY","items":[{"left":{"factor":"fast"},"op":"LE","right":{"previous":"slow"}},
+            {"left":{"factor":"slow"},"op":"LT","right":{"decimal":"0"}}]}});
+    conditional["strategy_parameters"]["trailing_stop_bps"] = json!({"integer":"20"});
+    conditional["strategy_parameters"]["cooldown_bars"] = json!({"integer":"2"});
+    let mut conditional_inner = inner.clone();
+    conditional_inner["target"]["entry_point"] = conditional["target"]["entry_point"].clone();
+    conditional_inner["strategy_parameters"] = conditional["strategy_parameters"].clone();
+    let mut conditional_preview = preview.clone();
+    conditional_preview["strategy_parameters"] = conditional["strategy_parameters"].clone();
+    conditional_preview["warmup_rows"] = json!(20);
+    let mut study = from_wire.clone();
+    study["target"] = conditional["target"].clone();
+    study["strategy_parameters"] = conditional["strategy_parameters"].clone();
+    let mut study_inner = study.clone();
+    study_inner["target"] = conditional_inner["target"].clone();
+    let mut draft = save.clone();
+    draft["plan"] = conditional.clone();
+    let mut draft_inner = draft.clone();
+    draft_inner["plan"] = conditional_inner.clone();
     vec![
         (
             "strategies/describe",
@@ -1368,7 +1396,7 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
             "save_strategy_draft",
             save,
             saved,
-            receipt,
+            receipt.clone(),
         ),
         (
             "strategies/drafts/lookup",
@@ -1432,6 +1460,27 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
             pair.clone(),
             pair,
             diff,
+        ),
+        (
+            "strategies/preview",
+            "preview_strategy",
+            conditional.clone(),
+            conditional_inner,
+            conditional_preview,
+        ),
+        (
+            "strategies/from-research",
+            "strategy_from_research",
+            study,
+            study_inner,
+            conditional,
+        ),
+        (
+            "strategies/drafts",
+            "save_strategy_draft",
+            draft,
+            draft_inner,
+            receipt,
         ),
     ]
 }
@@ -1499,6 +1548,16 @@ fn check_factor_roles() {
     ] {
         assert!(author.check(op).is_err());
     }
+    let mut invalid = author_examples()
+        .into_iter()
+        .find(|(_, op, wire, _, _)| {
+            *op == "preview_strategy" && wire["strategy_parameters"].get("conditions").is_some()
+        })
+        .unwrap()
+        .2;
+    assert!(routes::input::<StrategyPlan>(&invalid).is_ok());
+    invalid["strategy_parameters"]["conditions"]["entry"]["items"][0]["lookahead"] = json!(1);
+    assert!(routes::input::<StrategyPlan>(&invalid).is_err());
     let mut invalid = author_examples()[1].2.clone();
     invalid["strategy_parameters"]["buy_limit"] = json!({"decimal":"-1"});
     assert!(routes::input::<StrategyPlan>(&invalid).is_err());

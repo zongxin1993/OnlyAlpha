@@ -33,7 +33,9 @@
 
 [单标的策略端口](src/trading.rs)可提出 `InstrumentProposal::Cancel`。主循环核对唯一已确认挂单后，从 `ExecutionPort::cancel_open` 交给经济状态持有方生成原撤单命令。[有限执行端口](src/trading/execution.rs)核验作用域并派发，等待规范回报。未提供撤销能力的端口明确拒绝。
 
-[单标的回调](src/trading/callback.rs)的 `on_bar_with_limits` 可将已闭合成交柱的收盘价和价格步长交给原生合约策略。现货由[限价政策](src/trading/backtest/spot.rs)在目标转委托时按相同基点规则定价。相对限价缺少当前收盘数据或违反价格规则时不能发单。
+[单标的回调](src/trading/callback.rs)为分钟条件策略保留上一根成功处理的已闭合因子。仅当标的相同且时间恰好相隔一分钟时提供 `previous_factors`。冷却与移动止损在同一回调的订单管理阶段按实际仓位推进。
+
+单标的回调的 `on_bar_with_limits` 可将已闭合成交柱的收盘价和价格步长交给原生合约策略。现货由[限价政策](src/trading/backtest/spot.rs)在目标转委托时按相同基点规则定价。相对限价缺少当前收盘数据或违反价格规则时不能发单。
 
 [`Session::restore_minute_spot_prefix`](src/trading/spot_replay.rs) 通过 `SpotRecovery` 接收原券商绑定及其摘要、容量、V2 现货检查点及其摘要，另接收已冻结的分钟行情、终点和执行输入页。连续估值只在券商日志位置不变时共用步骤描述，恢复时按全局行号逐条消费，核对原始行情、执行顺序和最终状态。丢行、换序或摘要不符时拒绝恢复。
 

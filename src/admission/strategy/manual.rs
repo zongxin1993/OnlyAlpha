@@ -22,7 +22,11 @@ impl VerifiedFactor {
         let plan = &self.plan;
         let expr = plan.expression();
         // 分钟入口的原始输入在核对发布时已经校验，不得伪造额外的算子节点。
-        let nodes = if is_blend(entry) || is_threshold(entry) || is_dual(entry) || is_average(entry)
+        let nodes = if is_blend(entry)
+            || is_threshold(entry)
+            || is_dual(entry)
+            || is_conditional(entry)
+            || is_average(entry)
         {
             weighted::nodes(expr)?
         } else {
@@ -52,7 +56,7 @@ impl VerifiedFactor {
             "bound_program":certificate["bound_program"],
             "nodes":nodes,
         });
-        if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
+        if is_blend(entry) || is_threshold(entry) || is_dual(entry) || is_conditional(entry) {
             evidence["minimum_observations"] = json!(expr.minimum_observations());
         }
         Ok(evidence)
@@ -142,6 +146,10 @@ async fn assemble(
     for (alias, factor) in &verified {
         factors[alias] = factor.record.clone();
         proofs[alias] = factor.evidence(entry, &callback["factor_publications"][alias])?;
+        // 完整条件由冻结定义和指纹绑定。验证材料只保留逐项预热所需的时间偏移。
+        if is_conditional(entry) {
+            proofs[alias]["uses_previous"] = json!(definition.previous_for(alias));
+        }
     }
     let (source, source_sha256) = canonical(&record)?;
     let author = AuthorRevision {

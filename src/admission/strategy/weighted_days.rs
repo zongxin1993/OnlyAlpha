@@ -195,6 +195,51 @@ fn official_three_day_rule_block_spot() {
 }
 
 #[test]
+fn official_three_day_band_return_spot() {
+    check_condition_spot("band_return")
+}
+#[test]
+fn official_three_day_channel_spot() {
+    check_condition_spot("channel")
+}
+#[test]
+fn official_three_day_cooldown_spot() {
+    check_condition_spot("cooldown")
+}
+#[test]
+fn official_three_day_cross_trail_spot() {
+    check_condition_spot("cross_trail")
+}
+fn check_condition_spot(example: &str) {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_condition(&mut request, example);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_condition(events, true, example)
+    })
+    .unwrap();
+    let account = &result["economic_result"]["final_account"];
+    // 2500.25 + (59000 - 59900) × 0.003，现货受控费率为零。
+    assert_eq!(
+        account["cash"],
+        if example == "cooldown" {
+            "2317.85000000"
+        } else {
+            "2497.55000000"
+        }
+    );
+    assert_eq!(account["reserved"], "0.00000000");
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
 fn official_three_day_dual_spot() {
     use crate::worker::minute::{
         calculation::{self, official_history},

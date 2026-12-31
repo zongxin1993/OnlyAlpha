@@ -200,8 +200,8 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                     match body.get("filter").map(text).transpose()?.unwrap_or("ALL") {
                         name @ ("ALL" | "OPEN" | "CLOSE" | "UNFILLED" | "FILLED" | "NO_ORDER"
                         | "CANCELLED" | "EXPIRED" | "REJECTED" | "PENDING_TIMEOUT"
-                        | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS" | "MAX_HOLDING"
-                        | "SIGNAL_EXIT") => name,
+                        | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS"
+                        | "TRAILING_STOP" | "COOLDOWN" | "MAX_HOLDING" | "SIGNAL_EXIT") => name,
                         _ => return Err(Error::Invalid),
                     },
                 ),
@@ -732,6 +732,8 @@ mod tests {
             "MAX_HOLDING",
             "TAKE_PROFIT",
             "STOP_LOSS",
+            "TRAILING_STOP",
+            "COOLDOWN",
             "SIGNAL_EXIT",
         ] {
             body["filter"] = json!(filter);

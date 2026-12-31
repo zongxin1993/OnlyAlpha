@@ -504,6 +504,119 @@ pub(crate) fn bind_cross(request: &mut Value) {
     );
 }
 
+// 以相同的真实收盘价测试三种规则，订单流与预先独立核算的柱序逐笔比较。
+pub(crate) fn bind_condition(request: &mut Value, example: &str) {
+    use super::StrategyParameter::{Conditions, Decimal, Integer};
+    use crate::{
+        factor_build::{PreparedBuild, bbands, donchian},
+        factor_confirmation::PublishedFactor,
+    };
+    let mut records = json!({"price":{"expression":"$close","revision":sha256_hex(b"$close")}});
+    let alias = if example == "cooldown" {
+        records = json!({"close":{"expression":"$close","revision":sha256_hex(b"$close")}});
+        "close"
+    } else {
+        "price"
+    };
+    let clause = |op: &str, right: Value| json!({"left":{"factor":alias},"op":op,"right":right});
+    let (members, entry, exit) = match example {
+        "cooldown" => (
+            bbands::MEMBERS,
+            clause("GE", json!({"decimal":"1"})),
+            clause("GT", json!({"decimal":"1"})),
+        ),
+        "channel" => (
+            donchian::MEMBERS,
+            clause("GT", json!({"previous":"donchian_upper"})),
+            clause("LT", json!({"previous":"donchian_lower"})),
+        ),
+        "band_return" => (
+            bbands::MEMBERS,
+            clause("LT", json!({"factor":"bbands_lower"})),
+            clause("GE", json!({"factor":"bbands_middle"})),
+        ),
+        "cross_trail" => (
+            bbands::MEMBERS,
+            clause("CROSS_ABOVE", json!({"factor":"bbands_middle"})),
+            clause("LE", json!({"decimal":"0"})),
+        ),
+        _ => unreachable!(),
+    };
+    let rules = onlyalpha_strategy::conditions::Conditions::from_record(&json!({
+        "entry":{"mode":"ALL","items":[entry,clause("GT",json!({"decimal":"0"}))]},
+        "exit":{"mode":"ANY","items":[exit,clause("GT",json!({"decimal":"100000"}))]}
+    }))
+    .unwrap();
+    for (file, source) in members {
+        let name = file.strip_suffix(".json").unwrap();
+        if !rules.aliases().contains(&name) {
+            continue;
+        }
+        let published = PublishedFactor::test_publication(name, source);
+        let build = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &Default::default(),
+        )
+        .unwrap();
+        build.certify().unwrap();
+        records[name] = json!({"asset":{"name":name,"source":source,"parameters":{}},"revision":published.revision_fingerprint(),"expression":build.expression().canonical()});
+    }
+    let callback = if request["profile"] == super::SPOT {
+        crate::admission::SPOT_CONDITIONAL_ENTRY
+    } else {
+        crate::admission::USDM_CONDITIONAL_ENTRY
+    };
+    let mut params = vec![
+        ("conditions".into(), Conditions(rules)),
+        (
+            "cooldown_bars".into(),
+            Integer(if example == "cooldown" { 4300 } else { 4320 }),
+        ),
+        ("buy_limit".into(), Decimal("59900".parse().unwrap())),
+        ("sell_limit".into(), Decimal("59000".parse().unwrap())),
+    ];
+    if example == "cross_trail" {
+        params.push(("trailing_stop_bps".into(), Integer(20)))
+    }
+    bind_strategy(request, callback, records, params);
+}
+
+pub(crate) fn check_condition(events: &[&Value], spot: bool, example: &str) {
+    if example == "cooldown" {
+        let flat = if spot { 3 } else { 4 };
+        check_weighted_orders(
+            events,
+            spot,
+            &[
+                (1, 2, "BUY", "59900.00"),
+                (2, flat, "SELL", "59000.00"),
+                (flat + 4300, flat + 4301, "BUY", "59900.00"),
+            ],
+            Some((flat + 4301, "SELL")),
+        );
+        return;
+    }
+    let (buy, sell) = match (example, spot) {
+        ("band_return", true) => (137, 162),
+        ("band_return", false) => (57, 59),
+        ("channel", true) => (21, 75),
+        ("channel", false) => (21, 57),
+        ("cross_trail", _) => (40, 72),
+        _ => unreachable!(),
+    };
+    check_weighted_orders(
+        events,
+        spot,
+        &[
+            (buy, buy + 1, "BUY", "59900.00"),
+            (sell, sell + 1, "SELL", "59000.00"),
+        ],
+        None,
+    );
+}
+
 // 收盘价减去中轨再加一倍标准差，按绝对权重和为 1 缩放一半。
 pub(crate) fn bind_bands(request: &mut Value) {
     use super::StrategyParameter::{Decimal, Integer};
@@ -683,9 +796,26 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         model,
     )
     .unwrap();
-    if request["definition"]["params"].get("open_at_ns").is_some() {
+    if request["definition"]["params"].get("open_at_ns").is_some()
+        || request["definition"]["params"]["cooldown_bars"]["integer"] == 4300
+    {
         assert_eq!(report["minimum_observations"], json!([1]));
         assert_eq!(report["complete_rows"], 4320);
+    } else if request["definition"]["params"].get("conditions").is_some() {
+        let minima = if request["factors"].as_object().unwrap().len() == 2 {
+            json!([20, 1])
+        } else {
+            json!([20, 20, 1])
+        };
+        assert_eq!(report["minimum_observations"], minima);
+        assert_eq!(
+            report["complete_rows"],
+            if request["factors"].get("bbands_lower").is_some() {
+                4301
+            } else {
+                4300
+            }
+        );
     } else if request["factors"].get("entry_signal").is_some() {
         assert_eq!(report["minimum_observations"], json!([35, 35]));
         assert_eq!(report["complete_rows"], 4286);

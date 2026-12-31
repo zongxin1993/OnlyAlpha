@@ -336,15 +336,15 @@ record!(StrategyRequirements {
 });
 record!(StrategyPlan {
     target:StrategyTarget,
-    /// 数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。权重从组合原版本取得。
-    strategy_parameters:BTreeMap<String,Parameter>,
-    /// 双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，组合传空对象。
+    /// 数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。条件策略用 conditions 分别指定 entry 和 exit。权重从组合原版本取得。
+    strategy_parameters:BTreeMap<String,TradeParameter>,
+    /// 双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，条件策略绑定规则引用的全部别名，组合传空对象。
     factors:BTreeMap<String,Factor>,
     blend:Option<InspectResearchBlend>,
 });
 record!(StrategyPreview {
     preview_fingerprint:String, definition_fingerprint:String, warmup_rows:u32,
-    factors:Vec<StrategyFactorBinding>, strategy_parameters:BTreeMap<String,Parameter>,
+    factors:Vec<StrategyFactorBinding>, strategy_parameters:BTreeMap<String,TradeParameter>,
 });
 record!(SaveStrategyDraft {
     command_id:String, strategy_id:String,
@@ -388,7 +388,7 @@ record!(StrategyDraftStatus {
     strategy_id:String, command_id:String, draft_fingerprint:String,
     current_revision_fingerprint:Option<String>, current_draft_fingerprint:String,
     is_current_draft:bool, is_unpublished_current_draft:bool,
-    entry_point:String, definition_fingerprint:String, strategy_parameters:BTreeMap<String,Parameter>,
+    entry_point:String, definition_fingerprint:String, strategy_parameters:BTreeMap<String,TradeParameter>,
     factor_revisions:Vec<StrategyFactor>, blend:Option<InspectResearchBlend>,
 });
 record!(PublishStrategy {
@@ -438,7 +438,7 @@ record!(ResearchPublication {
 });
 record!(StrategyFromResearch {
     target:StrategyTarget,
-    strategy_parameters:BTreeMap<String, Parameter>,
+    strategy_parameters:BTreeMap<String,TradeParameter>,
     research:Vec<ResearchPublication>,
 });
 record!(CompareStrategyResearch {
@@ -541,6 +541,44 @@ pub(super) enum Parameter {
     Integer(String),
     Decimal(String),
 }
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum TradeParameter {
+    Number(Parameter),
+    Conditions {
+        entry: ConditionGroup,
+        exit: ConditionGroup,
+    },
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum ConditionOperand {
+    Factor(String),
+    Previous(String),
+    Decimal(String),
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum ConditionOp {
+    Gt,
+    Ge,
+    Lt,
+    Le,
+    CrossAbove,
+    CrossBelow,
+}
+#[derive(Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub(super) enum ConditionMode {
+    All,
+    Any,
+}
+record!(ConditionClause {
+    left: ConditionOperand,
+    op: ConditionOp,
+    right: ConditionOperand
+});
+record!(ConditionGroup { mode:ConditionMode,items:Vec<ConditionClause> });
 record!(Certificate {
     factor_id: String,
     factor_revision_fingerprint: String,
@@ -1024,7 +1062,7 @@ record!(BacktestDetails {
     profile: String,
     runtime_generation_fingerprint: String,
     strategy: StrategyInspection,
-    strategy_parameters: BTreeMap<String, Parameter>,
+    strategy_parameters: BTreeMap<String,TradeParameter>,
 });
 record!(BacktestTrade {
     sequence: String,
@@ -1087,7 +1125,14 @@ record!(OrderLifecycle{
     /// 已开仓或对应减仓的持仓周期，未成交的开仓不分配编号。
     cycle:Option<String>,exit_reason:Option<String>,
 });
+record!(ClauseEvidence {
+    clause:ConditionClause,left_value:Option<String>,right_value:Option<String>,
+    previous_left:Option<String>,previous_right:Option<String>,matched:Option<bool>,
+});
+record!(GroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ClauseEvidence>});
+record!(ConditionEvidence {entry:GroupEvidence,exit:GroupEvidence,no_signal_reason:Option<String>});
 record!(BacktestSignalRow {
+    conditions:Option<ConditionEvidence>,
     /// 仅已受理的分钟限价单有值。
     lifecycle:Option<OrderLifecycle>,
     timestamp_ns:String,
@@ -1123,6 +1168,8 @@ pub(super) enum SignalFilter {
     ReverseEntry,
     TakeProfit,
     StopLoss,
+    TrailingStop,
+    Cooldown,
     MaxHolding,
     SignalExit,
 }
@@ -1162,7 +1209,16 @@ record!(BacktestDifferences {
     fees: BTreeMap<String, String>,
     funding: Option<String>,
 });
+record!(SignalDecision{
+    factors:BTreeMap<String,Option<String>>,reason:String,target_quantity:Option<String>,action:Option<String>,
+    order_quantity:Option<String>,limit_price:Option<String>,conditions:Option<ConditionEvidence>,
+});
+record!(SignalDifference {
+    left: SignalDecision,
+    right: SignalDecision
+});
 record!(BacktestDivergence{
+    signal:Option<SignalDifference>,
     signal_ns:Option<String>,order_ns:Option<String>,terminal_ns:Option<String>,trade_ns:Option<String>,position_ns:Option<String>,fee_ns:Option<String>,nav_ns:Option<String>,
 });
 record!(BacktestComparison {

@@ -50,8 +50,15 @@ impl FrozenFactor {
     }
 }
 
+struct PreviousMinute {
+    instrument: OnlyInstrumentId,
+    time: onlyalpha_domain::time::OnlyTimestamp,
+    factors: StrategyFactors,
+}
+
 /// 在统一事件因子引擎与冻结的单标的策略端口之间装配同一份输入契约。
 pub struct InstrumentCallback<'a> {
+    previous: std::cell::RefCell<Option<PreviousMinute>>,
     management: Option<(
         onlyalpha_strategy::management::Management,
         std::cell::RefCell<onlyalpha_strategy::management::OrderClock>,
@@ -94,6 +101,7 @@ impl<'a> InstrumentCallback<'a> {
         Ok(Self {
             strategy,
             factors: bound,
+            previous: Default::default(),
             management: None,
         })
     }
@@ -195,7 +203,16 @@ impl<'a> InstrumentCallback<'a> {
         {
             return Err(error("CALLBACK_CONTEXT"));
         }
+        let mut previous = self.previous.borrow_mut();
+        let previous_factors = previous
+            .as_ref()
+            .filter(|p| {
+                &p.instrument == instrument
+                    && time.as_of.unix_nanos() - p.time.unix_nanos() == 60_000_000_000i64.into()
+            })
+            .map(|p| &p.factors);
         let context = InstrumentContext {
+            previous_factors,
             limit_basis,
             time,
             instrument,
@@ -209,14 +226,23 @@ impl<'a> InstrumentCallback<'a> {
             params: definition.params(),
         };
         let decision = self.strategy.on_bar(&context).map_err(boundary)?;
-        if let Some((rules, clock)) = &self.management {
-            return clock
+        let decision = if let Some((rules, clock)) = &self.management {
+            clock
                 .borrow_mut()
                 .apply(*rules, &context, decision)
-                .map_err(boundary);
-        }
-        if decision.cancel_reason().is_some() {
+                .map_err(boundary)?
+        } else if decision.cancel_reason().is_some() {
             return Err(error("TRADING_CANCEL_UNAVAILABLE"));
+        } else {
+            decision
+        };
+        if matches!(definition.params().get("conditions"),Some(onlyalpha_strategy::callback::StrategyParameter::Conditions(plan)) if plan.needs_previous())
+        {
+            *previous = Some(PreviousMinute {
+                instrument: instrument.clone(),
+                time: context.time.as_of.clone(),
+                factors: factors.clone(),
+            });
         }
         Ok(decision)
     }

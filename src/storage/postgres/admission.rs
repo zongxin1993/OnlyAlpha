@@ -11,7 +11,7 @@ use crate::{
     storage::{PostgresSettings, sha256_hex, uuid4},
 };
 
-const PREPARATION_LIMIT: usize = 8 * 1024 * 1024;
+pub(crate) const PREPARATION_LIMIT: usize = 8 * 1024 * 1024;
 
 const READ_PREPARATION: &str = "
     SELECT p.command_id::text, p.accepted_fingerprint,

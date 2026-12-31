@@ -462,6 +462,7 @@ mod tests {
             remaining_quantity: None,
         }];
         let mut ctx = InstrumentContext {
+            previous_factors: None,
             limit_basis: None,
             time: DecisionTime {
                 as_of: &time,
@@ -556,6 +557,7 @@ mod tests {
             });
             let factors = StrategyFactors::new(BTreeMap::from([("signal".into(), value)]));
             threshold_action(&InstrumentContext {
+                previous_factors: None,
                 limit_basis: None,
                 time: DecisionTime {
                     as_of: &at,

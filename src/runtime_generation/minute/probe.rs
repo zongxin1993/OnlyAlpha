@@ -834,6 +834,61 @@ mod tests {
     }
 
     #[test]
+    fn official_three_day_band_return_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| official_history::bind_condition(r, "band_return"),
+            |events| official_history::check_condition(events, false, "band_return"),
+        );
+        check_condition_usdm(result, projected);
+    }
+    #[test]
+    fn official_three_day_channel_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| official_history::bind_condition(r, "channel"),
+            |events| official_history::check_condition(events, false, "channel"),
+        );
+        check_condition_usdm(result, projected);
+    }
+    #[test]
+    fn official_three_day_cooldown_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| official_history::bind_condition(r, "cooldown"),
+            |events| official_history::check_condition(events, false, "cooldown"),
+        );
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.17880000");
+        assert_eq!(account["cash"], "998.02120000");
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+    #[test]
+    fn official_three_day_cross_trail_usdm() {
+        use calculation::official_history;
+        let (result, projected) = weighted_usdm(
+            "59900",
+            "59000",
+            |r| official_history::bind_condition(r, "cross_trail"),
+            |events| official_history::check_condition(events, false, "cross_trail"),
+        );
+        check_condition_usdm(result, projected);
+    }
+    fn check_condition_usdm(result: Value, projected: Value) {
+        let account = &result["economic_result"]["final_account"];
+        assert_eq!(account["fees"], "0.11890000");
+        assert_eq!(account["cash"], "998.08110000");
+        assert_eq!(account["reserved_margin"], "0.00000000");
+        crate::publication::check_signal_page(&result, &projected, true, 3);
+    }
+
+    #[test]
     fn official_three_day_dual_usdm() {
         use calculation::official_history;
         let (result, projected) =

@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+[条件策略](src/conditions.rs)的 `Conditions::from_record` 校验两个独立的非空条件组，`aliases` 提供精确的绑定集合。`triggers` 读取当前和前一柱的值，`explain` 使用同一比较逻辑提供逐项证据。缺值返回未就绪，未声明的别名返回错误。`StrategyParameter::Conditions` 仅供原生入口。订单管理在平仓确认后计数冷却期，按持仓内最高可见收盘价判断移动止损。
+
 [独立信号](src/weighted.rs)通过 `DualSignals` 校验两组方向和阈值，按可见因子决定开多或退出。[订单管理](src/management.rs)的 `Management::parse` 校验冻结的整数参数，`OrderClock::apply` 按单标的有序收盘和实际仓位生成决策。每次回放使用独立计数，未知订单不重复提交。撤销决策仅表达请求，成交和终态由执行端口确认。
 
 [限价参数](src/limits.rs)由 `CloseOffsets::from_params` 校验。成对固定限价返回 `None`，成对基点偏移返回定价规则。原生回调通过 `InstrumentContext::limit_price` 取得价格。相对限价只接受当前收盘价和正的价格步长，买入向下、卖出向上取整，缺少基准或取整后非正时报错。[单因子阈值](src/weighted.rs)按 `SignalThresholds` 中的方向比较，等于边界时维持。

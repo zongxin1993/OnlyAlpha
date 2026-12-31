@@ -157,7 +157,7 @@ fn bar_samples(name: &str, n: usize) -> Result<[Sample; 2], BuildError> {
             expected.to_owned(),
         )
     };
-    let midpoint = |base: usize| {
+    let channel = |base: usize| {
         // 首个极值在第 n+1 根滚出。缺口之后必须重新累积 n 根。
         let high = format!(
             "{} {}_ {}",
@@ -166,20 +166,39 @@ fn bar_samples(name: &str, n: usize) -> Result<[Sample; 2], BuildError> {
             format!("{} ", base + 6).repeat(n)
         );
         let low = format!(
-            "{}{} {}",
+            "{}{} {} {}",
             format!("{base} ").repeat(n),
             base - 2,
-            format!("{base} ").repeat(n + 1)
+            if name == "donchian_lower" {
+                "_".to_owned()
+            } else {
+                base.to_string()
+            },
+            format!("{base} ").repeat(n)
         );
-        let output = format!(
-            "{}{} {} {}{}",
-            "_ ".repeat(n - 1),
-            base + 5,
-            base + 1,
-            "_ ".repeat(n),
-            base + 3
-        );
-        (BTreeMap::from([("high", high), ("low", low)]), output)
+        let (inputs, first, second, last) = match name {
+            "donchian_upper" => (
+                BTreeMap::from([("high", high)]),
+                base + 10,
+                base + 4,
+                base + 6,
+            ),
+            "donchian_lower" => (BTreeMap::from([("low", low)]), base, base - 2, base),
+            _ => (
+                BTreeMap::from([("high", high), ("low", low)]),
+                base + 5,
+                base + 1,
+                base + 3,
+            ),
+        };
+        (
+            inputs,
+            format!(
+                "{}{first} {second} {}{last}",
+                "_ ".repeat(n - 1),
+                "_ ".repeat(n)
+            ),
+        )
     };
     // period 个真实波幅中只有末根比基准高 period，首个均值为基准加一。
     // 下一根再取基准加一加 period，Wilder 递推必为基准加二。
@@ -282,7 +301,7 @@ fn bar_samples(name: &str, n: usize) -> Result<[Sample; 2], BuildError> {
                 "_ 12 4 5 _ _ 5 4",
             ),
         ]),
-        "midprice" => Ok([midpoint(10), midpoint(48)]),
+        "midprice" | "donchian_upper" | "donchian_lower" => Ok([channel(10), channel(48)]),
         _ => Err(BuildError::Corrupt),
     }
 }
@@ -307,7 +326,10 @@ impl CaseSuite {
         {
             return Some(CasePlan::Bar("volume"));
         }
-        if expr.inputs().len() > 1 {
+        if expr.inputs().len() > 1
+            || expr.inputs().contains("high")
+            || expr.inputs().contains("low")
+        {
             let (name, reference) = super::bar_reference(expr.inputs(),n,expr.instructions().iter().any(|i|matches!(i,onlyalpha_calculation::factor_expr::Instruction::Op{kernel,..} if kernel.operator()==onlyalpha_operators::algebra::Operator::WilderFilter)))?;
             return (!expr.has_cross_section()
                 && expr.canonical() == reference.expr().canonical()

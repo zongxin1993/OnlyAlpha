@@ -9,13 +9,15 @@ pub(in crate::admission) fn bound_aliases<'a>(
     entry: &str,
     record: &'a Value,
 ) -> Result<Vec<&'a str>> {
-    if !is_blend(entry) {
+    if !is_blend(entry) && !is_conditional(entry) {
         let aliases = callback_factors(entry)?;
         exact_fields(record, aliases)?;
         return Ok(aliases.to_vec());
     }
     let map = record.as_object().ok_or(Error::Invalid)?;
-    if !(2..=8).contains(&map.len()) || !map.keys().all(|alias| declared::valid_alias(alias)) {
+    let minimum = if is_conditional(entry) { 1 } else { 2 };
+    if !(minimum..=8).contains(&map.len()) || !map.keys().all(|alias| declared::valid_alias(alias))
+    {
         return Err(Error::Invalid);
     }
     let mut aliases = map.keys().map(String::as_str).collect::<Vec<_>>();

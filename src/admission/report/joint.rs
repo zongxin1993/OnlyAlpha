@@ -99,6 +99,7 @@ fn join(
         let fields = row.as_object_mut().ok_or(Error::Corrupt)?;
         for key in [
             "lifecycle",
+            "conditions",
             "unfilled_reason",
             "order_quantity",
             "limit_price",
@@ -199,6 +200,7 @@ pub(in crate::admission) fn verify_official(
         let result = join(view, input, &stats, &pins, studies, chunk.to_vec()).unwrap();
         assert_eq!(result["all_matched"], true);
         for row in result["items"].as_array().unwrap() {
+            assert!(row.get("conditions").is_none());
             fills += row["trades"].as_array().unwrap().len();
             for (n, point) in row["factors"].as_array().unwrap().iter().enumerate() {
                 if point["backtest_value"].is_null() {

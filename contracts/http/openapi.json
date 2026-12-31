@@ -563,7 +563,7 @@
           },
           "strategy_parameters": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/Parameter"
+              "$ref": "#/components/schemas/TradeParameter"
             },
             "propertyNames": {
               "type": "string"
@@ -648,6 +648,16 @@
               "null"
             ]
           },
+          "signal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SignalDifference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "signal_ns": {
             "type": [
               "string",
@@ -672,6 +682,7 @@
           "nav_ns",
           "order_ns",
           "position_ns",
+          "signal",
           "signal_ns",
           "terminal_ns",
           "trade_ns"
@@ -1401,6 +1412,16 @@
               "null"
             ]
           },
+          "conditions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "factors": {
             "additionalProperties": {
               "type": [
@@ -1485,6 +1506,7 @@
         },
         "required": [
           "action",
+          "conditions",
           "factors",
           "lifecycle",
           "limit_price",
@@ -2038,6 +2060,53 @@
         ],
         "type": "object"
       },
+      "ClauseEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "clause": {
+            "$ref": "#/components/schemas/ConditionClause"
+          },
+          "left_value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "previous_left": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "previous_right": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "right_value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "clause",
+          "left_value",
+          "matched",
+          "previous_left",
+          "previous_right",
+          "right_value"
+        ],
+        "type": "object"
+      },
       "CompareBacktests": {
         "additionalProperties": false,
         "properties": {
@@ -2127,6 +2196,126 @@
           "strategy_revision_fingerprint"
         ],
         "type": "object"
+      },
+      "ConditionClause": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "$ref": "#/components/schemas/ConditionOperand"
+          },
+          "op": {
+            "$ref": "#/components/schemas/ConditionOp"
+          },
+          "right": {
+            "$ref": "#/components/schemas/ConditionOperand"
+          }
+        },
+        "required": [
+          "left",
+          "op",
+          "right"
+        ],
+        "type": "object"
+      },
+      "ConditionEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/GroupEvidence"
+          },
+          "exit": {
+            "$ref": "#/components/schemas/GroupEvidence"
+          },
+          "no_signal_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "entry",
+          "exit",
+          "no_signal_reason"
+        ],
+        "type": "object"
+      },
+      "ConditionGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ConditionClause"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ConditionMode"
+          }
+        },
+        "required": [
+          "items",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ConditionMode": {
+        "enum": [
+          "ALL",
+          "ANY"
+        ],
+        "type": "string"
+      },
+      "ConditionOp": {
+        "enum": [
+          "GT",
+          "GE",
+          "LT",
+          "LE",
+          "CROSS_ABOVE",
+          "CROSS_BELOW"
+        ],
+        "type": "string"
+      },
+      "ConditionOperand": {
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "factor": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "factor"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "previous": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "previous"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "decimal": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "decimal"
+            ],
+            "type": "object"
+          }
+        ]
       },
       "ConfirmProposal": {
         "additionalProperties": false,
@@ -2809,6 +2998,32 @@
           "REVOKE"
         ],
         "type": "string"
+      },
+      "GroupEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ClauseEvidence"
+            },
+            "type": "array"
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ConditionMode"
+          }
+        },
+        "required": [
+          "items",
+          "matched",
+          "mode"
+        ],
+        "type": "object"
       },
       "InspectFactor": {
         "additionalProperties": false,
@@ -4704,6 +4919,86 @@
         ],
         "type": "object"
       },
+      "SignalDecision": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "conditions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "factors": {
+            "additionalProperties": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "limit_price": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "order_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "target_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "action",
+          "conditions",
+          "factors",
+          "limit_price",
+          "order_quantity",
+          "reason",
+          "target_quantity"
+        ],
+        "type": "object"
+      },
+      "SignalDifference": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "$ref": "#/components/schemas/SignalDecision"
+          },
+          "right": {
+            "$ref": "#/components/schemas/SignalDecision"
+          }
+        },
+        "required": [
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
       "SignalFilter": {
         "enum": [
           "ALL",
@@ -4719,6 +5014,8 @@
           "REVERSE_ENTRY",
           "TAKE_PROFIT",
           "STOP_LOSS",
+          "TRAILING_STOP",
+          "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT"
         ],
@@ -5307,7 +5604,7 @@
           },
           "strategy_parameters": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/Parameter"
+              "$ref": "#/components/schemas/TradeParameter"
             },
             "propertyNames": {
               "type": "string"
@@ -5453,7 +5750,7 @@
           },
           "strategy_parameters": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/Parameter"
+              "$ref": "#/components/schemas/TradeParameter"
             },
             "propertyNames": {
               "type": "string"
@@ -5624,7 +5921,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Factor"
             },
-            "description": "双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，组合传空对象。",
+            "description": "双均线给 fast 和 slow，独立开平给 entry_signal 和 exit_signal，定时策略给 close，单因子给 signal，条件策略绑定规则引用的全部别名，组合传空对象。",
             "propertyNames": {
               "type": "string"
             },
@@ -5632,9 +5929,9 @@
           },
           "strategy_parameters": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/Parameter"
+              "$ref": "#/components/schemas/TradeParameter"
             },
-            "description": "数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。权重从组合原版本取得。",
+            "description": "数量、限价、信号阈值用 decimal，开平仓纳秒、方向和订单管理参数用 integer。条件策略用 conditions 分别指定 entry 和 exit。权重从组合原版本取得。",
             "propertyNames": {
               "type": "string"
             },
@@ -5669,7 +5966,7 @@
           },
           "strategy_parameters": {
             "additionalProperties": {
-              "$ref": "#/components/schemas/Parameter"
+              "$ref": "#/components/schemas/TradeParameter"
             },
             "propertyNames": {
               "type": "string"
@@ -6117,6 +6414,29 @@
           "run_id"
         ],
         "type": "object"
+      },
+      "TradeParameter": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/Parameter"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "entry": {
+                "$ref": "#/components/schemas/ConditionGroup"
+              },
+              "exit": {
+                "$ref": "#/components/schemas/ConditionGroup"
+              }
+            },
+            "required": [
+              "entry",
+              "exit"
+            ],
+            "type": "object"
+          }
+        ]
       }
     },
     "securitySchemes": {

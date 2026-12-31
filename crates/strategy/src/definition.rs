@@ -63,7 +63,18 @@ impl StrategyDefinition {
                 "invalid factor or parameter binding",
             ));
         }
-        for parameter in params.values_mut() {
+        for (name, parameter) in &mut params {
+            if let StrategyParameter::Conditions(rules) = parameter
+                && (name != "conditions"
+                    || rules
+                        .aliases()
+                        .into_iter()
+                        .ne(factors.keys().map(String::as_str)))
+            {
+                return Err(StrategyError::InvalidDefinition(
+                    "conditions must bind exactly the declared factors",
+                ));
+            }
             if let StrategyParameter::Decimal(value) = parameter {
                 let invalid = || StrategyError::InvalidDefinition("invalid decimal parameter");
                 let canonical = canonical_decimal(value).ok_or_else(invalid)?;
@@ -94,6 +105,10 @@ impl StrategyDefinition {
         &self.factors
     }
 
+    pub fn previous_for(&self, alias: &str) -> bool {
+        matches!(self.params.get("conditions"),Some(StrategyParameter::Conditions(c)) if c.previous_for(alias))
+    }
+
     pub fn params(&self) -> &BTreeMap<String, StrategyParameter> {
         &self.params
     }
@@ -115,6 +130,7 @@ impl StrategyDefinition {
             .iter()
             .map(|(name, value)| {
                 let value = match value {
+                    StrategyParameter::Conditions(rules) => rules.to_record(),
                     StrategyParameter::Integer(value) => json!({"integer": value}),
                     StrategyParameter::Decimal(value) => {
                         json!({"decimal": canonical_decimal(value).expect("validated parameter")})
@@ -168,7 +184,11 @@ impl StrategyDefinition {
             .ok_or_else(invalid)?
             .iter()
             .map(|(name, value)| {
-                let parameter = if let Some(value) = value["integer"].as_i64() {
+                let parameter = if name == "conditions" && value.get("entry").is_some() {
+                    StrategyParameter::Conditions(crate::conditions::Conditions::from_record(
+                        value,
+                    )?)
+                } else if let Some(value) = value["integer"].as_i64() {
                     StrategyParameter::Integer(value)
                 } else {
                     let value = value["decimal"].as_str().ok_or_else(invalid)?;

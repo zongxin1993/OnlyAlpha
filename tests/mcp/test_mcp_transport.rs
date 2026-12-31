@@ -428,6 +428,8 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "REVERSE_ENTRY",
                     "TAKE_PROFIT",
                     "STOP_LOSS",
+                    "TRAILING_STOP",
+                    "COOLDOWN",
                     "MAX_HOLDING",
                     "SIGNAL_EXIT"
                 ])

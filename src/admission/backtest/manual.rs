@@ -4,7 +4,7 @@ use onlyalpha_domain::execution_history::record_digest;
 use onlyalpha_json::parse_record;
 use strategy::ManualStrategy;
 
-const LIMIT: usize = 262144;
+use strategy::MANUAL_RECORD_LIMIT as LIMIT;
 const REASON: &str = "MANUAL_STRATEGY_TO_BACKTEST";
 
 fn body(record: &Value) -> Result<String> {
@@ -166,7 +166,10 @@ fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Val
     text(&blend["blend_id"])?;
     pin(&blend["blend_revision_fingerprint"])?;
     pin(&blend["configuration_fingerprint"])?;
-    let factors = &build["factors"];
+    factor_minimum(entry, &build["factors"], minima)
+}
+
+fn factor_minimum(entry: &str, factors: &Value, minima: &Value) -> Result<u64> {
     let aliases = strategy::bound_aliases(entry, factors).map_err(|_| Error::Corrupt)?;
     let values = minima.as_array().ok_or(Error::Corrupt)?;
     ensure(aliases.len() == values.len())?;
@@ -176,7 +179,12 @@ fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Val
         let nodes = proof["nodes"].as_array().ok_or(Error::Corrupt)?;
         let minimum = signal_minimum(nodes)?;
         ensure(minimum > 0 && proof["minimum_observations"] == minimum && *value == minimum)?;
-        longest = longest.max(minimum);
+        let extra = if strategy::is_conditional(entry) {
+            u64::from(proof["uses_previous"].as_bool().ok_or(Error::Corrupt)?)
+        } else {
+            0
+        };
+        longest = longest.max(minimum.checked_add(extra).ok_or(Error::Corrupt)?);
     }
     Ok(longest)
 }
@@ -211,7 +219,7 @@ fn signal_minimum(nodes: &[Value]) -> Result<u64> {
             .find(|node| node["type_id"] == Operator::WilderFilter.type_id());
         let minimum = match fields.len() {
             2 if fields.contains("volume") => 1,
-            2 => usize::try_from(
+            1 | 2 => usize::try_from(
                 nodes
                     .iter()
                     .find_map(|v| v["window"].as_u64())
@@ -403,28 +411,23 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
     let mean = strategy::is_average(entry);
     let weighted = strategy::is_blend(entry);
     let threshold = strategy::is_threshold(entry);
-    let dual = strategy::is_dual(entry);
-    let slow = if dual {
+    let grouped = strategy::is_dual(entry) || strategy::is_conditional(entry);
+    let slow = if grouped {
         ensure(
             minute
                 && material["strategy"].get("blend").is_none()
                 && matches!(
                     (entry, input["market"].as_str()),
-                    (strategy::SPOT_DUAL_ENTRY, Some("BINANCE_SPOT"))
-                        | (strategy::USDM_DUAL_ENTRY, Some("BINANCE_USDM"))
+                    (
+                        strategy::SPOT_DUAL_ENTRY | strategy::SPOT_CONDITIONAL_ENTRY,
+                        Some("BINANCE_SPOT")
+                    ) | (
+                        strategy::USDM_DUAL_ENTRY | strategy::USDM_CONDITIONAL_ENTRY,
+                        Some("BINANCE_USDM")
+                    )
                 ),
         )?;
-        let factors = &material["strategy"]["factors"];
-        exact_fields(factors, &["entry_signal", "exit_signal"])?;
-        let mut lengths = Vec::new();
-        for name in ["entry_signal", "exit_signal"] {
-            let signal = &factors[name];
-            let minimum = signal_minimum(signal["nodes"].as_array().ok_or(Error::Corrupt)?)?;
-            ensure(minimum > 0 && signal["minimum_observations"] == minimum)?;
-            lengths.push(minimum);
-        }
-        ensure(minima == &json!(lengths))?;
-        lengths[0].max(lengths[1])
+        factor_minimum(entry, &material["strategy"]["factors"], minima)?
     } else if weighted {
         ensure(minute)?;
         blend_minimum(
@@ -535,7 +538,7 @@ fn validation(row: &OriginalPreparation, material: &Value, result: &Value) -> Re
                 result["contract"] == "ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1"
             })
             && (weighted
-                || dual
+                || grouped
                 || threshold
                 || if mean {
                     (if entry == strategy::USDM_MEAN_ENTRY {
@@ -1147,6 +1150,37 @@ pub(crate) async fn verify_manual_decision(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn condition_minimum_requires_each_original_offset_and_length() {
+        let mut proofs = json!({
+            "price":{"nodes":[{"index":0,"field":"close"}],"minimum_observations":1,"uses_previous":true},
+            "slow":{"nodes":[{"index":0,"field":"close"},{"index":1,"inputs":[0],"type_id":onlyalpha_operators::algebra::Operator::RollingMean.type_id(),"window":20}],"minimum_observations":20,"uses_previous":false}
+        });
+        let read = |p: &Value| factor_minimum(strategy::SPOT_CONDITIONAL_ENTRY, p, &json!([1, 20]));
+        assert_eq!(read(&proofs).unwrap(), 20);
+        proofs["slow"]["uses_previous"] = json!(true);
+        assert_eq!(read(&proofs).unwrap(), 21);
+        proofs["price"]
+            .as_object_mut()
+            .unwrap()
+            .remove("uses_previous");
+        assert!(read(&proofs).is_err());
+    }
+    #[test]
+    fn channel_graphs_reopen_high_low_and_reject_changed_columns() {
+        use crate::factor_build::DeclaredAsset;
+        for (file, source) in crate::factor_build::donchian::MEMBERS {
+            let (asset, _) =
+                DeclaredAsset::read(file.strip_suffix(".json").unwrap(), source).unwrap();
+            let bound = asset
+                .bound(&["high".into(), "low".into()].into(), &Default::default())
+                .unwrap();
+            let mut graph = strategy::blend_nodes(bound.expr()).unwrap();
+            assert_eq!(signal_minimum(graph.as_array().unwrap()).unwrap(), 20);
+            graph[0]["field"] = json!("open");
+            assert!(signal_minimum(graph.as_array().unwrap()).is_err());
+        }
+    }
     #[test]
     fn bands_graphs_keep_period_multiplier_and_edges() {
         use crate::factor_build::bbands;

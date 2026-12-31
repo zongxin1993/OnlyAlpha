@@ -44,10 +44,7 @@ pub(super) fn references(input: &Value) -> Result<BTreeMap<&str, Reference<'_>>>
             return Err(Error::Invalid);
         }
     }
-    // 单项限于定时收盘价或单因子信号，读取固定策略后再核对实际别名。
-    if refs.len() == 1 && !refs.contains_key("close") && !refs.contains_key("signal") {
-        return Err(Error::Invalid);
-    }
+    // 条件策略可只使用一个自定义别名。读取固定策略后核对完整集合。
     Ok(refs)
 }
 
@@ -143,6 +140,16 @@ impl View {
                 params.len() - onlyalpha_strategy::management::Management::count(params)
             ),
             (Some(BACKTEST_PROFILE), MOVING_AVERAGE_ENTRY, 1)
+                | (
+                    Some(MINUTE_SPOT_PROFILE),
+                    strategy::SPOT_CONDITIONAL_ENTRY,
+                    4
+                )
+                | (
+                    Some(MINUTE_USDM_PROFILE),
+                    strategy::USDM_CONDITIONAL_ENTRY,
+                    4
+                )
                 | (Some(MINUTE_SPOT_PROFILE), strategy::SPOT_DUAL_ENTRY, 7)
                 | (Some(MINUTE_USDM_PROFILE), strategy::USDM_DUAL_ENTRY, 7)
                 | (Some(MINUTE_SPOT_PROFILE), MOVING_AVERAGE_ENTRY, 3)
@@ -196,8 +203,10 @@ impl View {
         }
         let warmup = self
             .factors
-            .values()
-            .map(|link| link.preview.warmup_rows)
+            .iter()
+            .map(|(alias, link)| {
+                link.preview.warmup_rows + u32::from(self.definition.previous_for(alias))
+            })
             .max()
             .ok_or(Error::Corrupt)?;
         if u64::from(warmup) >= bars {
@@ -483,6 +492,22 @@ pub(super) mod tests {
 
     type TestBindings = [(&'static str, PublishedFactor, Value); 2];
 
+    #[test]
+    fn condition_preflight_only_delays_the_referenced_series() {
+        for (delayed, other, first) in [("fast", "slow", 20), ("slow", "fast", 21)] {
+            let (subject, mut record, publications) = mean_fixture(sma_bindings([5, 20]), true);
+            let callback = &mut record["callback"];
+            callback["entry_point"] = json!(strategy::SPOT_CONDITIONAL_ENTRY);
+            callback["definition"]["params"]["conditions"] = json!({
+                "entry":{"mode":"ALL","items":[{"left":{"factor":other},"op":"GT","right":{"previous":delayed}}]},
+                "exit":{"mode":"ANY","items":[{"left":{"factor":"fast"},"op":"LT","right":{"factor":"slow"}}]}});
+            let view = resolve(&subject, &record, publications).unwrap();
+            let input = json!({"profile":crate::runtime_generation::MINUTE_SPOT_PROFILE,"source":{"instrument_id":"BTCUSDT.BINANCE"}});
+            let check = |n: i64| view.preflight(&input, 0, n * 60_000_000_000, n as u64);
+            assert_eq!(check(first - 1), Err(Error::Conflict));
+            assert_eq!(check(first).unwrap()["warmup_rows"], first - 1);
+        }
+    }
     #[test]
     fn preflight_checks_strategy_profile_instrument_and_exact_warmup_boundary() {
         let (subject, record, publications) = mean_fixture(sma_bindings([5, 20]), true);
@@ -868,6 +893,11 @@ pub(super) mod tests {
         let query = input();
         let refs = references(&query).unwrap();
         view.check_aliases(&refs).unwrap();
+        let partial = json!({"research":[query["research"][0]]});
+        assert_eq!(
+            view.check_aliases(&references(&partial).unwrap()),
+            Err(Error::Invalid)
+        );
         let mut bad = query.clone();
         bad["research"] =
             json!([{"alias":"close","run_id":FAST,"publication_fingerprint":"1".repeat(64)}]);

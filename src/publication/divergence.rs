@@ -27,7 +27,9 @@ fn time(v: &Value) -> Result<i64> {
 }
 
 pub(crate) struct Trace {
-    _reservation: MemoryReservation,
+    reservation: MemoryReservation,
+    bytes: usize,
+    decisions: Vec<Box<str>>,
     signals: Vec<Point>,
     orders: Vec<Point>,
     terminals: Vec<Point>,
@@ -43,11 +45,19 @@ impl Trace {
             .and_then(|n| n.checked_add(fills.checked_mul(3)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
+        let size = size
+            .checked_add(
+                bars.checked_mul(std::mem::size_of::<Box<str>>())
+                    .ok_or(Error::BudgetExceeded)?,
+            )
+            .ok_or(Error::BudgetExceeded)?;
         let reservation = manager
             .try_reserve(MemoryCharge::workspace(size))
             .map_err(|_| Error::BudgetExceeded)?;
         Ok(Self {
-            _reservation: reservation,
+            reservation,
+            bytes: size,
+            decisions: Vec::with_capacity(bars),
             signals: Vec::with_capacity(bars),
             orders: Vec::with_capacity(bars),
             terminals: Vec::with_capacity(bars),
@@ -72,6 +82,18 @@ impl Trace {
         };
         self.signals
             .push(point(at, &json!([row["factors"], row["reason"], decision])));
+        // 仅保留定位第一处信号差异所需的业务输入和动作，按实际编码长度计入工作区。
+        let detail=onlyalpha_json::compact_text(&json!({"factors":row["factors"],"reason":row["reason"],
+            "target_quantity":row["target_quantity"],"action":row["action"],"order_quantity":row["order_quantity"],
+            "limit_price":row["limit_price"],"conditions":row["conditions"]})).into_boxed_str();
+        self.bytes = self
+            .bytes
+            .checked_add(detail.len())
+            .ok_or(Error::BudgetExceeded)?;
+        self.reservation
+            .resize(MemoryCharge::workspace(self.bytes))
+            .map_err(|_| Error::BudgetExceeded)?;
+        self.decisions.push(detail);
         if !row["order_id"].is_null() {
             self.orders.push(point(
                 at,
@@ -163,8 +185,18 @@ impl Trace {
                     .zip(&other.signals)
                     .all(|(x, y)| x.0 == y.0),
         )?;
+        let signal = if let Some(i) = self
+            .signals
+            .iter()
+            .zip(&other.signals)
+            .position(|(a, b)| a != b)
+        {
+            json!({"left":super::parse(&self.decisions[i])?,"right":super::parse(&other.decisions[i])?})
+        } else {
+            Value::Null
+        };
         Ok(
-            json!({"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
+            json!({"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
         "position_ns":first(&self.positions,&other.positions),"fee_ns":first(&self.fees,&other.fees),"nav_ns":first(&self.nav,&other.nav)}),
         )
@@ -197,6 +229,8 @@ fn unrelated_ids_do_not_shift_first_business_difference() {
     .unwrap();
     let result = a.compare(&b).unwrap();
     assert_eq!(result["signal_ns"], "11");
+    assert_eq!(result["signal"]["left"]["reason"], "open");
+    assert_eq!(result["signal"]["right"]["reason"], "hold");
     assert!(result["order_ns"].is_null() && result["terminal_ns"].is_null());
     a.fees.push(point(12, &json!("0.01")));
     b.fees.push(point(11, &json!("0.02")));

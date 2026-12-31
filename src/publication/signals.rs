@@ -162,6 +162,8 @@ impl Totals {
             "REVERSE_ENTRY" => row["lifecycle"]["terminal_reason"] == "reverse-entry",
             "TAKE_PROFIT" => row["reason"] == "take-profit",
             "STOP_LOSS" => row["reason"] == "stop-loss",
+            "TRAILING_STOP" => row["reason"] == "trailing-stop",
+            "COOLDOWN" => row["reason"] == "cooldown",
             "MAX_HOLDING" => row["reason"] == "max-holding",
             "SIGNAL_EXIT" => {
                 (row["action"] == "SELL"
@@ -169,7 +171,7 @@ impl Totals {
                         && row["unfilled_reason"] == "SPOT_LIMIT_RULES"))
                     && !matches!(
                         row["reason"].as_str(),
-                        Some("take-profit" | "stop-loss" | "max-holding")
+                        Some("take-profit" | "stop-loss" | "trailing-stop" | "max-holding")
                     )
             }
             _ => return Err(Error::Integrity),
@@ -246,7 +248,7 @@ impl Signal {
             decimal(target)?;
         }
         let row = json!({
-            "timestamp_ns": at.to_string(), "factors": factors,
+            "timestamp_ns": at.to_string(), "factors": factors, "conditions":null,
             "reason": text(&decision["reason"])?, "target_quantity": target,
             "action": null, "order_id": null, "order_status": null, "trades": [],
             "order_quantity":null,"limit_price":null,"wait_ns":null,"lifecycle":null,
@@ -366,6 +368,20 @@ fn lifecycle(
     )
 }
 
+fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::StrategyFactors> {
+    use onlyalpha_strategy::callback::{MissingFactor, StrategyFactor, StrategyFactors};
+    let mut map = BTreeMap::new();
+    for (alias, value) in values.as_object().ok_or(Error::Integrity)? {
+        let factor = if value.is_null() {
+            StrategyFactor::Missing(MissingFactor::MissingInput)
+        } else {
+            StrategyFactor::Value(decimal(value)?)
+        };
+        map.insert(alias.clone(), factor);
+    }
+    Ok(StrategyFactors::new(map))
+}
+
 fn minute(
     members: &[Member],
     bars: usize,
@@ -377,6 +393,13 @@ fn minute(
     let cause = fields(required(&envelope, "body")?, 3)?;
     // 原件已经独立复演。这里仅读取原冻结绑定，不能从待投影行反推别名。
     let original = record_fields(required(&cause, "input")?, 13).map_err(|_| Error::Integrity)?;
+    let definition = original.get("definition").map(|s| parse(s)).transpose()?;
+    let plan = definition
+        .as_ref()
+        .and_then(|d| d["params"].get("conditions"))
+        .map(onlyalpha_strategy::conditions::Conditions::from_record)
+        .transpose()
+        .map_err(|_| Error::Integrity)?;
     let frozen = parse(required(&original, "factors")?)?;
     let aliases = frozen.as_object().ok_or(Error::Integrity)?;
     ensure((1..=8).contains(&aliases.len()))?;
@@ -402,6 +425,21 @@ fn minute(
             lifecycle(order, array(&observations)?, bars, &mut cycle)?,
         );
     }
+    // 只额外读取页首之前的一根，缺失或预热值不能跳过。
+    let mut previous = if range.start > 0 && plan.as_ref().is_some_and(|c| c.needs_previous()) {
+        let prior = crate::worker::minute::pages::range(
+            array(&observations)?,
+            bars,
+            range.start - 1..range.start,
+        )
+        .map_err(|_| Error::Integrity)?
+        .next()
+        .ok_or(Error::MissingEvidence)?
+        .map_err(|_| Error::Integrity)?;
+        Some(condition_values(&prior["factors"])?)
+    } else {
+        None
+    };
     crate::worker::minute::pages::range(array(&observations)?, bars, range)
         .map_err(|_| Error::Integrity)?
         .map(|item| -> Result<Signal> {
@@ -409,7 +447,7 @@ fn minute(
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let factors = if let Some(values) = row.get("factors") {
                 ensure(
-                    (aliases.len() >= 2 || aliases.contains_key("signal"))
+                    (plan.is_some() || aliases.len() >= 2 || aliases.contains_key("signal"))
                         && values.as_object().is_some_and(|v| v.len() == aliases.len()),
                 )?;
                 for alias in aliases.keys() {
@@ -425,6 +463,29 @@ fn minute(
                 json!({"close":text(&row["close"])?})
             };
             let mut signal = Signal::new(at, factors, &row["decision"])?;
+            if let Some(rules) = &plan {
+                let values = condition_values(&signal.row["factors"])?;
+                let mut evidence = rules
+                    .explain(&values, previous.as_ref())
+                    .map_err(|_| Error::Integrity)?;
+                previous = Some(values);
+                let holding = !array(&row["account"]["positions"])?.is_empty();
+                let pending = !array(&row["open_orders"])?.is_empty();
+                evidence["no_signal_reason"] = match signal.row["reason"].as_str() {
+                    Some("cooldown") => json!("COOLDOWN"),
+                    Some("condition-hold") if pending => json!("PENDING_ORDER"),
+                    Some("condition-hold")
+                        if evidence["exit"]["matched"].is_null()
+                            || (!holding && evidence["entry"]["matched"].is_null()) =>
+                    {
+                        json!("INPUT_NOT_READY")
+                    }
+                    Some("condition-hold") if holding => json!("EXIT_NOT_MATCHED"),
+                    Some("condition-hold") => json!("ENTRY_NOT_MATCHED"),
+                    _ => Value::Null,
+                };
+                signal.row["conditions"] = evidence;
+            }
             let intent = row.get("intent").ok_or(Error::MissingEvidence)?;
             let order = by_time.remove(&at);
             if intent.is_null() {
@@ -648,7 +709,7 @@ mod tests {
         assert_eq!(page[0]["unfilled_reason"], "CALLBACK_OPEN_ORDER_CONFLICT");
         assert_eq!(
             page[2],
-            json!({"timestamp_ns":"129","factors":{"fast":"19","slow":"18"},
+            json!({"timestamp_ns":"129","conditions":null,"factors":{"fast":"19","slow":"18"},
             "lifecycle":{"submitted_ns":"129","accepted_ns":"129","first_eligible_close_ns":null,"terminal_ns":"130","waiting_bars":"0","cancel_requested_ns":null,"cycle":null,"exit_reason":null,"terminal_reason":"EXPIRED"},
             "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[],"unfilled_reason":"LIMIT_EXPIRED","limit_price":"18","order_quantity":"1","wait_ns":null})
         );
@@ -794,7 +855,7 @@ mod tests {
         signal.attach(fill.clone()).unwrap();
         assert_eq!(
             signal.finish().unwrap(),
-            json!({"timestamp_ns":"1","factors":{"close":"20"},
+            json!({"timestamp_ns":"1","conditions":null,"factors":{"close":"20"},
             "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill],"limit_price":"21","order_quantity":"1","wait_ns":"60000000000",
                 "lifecycle":{"submitted_ns":"1","accepted_ns":"1","first_eligible_close_ns":"60000000001","terminal_ns":"60000000001",
                 "cancel_requested_ns":null,"waiting_bars":"1","cycle":"1","terminal_reason":"FILLED","exit_reason":null}})

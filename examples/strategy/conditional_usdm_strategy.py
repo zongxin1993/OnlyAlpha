@@ -1,0 +1,25 @@
+from onlyalpha_strategy import Strategy, strategy, condition_aliases
+
+
+class ConditionalUsdmStrategy(Strategy):
+    @strategy(scope="instrument", trigger="bar_close", factors=condition_aliases)
+    def on_bar(self, ctx):
+        enter, leave = ctx.evaluate_conditions()
+        if ctx.open_orders:
+            if (leave and ctx.params.get("cancel_on_reverse", 0) == 1
+                    and len(ctx.open_orders) == 1 and ctx.open_orders[0].side == "BUY"):
+                return ctx.cancel_entry()
+            return ctx.hold(reason="condition-hold")
+        if enter and ctx.position is None:
+            return ctx.contract_limit(
+                side="BUY", position_side="LONG", effect="OPEN", reduce_only=False,
+                quantity=ctx.params["quantity"], price=ctx.limit_price("BUY"),
+                time_in_force="GTC", position_mode="NETTING", reason="condition-open",
+            )
+        if leave and ctx.position is not None:
+            return ctx.contract_limit(
+                side="SELL", position_side="LONG", effect="CLOSE", reduce_only=True,
+                quantity=ctx.position.quantity, price=ctx.limit_price("SELL"),
+                time_in_force="GTC", position_mode="NETTING", reason="condition-close",
+            )
+        return ctx.hold(reason="condition-hold")
