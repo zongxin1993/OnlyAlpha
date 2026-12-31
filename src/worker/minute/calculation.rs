@@ -219,6 +219,20 @@ struct Run<'a> {
     terminal_at: i64,
 }
 
+fn order_size(model: &Value) -> Result<StrategyParameter> {
+    let size = &model["quantity"];
+    let parsed = if size.is_string() {
+        StrategyParameter::Decimal(checked(text(model, "quantity")?.parse())?)
+    } else if size.get("notional").is_some() {
+        checked(crate::admission::exact_fields(size, &["notional"]))?;
+        StrategyParameter::Notional(checked(text(size, "notional")?.parse())?)
+    } else {
+        checked(crate::admission::exact_fields(size, &["equity_bps"]))?;
+        StrategyParameter::EquityBps(number(size, "equity_bps")?)
+    };
+    require(parsed.valid_size(), "MINUTE_SIZE")?;
+    Ok(parsed)
+}
 pub(super) fn strategy(
     replay: &dyn MinuteReplay,
     calendar: &OnlyTradingCalendar,
@@ -302,7 +316,7 @@ pub(super) fn strategy(
     } else {
         "quantity"
     };
-    params.insert(quantity.into(), value("quantity")?);
+    params.insert(quantity.into(), order_size(model)?);
     if let Some(offsets) = model.get("offsets_bps") {
         require(
             offsets.as_array().is_some_and(|v| v.len() == 2)

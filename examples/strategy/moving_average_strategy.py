@@ -12,7 +12,15 @@ class MovingAverageStrategy(Strategy):
         if fast is None or slow is None:
             return ctx.hold(reason="均线缺值")
         if fast > slow:
-            return ctx.target_quantity(ctx.params["target_quantity"], reason="快线高于慢线")
+            if ctx.dynamic_size("target_quantity"):
+                if ctx.position is not None:
+                    return ctx.target_quantity(ctx.position.quantity, reason="快线高于慢线")
+                if ctx.open_orders:
+                    return ctx.hold(reason="买单在途")
+            quantity = ctx.opening_quantity("target_quantity")
+            if reason := ctx.opening_hold_reason(quantity):
+                return ctx.hold(reason=reason)
+            return ctx.target_quantity(quantity, reason="快线高于慢线")
         if fast < slow:
             return ctx.target_quantity(0, reason="快线低于慢线")
         return ctx.hold(reason="均线持平")

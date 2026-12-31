@@ -101,15 +101,11 @@ impl LongAction {
     ) -> StrategyResult<InstrumentDecision> {
         match self {
             LongAction::Open => {
-                let q = match ctx.params.get("target_quantity") {
-                    Some(StrategyParameter::Decimal(q)) if !q.is_negative() && !q.is_zero() => q,
-                    _ => {
-                        return Err(StrategyError::InvalidInput(
-                            "positive target quantity required",
-                        ));
-                    }
-                };
-                InstrumentDecision::target_quantity(q.clone(), open)
+                let q = ctx.opening_quantity("target_quantity")?;
+                if let Some(reason) = crate::sizing::opening_hold_reason(&q) {
+                    return InstrumentDecision::hold(reason);
+                }
+                InstrumentDecision::target_quantity(q, open)
             }
             LongAction::Close(_) => InstrumentDecision::target_quantity("0".parse()?, close),
             LongAction::Hold => InstrumentDecision::hold(hold),
@@ -122,18 +118,12 @@ impl LongAction {
         ctx: &InstrumentContext<'_>,
         [open, close, hold]: [&str; 3],
     ) -> StrategyResult<InstrumentDecision> {
-        let decimal = |name: &str| match ctx.params.get(name) {
-            Some(StrategyParameter::Decimal(q)) if !q.is_negative() && !q.is_zero() => {
-                Ok(q.clone())
-            }
-            _ => Err(StrategyError::InvalidInput("positive decimal required")),
-        };
         let (side, effect, constraint, quantity, price, reason) = match self {
             LongAction::Open => (
                 OnlyOrderSide::Buy,
                 OnlyPositionEffect::Open,
                 OnlyExposureConstraint::None,
-                decimal("quantity")?,
+                ctx.opening_quantity("quantity")?,
                 ctx.limit_price(OnlyOrderSide::Buy)?,
                 open,
             ),
@@ -148,6 +138,11 @@ impl LongAction {
             LongAction::Hold => return InstrumentDecision::hold(hold),
             LongAction::CancelEntry => return Ok(InstrumentDecision::cancel_entry()),
         };
+        if side == OnlyOrderSide::Buy
+            && let Some(reason) = crate::sizing::opening_hold_reason(&quantity)
+        {
+            return InstrumentDecision::hold(reason);
+        }
         let execution = OnlyExecutionIntent::new(
             side,
             OnlyPositionSide::Long,
@@ -463,6 +458,7 @@ mod tests {
         }];
         let mut ctx = InstrumentContext {
             previous_factors: None,
+            condition_triggers: None,
             limit_basis: None,
             time: DecisionTime {
                 as_of: &time,
@@ -558,6 +554,7 @@ mod tests {
             let factors = StrategyFactors::new(BTreeMap::from([("signal".into(), value)]));
             threshold_action(&InstrumentContext {
                 previous_factors: None,
+                condition_triggers: None,
                 limit_basis: None,
                 time: DecisionTime {
                     as_of: &at,

@@ -28,7 +28,7 @@ use onlyalpha_domain::{
 };
 use onlyalpha_strategy::callback::{
     CallbackStrategy, DecisionTime, InstrumentDecision, NativeInstrumentStrategy, OpenOrder,
-    StrategyFactor, StrategyFactors,
+    StrategyFactor, StrategyFactors, StrategyParameter,
 };
 use onlyalpha_strategy::limits::{CloseOffsets, LimitBasis};
 use serde_json::{Value, json};
@@ -87,6 +87,27 @@ impl SpotLimitPolicy {
         })
     }
 
+    // 动态目标按回调买价换算。公开库入口也必须确保该价格就是下单价格。
+    fn check_sizing(&self, params: &BTreeMap<String, StrategyParameter>) -> Result<(), Error> {
+        if !params
+            .get("target_quantity")
+            .is_some_and(StrategyParameter::dynamic_size)
+        {
+            return Ok(());
+        }
+        let offsets = CloseOffsets::from_params(params).map_err(|_| err("SPOT_LIMIT_POLICY"))?;
+        match (&self.pricing, offsets) {
+            (Pricing::Relative(policy), Some(pair)) if *policy == pair => Ok(()),
+            (Pricing::Fixed(buy, sell), None)
+                if matches!((params.get("buy_limit"),params.get("sell_limit")),
+            (Some(StrategyParameter::Decimal(b)),Some(StrategyParameter::Decimal(s))) if b==buy.value() && s==sell.value()) =>
+            {
+                Ok(())
+            }
+            _ => Err(err("SPOT_LIMIT_POLICY")),
+        }
+    }
+
     pub fn record(&self) -> Value {
         match &self.pricing {
             Pricing::Fixed(buy, sell) => {
@@ -111,6 +132,7 @@ impl SpotLimitPolicy {
                     LimitBasis {
                         close,
                         tick: self.rules.price_tick(),
+                        rules: Some(&self.rules),
                     },
                 ))?,
                 self.precision,
@@ -264,6 +286,7 @@ impl StrategyPort for SpotStrategy<'_> {
             Some(onlyalpha_strategy::limits::LimitBasis {
                 close: self.replay.inputs().records()[row].bar().close().value(),
                 tick: self.policy.rules.price_tick(),
+                rules: Some(&self.policy.rules),
             }),
         )?;
         let cancel = decision.cancel_reason();
@@ -467,6 +490,7 @@ impl OnlyAlphaRuntime {
         let [instrument] = panel.instrument_ids() else {
             return Err(err("SPOT_INSTRUMENT"));
         };
+        policy.check_sizing(strategy.definition().params())?;
         let input_pin = MemoryBacktestVenue::input_fingerprint(panel, replay.inputs(), terminal_at);
         let kernel = text(&binding.record()["kernel_artifact"])?;
         let expected = RunBinding::for_spot_limits(

@@ -26,6 +26,49 @@ fn time(v: &Value) -> Result<i64> {
     text(v)?.parse().map_err(|_| Error::Integrity)
 }
 
+// 只比较条件的实际判定。输入值、阈值或公式改变时，未改变的判断不会提前报差异。
+fn judgement(state: &Value) -> Value {
+    fn item(v: &Value) -> Value {
+        let children = v["items"]
+            .as_array()
+            .map(|items| items.iter().map(item).collect::<Vec<_>>());
+        json!([v["matched"], v["triggered"], children])
+    }
+    if state.is_null() {
+        return Value::Null;
+    }
+    json!([
+        item(&state["entry"]),
+        item(&state["exit"]),
+        state["waiting_for_reset"]
+    ])
+}
+
+fn cycle_difference(a: &[Box<str>], b: &[Box<str>]) -> Result<Value> {
+    let i = a.iter().zip(b).take_while(|(l, r)| l == r).count();
+    if i == a.len() && i == b.len() {
+        return Ok(Value::Null);
+    }
+    Ok(
+        json!({"cycle":(i+1).to_string(),"left":a.get(i).map(|v|super::parse(v)).transpose()?,
+        "right":b.get(i).map(|v|super::parse(v)).transpose()?}),
+    )
+}
+
+fn position_difference(a: &[(i64, Box<str>)], b: &[(i64, Box<str>)]) -> Value {
+    let i = a.iter().zip(b).take_while(|(l, r)| l == r).count();
+    let Some(at) = a.get(i).iter().chain(b.get(i).iter()).map(|v| v.0).min() else {
+        return Value::Null;
+    };
+    fn value(rows: &[(i64, Box<str>)], i: usize, at: i64) -> &str {
+        rows.get(i)
+            .filter(|p| p.0 == at)
+            .or_else(|| i.checked_sub(1).and_then(|j| rows.get(j)))
+            .map_or("0", |p| p.1.as_ref())
+    }
+    json!({"applied_ns":at.to_string(),"left":value(a,i,at),"right":value(b,i,at)})
+}
+
 pub(crate) struct Trace {
     reservation: MemoryReservation,
     bytes: usize,
@@ -34,15 +77,17 @@ pub(crate) struct Trace {
     orders: Vec<Point>,
     terminals: Vec<Point>,
     trades: Vec<Point>,
-    positions: Vec<Point>,
+    positions: Vec<(i64, Box<str>)>,
+    cycles: Vec<Box<str>>,
+    conditions: Vec<Point>,
     fees: Vec<Point>,
     nav: Vec<Point>,
 }
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(4)
-            .and_then(|n| n.checked_add(fills.checked_mul(3)?))
+            .checked_mul(5)
+            .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
         let size = size
@@ -64,6 +109,8 @@ impl Trace {
             nav: Vec::with_capacity(bars),
             trades: Vec::with_capacity(fills),
             positions: Vec::with_capacity(fills),
+            cycles: Vec::with_capacity(fills / 2),
+            conditions: Vec::with_capacity(bars),
             fees: Vec::with_capacity(fills),
         })
     }
@@ -80,6 +127,8 @@ impl Trace {
         } else {
             row["target_quantity"].clone()
         };
+        self.conditions
+            .push(point(at, &judgement(&row["conditions"])));
         self.signals
             .push(point(at, &json!([row["factors"], row["reason"], decision])));
         // 仅保留定位第一处信号差异所需的业务输入和动作，按实际编码长度计入工作区。
@@ -144,7 +193,7 @@ impl Trace {
                 Ok(())
             },
         )?;
-        let rows = analysis::positions(members, stats, 0, fills)?;
+        let rows = analysis::positions(members, stats, 0, fills, true)?;
         for row in array(&rows["items"])? {
             let fill = &row["trade"];
             let at = time(&fill["applied_ns"])?;
@@ -158,7 +207,21 @@ impl Trace {
                     fill["liquidity_side"]
                 ]),
             ));
-            trace.positions.push(point(at, &row["after_quantity"]));
+            let quantity = text(&row["after_quantity"])?;
+            let summary = row.get("closed").map(onlyalpha_json::compact_text);
+            trace.bytes = trace
+                .bytes
+                .checked_add(quantity.len())
+                .and_then(|n| n.checked_add(summary.as_ref().map_or(0, String::len)))
+                .ok_or(Error::BudgetExceeded)?;
+            trace
+                .reservation
+                .resize(MemoryCharge::workspace(trace.bytes))
+                .map_err(|_| Error::BudgetExceeded)?;
+            trace.positions.push((at, quantity.into()));
+            if let Some(summary) = summary {
+                trace.cycles.push(summary.into_boxed_str());
+            }
             if fill["fees"]
                 .as_object()
                 .ok_or(Error::MissingEvidence)?
@@ -195,10 +258,22 @@ impl Trace {
         } else {
             Value::Null
         };
+        let condition = if let Some(i) = self
+            .conditions
+            .iter()
+            .zip(&other.conditions)
+            .position(|(a, b)| a != b)
+        {
+            json!({"left":super::parse(&self.decisions[i])?["conditions"],"right":super::parse(&other.decisions[i])?["conditions"]})
+        } else {
+            Value::Null
+        };
+        let position = position_difference(&self.positions, &other.positions);
         Ok(
-            json!({"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
+            json!({"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
+            "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
-        "position_ns":first(&self.positions,&other.positions),"fee_ns":first(&self.fees,&other.fees),"nav_ns":first(&self.nav,&other.nav)}),
+        "position_ns":position["applied_ns"],"fee_ns":first(&self.fees,&other.fees),"nav_ns":first(&self.nav,&other.nav)}),
         )
     }
 }
@@ -239,6 +314,33 @@ fn unrelated_ids_do_not_shift_first_business_difference() {
     assert_eq!(b.compare(&a).unwrap()["trade_ns"], "7");
     b.signals[0].0 += 1;
     assert!(a.compare(&b).is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn comparison_separates_predicates_position_application_and_cycle_closure() {
+    let mut a = Trace::sample();
+    let mut b = Trace::sample();
+    let mut row = json!({"timestamp_ns":"12","order_id":null,"conditions":{"entry":{"matched":true,"items":[{"matched":true,"left_value":"10"}]}}});
+    a.decision(row.clone(), false).unwrap();
+    row["conditions"]["entry"]["items"][0]["left_value"] = json!("11");
+    b.decision(row.clone(), false).unwrap();
+    row["timestamp_ns"] = json!("13");
+    a.decision(row.clone(), false).unwrap();
+    row["conditions"]["entry"]["items"][0]["matched"] = json!(false);
+    b.decision(row, false).unwrap();
+    a.positions = vec![(14, "1".into()), (16, "0".into())];
+    b.positions = vec![(14, "1".into()), (17, "0".into())];
+    a.cycles.push(r#"{"net_pnl":"2"}"#.into());
+    let report = a.compare(&b).unwrap();
+    assert_eq!(report["condition_ns"], "13");
+    assert_eq!(
+        report["position"],
+        json!({"applied_ns":"16","left":"0","right":"1"})
+    );
+    assert_eq!(report["cycle"]["cycle"], "1");
+    assert_eq!(report["cycle"]["left"]["net_pnl"], "2");
+    assert!(report["cycle"]["right"].is_null());
 }
 
 #[cfg(test)]

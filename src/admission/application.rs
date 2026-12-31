@@ -4,7 +4,7 @@ use super::{
     admission_error, exact_fields,
 };
 use crate::{
-    memory::{MemoryManager, MemoryReservation},
+    memory::{MemoryCharge, MemoryManager, MemoryReservation},
     publication,
     storage::ControlWriter,
 };
@@ -93,6 +93,33 @@ pub(crate) struct Application {
 
 type ResultBody = Result<(Value, Option<MemoryReservation>), Value>;
 
+// 版本差异和带逐条条件的分页响应可能大于输入帧。预留原值及编码、传输副本直至交付。
+pub(crate) fn report_response(manager: &MemoryManager, op: &str, value: Value) -> ResultBody {
+    if !matches!(
+        op,
+        "compare_strategy_revisions"
+            | "list_strategy_drafts"
+            | "backtest_comparison"
+            | "compare_backtests"
+            | "backtest_signals"
+            | "backtest_positions"
+            | "backtest_analysis"
+    ) {
+        return Ok((value, None));
+    }
+    let bytes = onlyalpha_json::compact_len(&value);
+    let budget = || read_error(publication::Error::BudgetExceeded);
+    let transfer = bytes.checked_mul(2).ok_or_else(budget)?;
+    let hold = manager
+        .try_reserve(MemoryCharge {
+            workspace: bytes,
+            transfer,
+            candidate: 0,
+        })
+        .map_err(|_| budget())?;
+    Ok((value, Some(hold)))
+}
+
 impl Application {
     async fn query(&self, body: &Value, operation: Operation) -> ResultBody {
         let (kind, run) = query_identity(body, operation).map_err(admission_error)?;
@@ -168,7 +195,7 @@ impl Application {
                 .operator
                 .product_strategy(op, body, action == Operation::Update, &self.reports)
                 .await
-                .map(|v| (v, None));
+                .and_then(|v| report_response(&self.reports, op, v));
         }
         if let super::authoring::Actor::BuildRequester = actor {
             let action = actor.check(op).map_err(admission_error)?;
@@ -218,7 +245,7 @@ impl Application {
                 .operator
                 .published_report(op, body, &self.reports)
                 .await
-                .map(|value| (value, None)),
+                .and_then(|v| report_response(&self.reports, op, v)),
             Operation::CompareResearch => self
                 .operator
                 .compare_strategy_research(body, &self.reports)

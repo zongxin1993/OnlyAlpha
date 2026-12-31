@@ -278,6 +278,7 @@ mod tests {
         let factors = StrategyFactors::new(BTreeMap::new());
         let mut ctx = InstrumentContext {
             previous_factors: None,
+            condition_triggers: None,
             time: DecisionTime {
                 as_of: &now,
                 visible_until: &now,
@@ -360,6 +361,7 @@ mod tests {
             ctx.limit_basis = Some(crate::limits::LimitBasis {
                 close: price,
                 tick: &tick,
+                rules: None,
             });
             let decision = clock
                 .apply(trailing, &ctx, InstrumentDecision::hold("hold").unwrap())

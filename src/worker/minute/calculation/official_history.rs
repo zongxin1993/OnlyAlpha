@@ -583,6 +583,146 @@ pub(crate) fn bind_condition(request: &mut Value, example: &str) {
     bind_strategy(request, callback, records, params);
 }
 
+// 两轮完整交易。使用手续费、相对限价受控的同一官方分钟窗口，分别触发不同退出路径。
+pub(crate) fn bind_compound(request: &mut Value, example: &str) {
+    use super::StrategyParameter::{Conditions, EquityBps, Integer, Notional};
+    use crate::factor_build::{
+        FactorParameter, PRICE_ASSETS, PreparedBuild, bbands, donchian, macd,
+    };
+    use crate::factor_confirmation::PublishedFactor;
+    let spot = request["profile"] == super::SPOT;
+    let mut records = json!({"price":{"expression":"$close","revision":sha256_hex(b"$close")}});
+    let mut add = |alias: &str, name: &str, source: &str, period: Option<u64>| {
+        let published = PublishedFactor::test_publication(name, source);
+        let params = period
+            .into_iter()
+            .map(|p| ("period".to_owned(), FactorParameter::Integer(p)))
+            .collect();
+        let build = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &params,
+        )
+        .unwrap();
+        build.certify().unwrap();
+        records[alias] = json!({"asset":{"name":name,"source":source,"parameters":period.map_or_else(||json!({}),|p|json!({"period":p}))},"revision":published.revision_fingerprint(),"expression":build.expression().canonical()});
+    };
+    if example != "reentry" {
+        add("trend", "ema", PRICE_ASSETS[0].1, Some(60));
+    }
+    let clause =
+        |left: &str, op: &str, right: Value| json!({"left":{"factor":left},"op":op,"right":right});
+    let trend = clause("price", "GT", json!({"factor":"trend"}));
+    let mut extra = Vec::new();
+    let (entry, exit) = match example {
+        "ema_trend" => {
+            add("fast", "ema", PRICE_ASSETS[0].1, Some(5));
+            add("slow", "ema", PRICE_ASSETS[0].1, Some(20));
+            let cross = clause("fast", "CROSS_ABOVE", json!({"factor":"slow"}));
+            let confirm = clause("fast", "GT", json!({"factor":"trend"}));
+            (
+                json!({"mode":"ALL","items":[cross,trend,{"mode":"ANY","items":[clause("price","GT",json!({"factor":"slow"})),confirm]}],"confirm_bars":2}),
+                clause("fast", "CROSS_BELOW", json!({"factor":"slow"})),
+            )
+        }
+        "macd_trend" => {
+            for (file, source) in macd::MEMBERS {
+                let name = file.strip_suffix(".json").unwrap();
+                if matches!(name, "macd_gold_cross" | "macd_dead_cross") {
+                    add(name, name, source, None)
+                }
+            }
+            extra.push(("trailing_stop_bps".into(), Integer(25)));
+            (
+                json!({"mode":"ALL","items":[trend,clause("macd_gold_cross","GT",json!({"decimal":"0.5"}))]}),
+                clause("macd_dead_cross", "GT", json!({"decimal":"0.5"})),
+            )
+        }
+        "reentry" => {
+            for (file, source) in bbands::MEMBERS {
+                let name = file.strip_suffix(".json").unwrap();
+                if name != "bbands_upper" {
+                    add(name, name, source, None)
+                }
+            }
+            extra.push(("stop_loss_bps".into(), Integer(120)));
+            (
+                json!({"mode":"ALL","items":[clause("price","CROSS_ABOVE",json!({"factor":"bbands_lower"}))],"rearm_after_close":true}),
+                clause("price", "GE", json!({"factor":"bbands_middle"})),
+            )
+        }
+        "breakout" => {
+            for (file, source) in donchian::MEMBERS {
+                let name = file.strip_suffix(".json").unwrap();
+                if name != "donchian_middle" {
+                    add(name, name, source, None)
+                }
+            }
+            extra.push(("trailing_stop_bps".into(), Integer(30)));
+            (
+                json!({"mode":"ALL","items":[trend,clause("price","GT",json!({"previous":"donchian_upper"}))],"on_change":true}),
+                clause("price", "LT", json!({"previous":"donchian_lower"})),
+            )
+        }
+        _ => unreachable!(),
+    };
+    let rules = onlyalpha_strategy::conditions::Conditions::from_record(
+        &json!({"entry":entry,"exit":{"mode":"ANY","items":[exit]}}),
+    )
+    .unwrap();
+    let mode = if matches!(example, "reentry" | "macd_trend") {
+        Notional("200".parse().unwrap())
+    } else {
+        EquityBps(2000)
+    };
+    extra.extend([
+        ("conditions".into(), Conditions(rules)),
+        ("cooldown_bars".into(), Integer(2160)),
+        ("buy_offset_bps".into(), Integer(35)),
+        ("sell_offset_bps".into(), Integer(-35)),
+        (
+            if spot { "target_quantity" } else { "quantity" }.into(),
+            mode,
+        ),
+    ]);
+    bind_strategy(
+        request,
+        if spot {
+            crate::admission::SPOT_CONDITIONAL_ENTRY
+        } else {
+            crate::admission::USDM_CONDITIONAL_ENTRY
+        },
+        records,
+        extra,
+    )
+}
+
+pub(crate) fn check_compound(events: &[&Value]) {
+    let submitted = events
+        .iter()
+        .filter(|e| e["op"] == "ADMIT")
+        .collect::<Vec<_>>();
+    let filled = events
+        .iter()
+        .filter(|e| e["op"] == "FILL")
+        .collect::<Vec<_>>();
+    assert_eq!((submitted.len(), filled.len()), (4, 4));
+    for (i, (order, fill)) in submitted.iter().zip(filled).enumerate() {
+        assert_eq!(fill["payload"]["order"], order["payload"]["order"]);
+        assert_eq!(
+            order["payload"]["request"]["side"],
+            if i % 2 == 0 { "BUY" } else { "SELL" }
+        );
+        if i % 2 == 1 {
+            assert_eq!(
+                order["payload"]["request"]["quantity"],
+                submitted[i - 1]["payload"]["request"]["quantity"]
+            )
+        }
+    }
+}
+
 pub(crate) fn check_condition(events: &[&Value], spot: bool, example: &str) {
     if example == "cooldown" {
         let flat = if spot { 3 } else { 4 };
@@ -801,6 +941,19 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
     {
         assert_eq!(report["minimum_observations"], json!([1]));
         assert_eq!(report["complete_rows"], 4320);
+    } else if request["definition"]["params"]["cooldown_bars"]["integer"] == 2160 {
+        let f = &request["factors"];
+        let (minima, n) = if f.get("fast").is_some() {
+            (json!([5, 1, 20, 60]), 60)
+        } else if f.get("macd_gold_cross").is_some() {
+            (json!([35, 35, 1, 60]), 60)
+        } else if f.get("donchian_upper").is_some() {
+            (json!([20, 20, 1, 60]), 60)
+        } else {
+            (json!([20, 20, 1]), 21)
+        };
+        assert_eq!(report["minimum_observations"], minima);
+        assert_eq!(report["complete_rows"], 4321 - n);
     } else if request["definition"]["params"].get("conditions").is_some() {
         let minima = if request["factors"].as_object().unwrap().len() == 2 {
             json!([20, 1])

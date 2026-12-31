@@ -225,7 +225,7 @@ pub(super) struct VerifiedPerpetualStrategy(());
 
 /// Strategy instance produced by the finite backtest constructor.
 struct PerpetualStrategy<'a> {
-    tick: Option<onlyalpha_domain::numeric::OnlyDecimal>,
+    rules: Option<onlyalpha_domain::market_rules::OnlyStaticLimitRules>,
     callback: InstrumentCallback<'a>,
     replay: &'a dyn MinuteReplay,
     bars: Option<SharedMinuteCursor<'a>>,
@@ -272,7 +272,7 @@ impl StrategyPort for PerpetualStrategy<'_> {
             calendar_version: &self.callback.definition().input().calendar_version,
         };
         let orders = open_orders()?;
-        let close = if self.tick.is_some() {
+        let close = if self.rules.is_some() {
             let index = observed - 1;
             Some(match &self.bars {
                 Some(bars) => bars.with_row(index, |row| Ok(row.bar().close().value().clone()))?,
@@ -287,8 +287,12 @@ impl StrategyPort for PerpetualStrategy<'_> {
         };
         let basis = close
             .as_ref()
-            .zip(self.tick.as_ref())
-            .map(|(close, tick)| onlyalpha_strategy::limits::LimitBasis { close, tick });
+            .zip(self.rules.as_ref())
+            .map(|(close, rules)| onlyalpha_strategy::limits::LimitBasis {
+                close,
+                tick: rules.price_tick(),
+                rules: Some(rules),
+            });
         let decision = self
             .callback
             .on_bar_with_limits(time, instrument, &factors, account, &orders, basis)?;
@@ -454,21 +458,18 @@ impl OnlyAlphaRuntime {
             request.configuration,
             factors,
             PerpetualStrategy {
-                tick: if definition.params().contains_key("buy_offset_bps")
+                rules: if definition.params().contains_key("buy_offset_bps")
+                    || definition.params().values().any(|p| p.dynamic_size())
                     || boundary(onlyalpha_strategy::management::Management::parse(
                         definition.params(),
                     ))?
                     .needs_price()
                 {
-                    Some(
-                        super::boundary(
-                            onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
-                                &terms["limit_rules"],
-                            ),
-                        )?
-                        .price_tick()
-                        .clone(),
-                    )
+                    Some(super::boundary(
+                        onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
+                            &terms["limit_rules"],
+                        ),
+                    )?)
                 } else {
                     None
                 },

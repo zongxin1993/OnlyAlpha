@@ -370,7 +370,12 @@ fn payload(v: Value, hold: Option<MemoryReservation>) -> ResultBody {
         MAX_INPUT
     };
     Ok(Payload(
-        encode_record(&v, limit).map_err(|_| Fault::INTEGRITY)?,
+        encode_record(&v, limit).map_err(|e| match e {
+            onlyalpha_json::JsonError::ResourceLimit if hold.is_some() => {
+                Fault(503, "BUDGET_EXCEEDED")
+            }
+            _ => Fault::INTEGRITY,
+        })?,
         hold,
     ))
 }

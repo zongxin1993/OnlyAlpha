@@ -165,7 +165,9 @@ pub(super) fn trade_fields(
     (count != 1 || managed == 0)
         && onlyalpha_strategy::management::Management::parse(params).is_ok()
         && params.len() == count + managed
-        && matches!(params.get(quantity),Some(StrategyParameter::Decimal(q)) if !q.is_zero()&&!q.is_negative())
+        && params
+            .get(quantity)
+            .is_some_and(|q| q.valid_size() && (count != 1 || !q.dynamic_size()))
         && (count == 1 || onlyalpha_strategy::limits::CloseOffsets::from_params(params).is_ok())
 }
 
@@ -1230,6 +1232,89 @@ mod tests {
         let (metadata, _) = crate::worker::minute::retained(&submitted).unwrap();
         let stats = crate::publication::minute_roundtrip(submitted, &metadata, result);
         assert_eq!(stats["closed_cycles"], "54");
+    }
+
+    #[test]
+    fn dynamic_spot_mean_holds_pending_size_and_replays_non_fills() {
+        use crate::worker::minute::{calculation, pages};
+        let (original, dataset) = mean_window(132, "60000", "59000");
+        for name in ["buy_limit", "sell_limit"] {
+            let mut invalid = original["definition"].clone();
+            invalid["params"]["target_quantity"] = json!({"notional":"200"});
+            invalid["params"][name] = json!({"decimal":"100001"});
+            assert_eq!(
+                calculation::run_model(
+                    MINUTE_SPOT_PROFILE,
+                    &dataset["source_rules"],
+                    &invalid,
+                    Some(&json!("2500.25")),
+                    original["start_ns"].as_i64().unwrap(),
+                    original["end_ns"].as_i64().unwrap()
+                )
+                .unwrap_err(),
+                "MINUTE_LIMIT"
+            );
+        }
+        for (amount, expected) in [
+            ("200", "买单在途"),
+            ("1", "SPOT_LIMIT_RULES"),
+            ("0.1", "size-below-step"),
+            ("9999999999999999999999999999", "size-out-of-range"),
+            ("6000", "EXECUTION_RISK_DENIED"),
+        ] {
+            let mut request = original.clone();
+            let params = request["definition"]["params"].as_object_mut().unwrap();
+            params.insert("target_quantity".into(), json!({"notional":amount}));
+            if amount == "200" {
+                params.remove("buy_limit");
+                params.remove("sell_limit");
+                params.insert("buy_offset_bps".into(), json!({"integer":-5000}));
+                params.insert("sell_offset_bps".into(), json!({"integer":0}));
+            }
+            request["model"] = calculation::run_model(
+                MINUTE_SPOT_PROFILE,
+                &dataset["source_rules"],
+                &request["definition"],
+                Some(&json!("2500.25")),
+                request["start_ns"].as_i64().unwrap(),
+                request["end_ns"].as_i64().unwrap(),
+            )
+            .unwrap();
+            let result = calculation::compute_in_segments(&request, 20).unwrap();
+            calculation::validate_result(&request, &result).unwrap();
+            let rows = pages::rows(
+                result["causal_evidence"]["observations"]
+                    .as_array()
+                    .unwrap(),
+                132,
+                None,
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+            let initial = &rows[19];
+            match amount {
+                "200" => {
+                    assert_eq!(initial["intent"]["side"], "BUY");
+                    assert!(rows[20..].iter().all(|r| r["intent"].is_null()
+                        && r["open_orders"].as_array().unwrap().len() == 1));
+                    assert!(
+                        rows[20..].iter().any(|r| r["close"] != initial["close"]
+                            && r["decision"]["reason"] == expected)
+                    );
+                    assert_eq!(
+                        rows[20]["decision"]["blocked"],
+                        "CALLBACK_OPEN_ORDER_CONFLICT"
+                    );
+                }
+                "0.1" | "9999999999999999999999999999" => {
+                    assert_eq!(initial["decision"]["reason"], expected);
+                    assert!(initial["intent"].is_null());
+                }
+                _ => assert_eq!(initial["decision"]["blocked"], expected),
+            }
+            assert_eq!(result["economic_result"]["execution"]["trade_count"], 0);
+        }
     }
 
     #[test]

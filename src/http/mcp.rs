@@ -81,8 +81,8 @@ impl Contract {
                 json!({"type":"object","properties":properties,"required":keys,"additionalProperties":false})
             }
         };
-        // SaveStrategyDraft 展开至条件组的操作数 oneOf 叶节点共 25 层。
-        inline(&mut schema, schemas, 25)?;
+        // SaveStrategyDraft 的两层条件组展开到操作数 oneOf 的 type 叶共 32 层。
+        inline(&mut schema, schemas, 32)?;
         // MCP 工具入参需要根对象类型。带标签的枚举仍逐个分支限制字段。
         if schema.get("oneOf").is_some() {
             schema["type"] = json!("object");
@@ -176,7 +176,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         (strategy_from_research::CONTRACT, "从本人已发布的研究生成单因子、双均线、独立开平或条件策略的可编辑计划。只读，不保存或发布。"),
         (strategy_revision_history::CONTRACT, "按策略 ID 沿发布父链从新到旧列出版本、定义和可编辑状态。"),
         (copy_strategy_revision::CONTRACT, "从本人指定发布版本复制编辑计划，重新预检后另行保存。"),
-        (compare_strategy_revisions::CONTRACT, "比较本人同一策略的两个指定版本，核对目标、参数、因子和组合。"),
+        (compare_strategy_revisions::CONTRACT, "比较本人同一策略的两个指定版本，核对目标、参数、因子和组合，逐项列出条件路径和开仓规模变化。"),
         (observe_strategy_draft::CONTRACT, "按策略 ID 和原保存命令核对当前状态及冻结参数，不交付内部草稿或源码。"),
         (publish_strategy_revision::CONTRACT, "按原保存命令与草稿指纹发布不可变的回测策略修订，不启动交易。"),
         (observe_strategy_revision::CONTRACT, "使用原发布请求查回结果，结果未知时不得改用新命令重发。"),
@@ -280,7 +280,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_signals::CONTRACT,
-            "按回测发布查看逐柱信号、条件明细、限价、数量、等待时间和未成交原因。可按开平方向、成交状态、退出原因和冷却筛选，全窗口汇总不随筛选变化。",
+            "逐柱查看条件确认、仓位成本、退出线、冷却余量、目标金额、限价、数量、等待时间和未成交原因。可按开平方向、成交状态、退出原因和冷却筛选，全窗口汇总不随筛选变化。",
         ),
         (
             backtest_curve::CONTRACT,
@@ -288,7 +288,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             compare_backtests::CONTRACT,
-            "比较两份固定回测发布的输入、策略参数和因子绑定。输入相同时提供首个不同信号的两侧决策、各项首次差异时间和右侧减左侧的结果差额。",
+            "比较固定发布的条件路径、开仓规模和因子绑定。相同输入提供首次条件、信号、持仓及闭仓差异和右侧减左侧的结果差额。",
         ),
         (
             backtest_history::CONTRACT,
@@ -296,7 +296,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_analysis::CONTRACT,
-            "分析固定回测发布的闭仓周期、胜率、盈亏与未平仓头寸。首次 cursor 传 null，后续传原 next_cursor。",
+            "分析闭仓周期、胜率、盈亏与未平仓头寸。分钟回测逐轮关联信号、成交、浮动盈亏与资金费。首次 cursor 传 null，后续传原 next_cursor。",
         ),
         (
             backtest_comparison::CONTRACT,
@@ -304,7 +304,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_positions::CONTRACT,
-            "按固定回测发布分页读取每笔成交前后的持仓、变动量与所属周期。首次 cursor 传 null。",
+            "分页读取每笔成交前后的持仓、变动量、所属周期及分钟回测的来源信号。首次 cursor 传 null。",
         ),
         (
             backtest_daily::CONTRACT,

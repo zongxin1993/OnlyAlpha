@@ -19,7 +19,7 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         "quantity"
     };
     let mut parameters = json!({"buy_limit":"decimal","sell_limit":"decimal"});
-    parameters[quantity] = json!("decimal");
+    parameters[quantity] = json!("size");
     if matches!(entry, SPOT_MINUTE_ENTRY | USDM_MINUTE_ENTRY) {
         parameters["open_at_ns"] = json!("integer");
         parameters["close_at_ns"] = json!("integer");
@@ -143,8 +143,17 @@ fn parse_trade_parameters(
     }
     let mut params = BTreeMap::new();
     for (name, kind) in &required {
-        let tag = text(kind)?;
+        let mut tag = text(kind)?;
         let value = values.get(name).ok_or(Error::Invalid)?;
+        if tag == "size" {
+            tag = "decimal";
+            if value.get("notional").is_some() {
+                tag = "notional"
+            }
+            if value.get("equity_bps").is_some() {
+                tag = "equity_bps"
+            }
+        }
         if tag == "conditions" {
             let rules = onlyalpha_strategy::conditions::Conditions::from_record(value)
                 .map_err(|_| Error::Invalid)?;
@@ -156,7 +165,13 @@ fn parse_trade_parameters(
         if raw.len() > 64 {
             return Err(Error::Invalid);
         }
-        let parameter = if tag == "integer" {
+        let parameter = if tag == "equity_bps" {
+            let bps = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
+            if bps.to_string() != raw || !(1..=10000).contains(&bps) {
+                return Err(Error::Invalid);
+            }
+            StrategyParameter::EquityBps(bps)
+        } else if tag == "integer" {
             let n = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
             if n.to_string() != raw
                 || (if matches!(
@@ -185,7 +200,11 @@ fn parse_trade_parameters(
             {
                 return Err(Error::Invalid);
             }
-            StrategyParameter::Decimal(v)
+            if tag == "notional" {
+                StrategyParameter::Notional(v)
+            } else {
+                StrategyParameter::Decimal(v)
+            }
         };
         params.insert(name.to_owned(), parameter);
     }
@@ -214,6 +233,10 @@ pub(in crate::admission) fn public_parameters(definition: &StrategyDefinition) -
     for (name, value) in definition.params() {
         parameters[name] = match value {
             StrategyParameter::Conditions(c) => c.to_record(),
+            StrategyParameter::Notional(n) => {
+                json!({"notional":canonical_decimal(n).ok_or(Error::Corrupt)?})
+            }
+            StrategyParameter::EquityBps(n) => json!({"equity_bps":n.to_string()}),
             StrategyParameter::Integer(n) => json!({"integer":n.to_string()}),
             StrategyParameter::Decimal(n) => {
                 json!({"decimal":canonical_decimal(n).ok_or(Error::Corrupt)?})
@@ -736,6 +759,36 @@ pub(super) mod tests {
                 assemble(&plan, descriptor(entry), &plan["factors"], None, &sources).unwrap();
             let restored = editor::editable(&callback).unwrap();
             assert_eq!(restored["strategy_parameters"], plan["strategy_parameters"]);
+            for size in [json!({"notional":"200"}), json!({"equity_bps":"2000"})] {
+                let mut scaled = plan.clone();
+                scaled["strategy_parameters"][qty] = size.clone();
+                let version = assemble(
+                    &scaled,
+                    descriptor(entry),
+                    &scaled["factors"],
+                    None,
+                    &sources,
+                )
+                .unwrap();
+                assert_eq!(
+                    editor::editable(&version).unwrap()["strategy_parameters"][qty],
+                    size
+                );
+                assert_ne!(callback["definition"], version["definition"]);
+            }
+            for size in [
+                json!({"notional":"0"}),
+                json!({"notional":"-2"}),
+                json!({"equity_bps":"0"}),
+                json!({"equity_bps":"10001"}),
+                json!({"equity_bps":"01"}),
+                json!({"notional":"1","equity_bps":"1"}),
+                json!({"decimal":"1","notional":"1"}),
+            ] {
+                let mut bad = plan.clone();
+                bad["strategy_parameters"][qty] = size;
+                assert!(validate_strategy_plan(&bad).is_err());
+            }
             let mut changed = plan.clone();
             changed["strategy_parameters"]["conditions"]["exit"]["items"][0]["op"] = json!("LT");
             let other = assemble(

@@ -497,6 +497,24 @@ async fn negotiates_and_filters_the_actual_catalog() {
     assert_eq!(tools.len(), 12);
     for (_, op, wire, record, reply) in super::tests::author_examples() {
         let tool = tools.iter().find(|t| t.name == op).unwrap();
+        if op == "save_strategy_draft" {
+            let size = &tool.input_schema["properties"]["plan"]["properties"]["strategy_parameters"]
+                ["additionalProperties"]["oneOf"];
+            assert_eq!(size[1]["required"], json!(["notional"]));
+            assert_eq!(size[2]["required"], json!(["equity_bps"]));
+            let groups = &size[3]["properties"];
+            for key in ["entry", "exit"] {
+                assert_eq!(groups[key]["required"].as_array().unwrap().len(), 2);
+                let child = &groups[key]["properties"]["items"]["items"]["oneOf"][1];
+                let left = &child["properties"]["items"]["items"]["properties"]["left"];
+                assert_eq!(left["oneOf"][0]["properties"]["factor"]["type"], "string");
+            }
+            assert!(
+                groups["exit"]["properties"]
+                    .get("rearm_after_close")
+                    .is_none()
+            );
+        }
         let readonly = !matches!(op, "save_strategy_draft" | "publish_strategy_revision");
         assert_eq!(
             tool.annotations.as_ref().unwrap().read_only_hint,

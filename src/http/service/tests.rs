@@ -439,7 +439,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     signals["summary"] = json!({"bar_count":"1440","trigger_count":"0","no_order_count":"1440",
         "open_count":"0","close_count":"0","order_count":"0","filled_count":"0","expired_count":"0",
         "fill_rate":null,"expiry_rate":null,"unfilled_reasons":{}});
-    signals["items"] = json!([{"conditions":null,"lifecycle":null,"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
+    signals["items"] = json!([{"conditions":null,"management":null,"lifecycle":null,"order_quantity":null,"limit_price":null,"wait_ns":null,"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
         "target_quantity":null,"action":null,"reason":"预热","order_id":null,"order_status":null,"unfilled_reason":"NO_ORDER","trades":[]}]);
     let mut curve = page;
     curve["total"] = json!("1440");
@@ -449,7 +449,8 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "execution_prefix":"2","nav":"1000.00000000","high_water_mark":"1000.00000000","drawdown":null}]);
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
-        "first_divergence":{"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "configuration_changes":{"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},
+        "first_divergence":{"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
@@ -485,7 +486,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
         "next_cursor":cursor,"items":[{"timestamp_ns":point["timestamp_ns"],"points":[point,null]}]});
     let paged = json!({"run_id":ID,"publication_fingerprint":pin,"limit":1,"cursor":null});
     let positions = json!({"offset":"0","total":"1","next_cursor":null,"statistics":statistics,
-        "items":[{"trade":trades["items"][0],"before_quantity":"0","after_quantity":"0.00300",
+        "items":[{"trade":trades["items"][0],"source_signal":null,"before_quantity":"0","after_quantity":"0.00300",
             "change":"0.003","cycle":"1"}]});
     let period = json!({"start_ns":statistics["start_ns"],"end_ns":statistics["end_ns"],
         "bar_count":statistics["bar_count"],"partial_day":false,"initial_equity":statistics["initial_equity"],
@@ -908,6 +909,18 @@ pub(super) async fn reply_once(
 }
 
 fn check_report_responses() {
+    use crate::admission::application::report_response;
+    let changes =
+        json!({"path":"conditions.entry.items[1234].left.previous","left":"a","right":null});
+    let page = json!({"configuration_changes":{"conditions":vec![changes;16000]}});
+    let too_small = crate::memory::MemoryManager::new(MAX_INPUT).unwrap();
+    assert!(
+        matches!(report_response(&too_small,"compare_strategy_revisions",page.clone()),Err(v) if v["code"]=="BUDGET_EXCEEDED")
+    );
+    let manager = publication::report_manager();
+    let (value, hold) = report_response(&manager, "compare_strategy_revisions", page).unwrap();
+    let Payload(bytes, _hold) = payload(value, hold).unwrap();
+    assert!(bytes.len() > MAX_INPUT);
     let [
         (_, _, save, revision),
         (_, _, observe, _),
@@ -1100,7 +1113,7 @@ fn check_report_responses() {
     assert!(history::<BacktestHistory>(original).is_err());
     assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
     analysis["open_position"] = Value::Null;
-    analysis["items"] = json!([{"cycle":"1","opened_ns":"100","closed_ns":"200","holding_ns":"100",
+    analysis["items"] = json!([{"attribution":null,"cycle":"1","opened_ns":"100","closed_ns":"200","holding_ns":"100",
         "quantity":"0.001","gross_pnl":"1","fees":"0.002","net_pnl":"0.998","fill_count":"2"}]);
     assert!(decode::<BacktestAnalysis>(&analysis).is_ok());
     analysis["items"][0]["holding_ns"] = json!(100);
@@ -1314,7 +1327,7 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let mut target_inner = target.clone();
     target_inner["market"] = json!("SPOT");
     let requirements = json!({"entry_point":"moving_average_strategy","requires_saved_blend":false,
-        "factor_aliases":["fast","slow"],"relative_limit_parameters":{"buy_offset_bps":"integer","sell_offset_bps":"integer"},"required_parameters":{"target_quantity":"decimal","buy_limit":"decimal","sell_limit":"decimal"}});
+        "factor_aliases":["fast","slow"],"relative_limit_parameters":{"buy_offset_bps":"integer","sell_offset_bps":"integer"},"required_parameters":{"target_quantity":"size","buy_limit":"decimal","sell_limit":"decimal"}});
     let source = |period: &str| json!({"factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,"parameters":{"period":{"integer":period}}});
     let parameters = json!({"target_quantity":{"decimal":"0.003"},"buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59600"}});
     let plan = json!({"target":target,"strategy_parameters":parameters,"factors":{"fast":source("5"),"slow":source("20")},"blend":null});
@@ -1343,7 +1356,7 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
     let current = json!({"strategy_id":id});
     let copy = json!({"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64)});
     let pair = json!({"strategy_id":id,"left_revision_fingerprint":"b".repeat(64),"right_revision_fingerprint":"c".repeat(64)});
-    let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"changed_factors":[],"changed_parameters":[]});
+    let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"configuration_changes":{"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},"changed_factors":[],"changed_parameters":[]});
     let edit = json!({"plan":plan,"status":status});
     let directory = json!({"items":[status],"next_cursor":null});
     let refs = json!([{"alias":"fast","run_id":ID,"publication_fingerprint":"a".repeat(64)},{"alias":"slow","run_id":PREP,"publication_fingerprint":"b".repeat(64)}]);

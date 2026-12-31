@@ -12,6 +12,8 @@ use onlyalpha_domain::{
 };
 use onlyalpha_json::{Value, json, record_fields};
 use std::collections::BTreeSet;
+#[path = "attribution.rs"]
+mod attribution;
 
 pub(super) fn decimal(value: &Value) -> Result<Decimal> {
     Ok(spot::decimal(value)?.as_big_decimal().normalized())
@@ -160,12 +162,18 @@ struct Cycles {
     fees: Decimal,
 }
 
+struct PositionPage<'a> {
+    range: std::ops::Range<usize>,
+    items: &'a mut Vec<Value>,
+    summarize: bool,
+}
+
 impl Cycles {
     fn collect(
         sample: &Sample,
         rows: &[Value],
         spot_minute: bool,
-        mut positions: Option<(std::ops::Range<usize>, &mut Vec<Value>)>,
+        mut positions: Option<PositionPage<'_>>,
     ) -> Result<Self> {
         let settings = &sample.settings;
         let currency = settings.scope.currency.code();
@@ -195,14 +203,25 @@ impl Cycles {
             let position = out.active.get_or_insert_with(|| Open::new(key));
             let before = position.remaining.clone();
             position.fill(row, fee)?;
-            if let Some((range, items)) = &mut positions
+            if let Some(PositionPage {
+                range,
+                items,
+                summarize,
+            }) = &mut positions
                 && range.contains(&index)
             {
                 let after = &position.remaining;
                 items.push(json!({"trade":row, "cycle":(out.completed + 1).to_string(),
-                    "before_quantity":before.normalized().to_plain_string(),
+                    "source_signal":null,"before_quantity":before.normalized().to_plain_string(),
                     "after_quantity":after.normalized().to_plain_string(),
                     "change":(after - before).normalized().to_plain_string()}));
+                if *summarize && after.is_zero() {
+                    items.last_mut().ok_or(Error::Integrity)?["closed"] = json!({
+                        "opened_ns":position.opened.unix_nanos.to_string(),"closed_ns":row["applied_ns"],
+                        "quantity":position.quantity.normalized().to_plain_string(),"fees":amount(&position.fees),
+                        "net_pnl":amount(&(&position.gross-&position.fees)),"fill_count":position.fills.to_string()
+                    });
+                }
             }
             if position.remaining.is_zero() {
                 let closed = out.active.take().ok_or(Error::Integrity)?;
@@ -309,7 +328,7 @@ impl Cycles {
             items.push(json!({
                 "cycle":sample.cycle.cycle_id, "opened_ns":sample.cycle.opened.unix_nanos.to_string(),
                 "closed_ns":sample.cycle.closed.unix_nanos.to_string(), "holding_ns":period.elapsed_nanos.to_string(),
-                "quantity":quantity.normalized().to_plain_string(), "fill_count":fills.to_string(),
+                "quantity":quantity.normalized().to_plain_string(), "fill_count":fills.to_string(),"attribution":null,
                 "gross_pnl":amount(gross), "fees":amount(fees), "net_pnl":amount(&(gross-fees)),
             }));
         }
@@ -332,6 +351,7 @@ impl Cycles {
 }
 
 pub(super) fn analyze(
+    budget: crate::memory::MemoryReservation,
     members: &[Member],
     stats: &Value,
     offset: usize,
@@ -339,7 +359,21 @@ pub(super) fn analyze(
 ) -> Result<Value> {
     let sample = Sample::read(members, stats)?;
     let cycles = verified_cycles(&sample, members, stats, None)?;
-    cycles.report(&sample.settings, offset, limit)
+    let mut report = cycles.report(&sample.settings, offset, limit)?;
+    attribution::cycles(budget, members, stats, &mut report)?;
+    Ok(report)
+}
+
+pub(super) fn position_report(
+    budget: crate::memory::MemoryReservation,
+    members: &[Member],
+    stats: &Value,
+    offset: usize,
+    limit: usize,
+) -> Result<Value> {
+    let mut report = positions(members, stats, offset, limit, false)?;
+    attribution::positions(budget, members, stats, &mut report)?;
+    Ok(report)
 }
 
 pub(super) fn positions(
@@ -347,6 +381,7 @@ pub(super) fn positions(
     stats: &Value,
     offset: usize,
     limit: usize,
+    summarize: bool,
 ) -> Result<Value> {
     let sample = Sample::read(members, stats)?;
     let mut items = Vec::new();
@@ -354,7 +389,11 @@ pub(super) fn positions(
         &sample,
         members,
         stats,
-        Some((offset..offset.saturating_add(limit), &mut items)),
+        Some(PositionPage {
+            range: offset..offset.saturating_add(limit),
+            items: &mut items,
+            summarize,
+        }),
     )?;
     Ok(json!({"items":items,"total":stats["trade_count"]}))
 }
@@ -363,7 +402,7 @@ fn verified_cycles(
     sample: &Sample,
     members: &[Member],
     stats: &Value,
-    positions: Option<(std::ops::Range<usize>, &mut Vec<Value>)>,
+    positions: Option<PositionPage<'_>>,
 ) -> Result<Cycles> {
     let count = text(&stats["trade_count"])?
         .parse()
@@ -443,7 +482,16 @@ mod tests {
             "0.00000001",
             json!({"cycle":2,"quantity":"0","status":"CLOSED","realized_exact":"0"}),
         );
-        assert_eq!(analyze(&members, &stats, 0, 1), Err(Error::BudgetExceeded));
+        assert_eq!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            ),
+            Err(Error::BudgetExceeded)
+        );
     }
 
     #[test]
@@ -459,7 +507,14 @@ mod tests {
         let mut result = parse(&members[0].content).unwrap();
         result["scope"]["currency"]["precision"] = json!(6);
         members[0].content = compact_text(&result);
-        let report = analyze(&members, &stats, 0, 1).unwrap();
+        let report = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(report["net_pnl"], "0.99999700");
         assert_eq!(report["items"][0]["fees"], "0.00000300");
         for profile in [
@@ -475,7 +530,16 @@ mod tests {
         stats.as_object_mut().unwrap().remove("profile");
         result["scope"]["currency"]["precision"] = json!(19);
         members[0].content = compact_text(&result);
-        assert_eq!(analyze(&members, &stats, 0, 1), Err(Error::Integrity));
+        assert_eq!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            ),
+            Err(Error::Integrity)
+        );
     }
 
     #[test]
@@ -491,10 +555,10 @@ mod tests {
             "0",
             json!({"cycle":2,"quantity":"0.2","status":"OPEN"}),
         );
-        let first = positions(&members, &stats, 0, 2).unwrap();
+        let first = positions(&members, &stats, 0, 2, false).unwrap();
         assert_eq!(first["total"], "5");
         assert_eq!(first["items"][1]["after_quantity"], "1.25");
-        let next = positions(&members, &stats, 2, 2).unwrap();
+        let next = positions(&members, &stats, 2, 2, false).unwrap();
         let sell = &next["items"][0];
         assert_eq!(sell["before_quantity"], "1.25");
         assert_eq!(sell["after_quantity"], "0.5");
@@ -502,12 +566,12 @@ mod tests {
         assert_eq!(sell["trade"]["trade_id"], "trade-2");
         assert_eq!(next["items"][1]["cycle"], "1");
         assert_eq!(next["items"][1]["after_quantity"], "0");
-        let last = positions(&members, &stats, 4, 2).unwrap();
+        let last = positions(&members, &stats, 4, 2, false).unwrap();
         assert_eq!(last["items"][0]["cycle"], "2");
         assert_eq!(last["items"][0]["change"], "0.2");
         let (empty, stats) = fixture(&[], "0", Value::Null);
         assert_eq!(
-            positions(&empty, &stats, 0, 2).unwrap(),
+            positions(&empty, &stats, 0, 2, false).unwrap(),
             json!({"items":[],"total":"0"})
         );
     }
@@ -529,13 +593,27 @@ mod tests {
             "0.80000001",
             json!({"cycle":4,"quantity":"1","status":"OPEN"}),
         );
-        let first = analyze(&members, &stats, 0, 1).unwrap();
+        let first = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(
             first["items"],
-            json!([{"cycle":"1","opened_ns":"1","closed_ns":"4","holding_ns":"3",
+            json!([{"attribution":null,"cycle":"1","opened_ns":"1","closed_ns":"4","holding_ns":"3",
             "quantity":"3","fill_count":"4","gross_pnl":"6.00000000","fees":"0.40000000","net_pnl":"5.60000000"}])
         );
-        let mut rest = analyze(&members, &stats, 1, 2).unwrap();
+        let mut rest = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            1,
+            2,
+        )
+        .unwrap();
         assert_eq!(rest["items"][0]["net_pnl"], "-1.00000000");
         assert_eq!(rest["items"][1]["net_pnl"], "0.00000000");
         rest["items"] = first["items"].clone();
@@ -555,13 +633,29 @@ mod tests {
             first["open_position"],
             json!({"opened_ns":"9","quantity":"1","fees":"0.00000001"})
         );
-        assert_eq!(analyze(&members, &stats, 3, 1), Err(Error::Mismatch));
+        assert_eq!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                3,
+                1
+            ),
+            Err(Error::Mismatch)
+        );
     }
 
     #[test]
     fn empty_history_and_zero_duration_ties_have_distinct_statistics() {
         let (mut members, stats) = fixture(&[], "0", Value::Null);
-        let empty = analyze(&members, &stats, 0, 1).unwrap();
+        let empty = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(empty["closed_count"], "0");
         assert_eq!(empty["items"], json!([]));
         for key in [
@@ -576,7 +670,16 @@ mod tests {
         let mut incomplete = parse(&members[0].content).unwrap();
         incomplete.as_object_mut().unwrap().remove("trades");
         members[0].content = compact_text(&incomplete);
-        assert_eq!(analyze(&members, &stats, 0, 1), Err(Error::MissingEvidence));
+        assert_eq!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            ),
+            Err(Error::MissingEvidence)
+        );
         let (members, stats) = fixture(
             &[
                 (10, "BUY", "0.001", "10", "0"),
@@ -585,7 +688,14 @@ mod tests {
             "0",
             json!({"cycle":1,"quantity":"0","status":"CLOSED","realized_exact":"0"}),
         );
-        let tied = analyze(&members, &stats, 0, 1).unwrap();
+        let tied = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(tied["items"][0]["holding_ns"], "0");
         assert_eq!(tied["break_even"], "1");
         assert_eq!(tied["win_rate"], "0");
@@ -604,11 +714,27 @@ mod tests {
             "0.00000001",
             json!({"cycle":1,"quantity":"0","status":"CLOSED","realized_exact":"0.000000001"}),
         );
-        let actual = analyze(&members, &stats, 0, 1).unwrap();
+        let actual = analyze(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(actual["net_pnl"], "-0.000000009");
         assert_eq!(actual["losing"], "1");
         stats["fees"]["USDT"] = json!("0");
-        assert!(analyze(&members, &stats, 0, 1).is_err());
+        assert!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            )
+            .is_err()
+        );
         stats["fees"]["USDT"] = json!("0.00000001");
         let sample = Sample::read(&members, &stats).unwrap();
         let fills = pages::rows(&members, &stats, true, 0..2).unwrap();
@@ -631,8 +757,26 @@ mod tests {
         let mut result = parse(&members[0].content).unwrap();
         result["final_allocations"][0]["snapshot"]["cycle"] = json!(2);
         members[0].content = compact_text(&result);
-        assert!(analyze(&members, &stats, 0, 1).is_err());
+        assert!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            )
+            .is_err()
+        );
         members.pop();
-        assert_eq!(analyze(&members, &stats, 0, 1), Err(Error::MissingEvidence));
+        assert_eq!(
+            analyze(
+                crate::publication::test_projection(),
+                &members,
+                &stats,
+                0,
+                1
+            ),
+            Err(Error::MissingEvidence)
+        );
     }
 }

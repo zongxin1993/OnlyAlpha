@@ -27,6 +27,73 @@ use crate::{
     },
 };
 
+// 两个入口都接收策略公开表示。按条款路径比较，保留有序子组的索引和显式缺失。
+pub(super) fn configuration_changes(left: &Value, right: &Value) -> Value {
+    fn leaves(path: String, v: &Value, out: &mut BTreeMap<String, String>) {
+        match v {
+            Value::Object(fields) => {
+                for (key, child) in fields {
+                    leaves(format!("{path}.{key}"), child, out);
+                }
+            }
+            Value::Array(items) => {
+                for (i, child) in items.iter().enumerate() {
+                    leaves(format!("{path}[{i}]"), child, out);
+                }
+            }
+            Value::Null => {}
+            _ => {
+                out.insert(
+                    path,
+                    v.as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| onlyalpha_json::compact_text(v)),
+                );
+            }
+        }
+    }
+    let flatten = |params: &Value| {
+        let mut result = BTreeMap::new();
+        leaves("conditions".into(), &params["conditions"], &mut result);
+        result
+    };
+    let (a, b) = (flatten(left), flatten(right));
+    let mut conditions = Vec::new();
+    for path in a
+        .keys()
+        .chain(b.keys())
+        .collect::<std::collections::BTreeSet<_>>()
+    {
+        if a.get(path) != b.get(path) {
+            conditions.push(json!({"path":path,"left":a.get(path),"right":b.get(path)}));
+        }
+    }
+    let size = |p: &Value| {
+        p.get("target_quantity")
+            .or_else(|| p.get("quantity"))
+            .cloned()
+    };
+    let (x, y) = (size(left), size(right));
+    json!({"conditions":conditions,"size_changed":x!=y,"left_size":x,"right_size":y})
+}
+
+#[cfg(test)]
+#[test]
+fn diff_keeps_nested_clause_paths_and_sizing_units() {
+    let a = json!({"target_quantity":{"decimal":"1"},"conditions":{"entry":{"items":[{"items":[{"op":"GT"}]}]}}});
+    let b = json!({"quantity":{"notional":"1"},"conditions":{"entry":{"items":[{"items":[{"op":"GE"}]}],"confirm_bars":2}}});
+    let result = configuration_changes(&a, &b);
+    assert_eq!(
+        result["conditions"],
+        json!([
+            {"path":"conditions.entry.confirm_bars","left":null,"right":"2"},
+            {"path":"conditions.entry.items[0].items[0].op","left":"GT","right":"GE"}
+        ])
+    );
+    assert_eq!(result["size_changed"], true);
+    assert_eq!(result["right_size"]["notional"], "1");
+}
+
 pub(super) mod editor;
 mod history;
 mod product;

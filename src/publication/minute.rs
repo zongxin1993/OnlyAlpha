@@ -124,17 +124,171 @@ pub(crate) fn check_signal_page(
             compact_text(&payload[key])
         },
     });
-    let rows = signals::rows(&members, &stats, 0..count).unwrap();
+    let rows = signals::rows(&members, &stats, 0..count, signals::Projection::Detail).unwrap();
     assert_eq!(rows.len(), count);
     let cut = count - 1440;
-    let preview = signals::rows(&members, &stats, cut - 1..cut + 1).unwrap();
+    let preview = signals::rows(
+        &members,
+        &stats,
+        cut - 1..cut + 1,
+        signals::Projection::Detail,
+    )
+    .unwrap();
     assert_eq!(preview, rows[cut - 1..cut + 1]);
+    let joint = signals::rows(
+        &members,
+        &stats,
+        cut - 1..cut + 1,
+        signals::Projection::Joint,
+    )
+    .unwrap();
+    assert_eq!(joint.len(), preview.len());
+    for (row, mut detailed) in joint.iter().zip(preview) {
+        detailed["conditions"] = Value::Null;
+        detailed["management"] = Value::Null;
+        detailed["lifecycle"] = Value::Null;
+        assert_eq!(row, &detailed);
+    }
     let fills = rows
         .iter()
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["definition"]["params"]["cooldown_bars"]["integer"] == 4300 {
+    if input["definition"]["params"]["cooldown_bars"]["integer"] == 2160 {
+        assert_eq!(fills, 4);
+        let executed = rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r["order_status"] == "FILLED")
+            .collect::<Vec<_>>();
+        let first = if perpetual { "1000" } else { "2500.25" };
+        let step = if perpetual { "0.001" } else { "0.00001" };
+        let decimal = |s: &str| s.parse::<BigDecimal>().unwrap();
+        for (i, (index, r)) in executed.iter().enumerate() {
+            let trade = &r["trades"][0];
+            assert_eq!(trade["applied_ns"], rows[index + 1]["timestamp_ns"]);
+            assert_eq!(
+                amount(&trade["price"]).unwrap(),
+                amount(&r["limit_price"]).unwrap()
+            );
+            assert_eq!(r["lifecycle"]["cycle"], (1 + i / 2).to_string());
+            crate::http::assert_signal_row(r);
+            if input["definition"]["params"]["conditions"]["exit"]["items"][0]["op"]
+                == "CROSS_BELOW"
+                && i % 2 == 1
+            {
+                let clause = &r["conditions"]["exit"]["items"][0];
+                assert_eq!(clause["matched"], true);
+                let read = |field: &str| {
+                    clause[field]
+                        .as_str()
+                        .unwrap()
+                        .parse::<BigDecimal>()
+                        .unwrap()
+                };
+                assert!(
+                    read("previous_left") >= read("previous_right")
+                        && read("left_value") < read("right_value")
+                );
+            }
+            if i % 2 == 0 {
+                assert_eq!(r["conditions"]["entry"]["triggered"], true);
+                let size = &input["definition"]["params"][if perpetual {
+                    "quantity"
+                } else {
+                    "target_quantity"
+                }];
+                let equity = if i == 0 {
+                    decimal(first)
+                } else {
+                    amount(&r["management"]["equity"]).unwrap()
+                };
+                let budget = if size.get("notional").is_some() {
+                    decimal("200")
+                } else {
+                    equity * decimal("0.2")
+                };
+                let price = amount(&r["limit_price"]).unwrap();
+                let qty = amount(&trade["quantity"]).unwrap();
+                assert!(&qty * &price <= budget && (qty + decimal(step)) * price > budget);
+            } else {
+                assert!(matches!(
+                    r["reason"].as_str(),
+                    Some("condition-close" | "trailing-stop" | "stop-loss")
+                ));
+                assert_eq!(
+                    trade["quantity"],
+                    executed[i - 1].1["trades"][0]["quantity"]
+                );
+            }
+        }
+        assert!(executed[2].0 > executed[1].0 + 2160);
+        let mut verified = stats.clone();
+        verified["publication_fingerprint"] = json!(hash(&payload["economic_result"]));
+        verified["instrument_id"] = json!(if perpetual {
+            crate::integration::USDM_INSTRUMENT
+        } else {
+            "BTCUSDT.BINANCE"
+        });
+        verified["start_ns"] = json!(
+            (rows[0]["timestamp_ns"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+                - 60_000_000_000)
+                .to_string()
+        );
+        verified["end_ns"] = rows.last().unwrap()["timestamp_ns"].clone();
+        let page = analysis::analyze(test_projection(), &members, &verified, 0, 2).unwrap();
+        let changes =
+            analysis::position_report(test_projection(), &members, &verified, 1, 2).unwrap();
+        let mut funding = BigDecimal::from(0);
+        for (i, pair) in executed.as_chunks::<2>().0.iter().enumerate() {
+            let cycle = &page["items"][i];
+            let detail = &cycle["attribution"];
+            for (leg, (_, signal)) in ["entry", "exit"].iter().zip(pair) {
+                assert_eq!(detail[*leg]["signal"]["conditions"], signal["conditions"]);
+                assert_eq!(detail[*leg]["trade"], signal["trades"][0]);
+                assert_eq!(
+                    amount(&detail[*leg]["amount"]).unwrap(),
+                    amount(&signal["limit_price"]).unwrap()
+                        * amount(&signal["order_quantity"]).unwrap()
+                );
+            }
+            let flow = if perpetual {
+                amount(&detail["funding"]).unwrap()
+            } else {
+                assert!(detail["funding"].is_null());
+                BigDecimal::from(0)
+            };
+            assert_eq!(
+                amount(&detail["pnl_after_funding"]).unwrap(),
+                amount(&cycle["net_pnl"]).unwrap() + &flow
+            );
+            funding += flow;
+            assert_eq!(
+                changes["items"][i]["source_signal"]["signal_ns"],
+                executed[i + 1].1["timestamp_ns"]
+            );
+            let start = pair[0].0 + 1;
+            let end = pair[1].0;
+            let quantity = amount(&pair[0].1["trades"][0]["quantity"]).unwrap();
+            let price = amount(&pair[0].1["trades"][0]["price"]).unwrap();
+            let mut high = BigDecimal::from(0);
+            let mut low = BigDecimal::from(0);
+            for signal in &rows[start..=end] {
+                let change = (amount(&signal["management"]["close"]).unwrap() - &price) * &quantity;
+                high = high.max(change.clone());
+                low = low.min(change);
+            }
+            assert_eq!(amount(&detail["max_float_pnl"]).unwrap(), high);
+            assert_eq!(amount(&detail["min_float_pnl"]).unwrap(), low);
+        }
+        if perpetual {
+            assert_eq!(funding, amount(&stats["funding"]).unwrap());
+        }
+    } else if input["definition"]["params"]["cooldown_bars"]["integer"] == 4300 {
         let flat = if perpetual { 3 } else { 2 };
         assert_eq!(fills, 3);
         assert!(
@@ -145,7 +299,7 @@ pub(crate) fn check_signal_page(
         assert_eq!(rows[flat + 4300]["action"], "BUY");
         assert_eq!(rows[flat + 4301]["order_status"], "EXPIRED");
         assert_eq!(
-            signals::report(&members, &stats, "COOLDOWN", 0, 1).unwrap()["total"],
+            signals::report(test_projection(), &members, &stats, "COOLDOWN", 0, 1).unwrap()["total"],
             "4300"
         );
     } else if input["definition"]["params"].get("conditions").is_some() {
@@ -166,7 +320,7 @@ pub(crate) fn check_signal_page(
             crate::http::assert_signal_row(&rows[pos]);
         }
         assert_eq!(
-            signals::rows(&members, &stats, buy..buy + 1).unwrap()[0],
+            signals::rows(&members, &stats, buy..buy + 1, signals::Projection::Detail).unwrap()[0],
             rows[buy]
         );
         if input["factors"].get("donchian_upper").is_some() {
@@ -192,7 +346,8 @@ pub(crate) fn check_signal_page(
                 rows[buy - 1]["factors"]["price"]
             );
             assert_eq!(
-                signals::report(&members, &stats, "TRAILING_STOP", 0, 1).unwrap()["items"][0],
+                signals::report(test_projection(), &members, &stats, "TRAILING_STOP", 0, 1)
+                    .unwrap()["items"][0],
                 rows[sell]
             );
         } else {
@@ -240,7 +395,7 @@ pub(crate) fn check_signal_page(
         } else {
             ("STOP_LOSS", 1)
         };
-        let page = signals::report(&members, &stats, filter, 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, filter, 0, 1).unwrap();
         assert_eq!(page["items"][0], rows[idx]);
         assert_eq!(page["summary"]["filled_count"], "2");
         assert_eq!(page["total"], "1");
@@ -248,7 +403,8 @@ pub(crate) fn check_signal_page(
         .get("max_holding_bars")
         .is_some()
     {
-        let page = signals::report(&members, &stats, "MAX_HOLDING", 0, 1).unwrap();
+        let page =
+            signals::report(test_projection(), &members, &stats, "MAX_HOLDING", 0, 1).unwrap();
         assert_eq!(page["total"], "1");
         assert_eq!(page["items"][0], rows[3]);
         assert_eq!(rows[3]["lifecycle"]["cycle"], "1");
@@ -272,7 +428,7 @@ pub(crate) fn check_signal_page(
         } else {
             ("PENDING_TIMEOUT", 2)
         };
-        let page = signals::report(&members, &stats, filter, 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, filter, 0, 1).unwrap();
         assert_eq!(page["items"][0], rows[0]);
         assert_eq!(page["summary"]["expired_count"], "0");
         assert_eq!(
@@ -285,7 +441,8 @@ pub(crate) fn check_signal_page(
         input["definition"]["params"]["buy_offset_bps"]["integer"].as_i64(),
         Some(1000 | 1_087_000)
     ) {
-        let report = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let report =
+            signals::report(test_projection(), &members, &stats, "UNFILLED", 0, 1).unwrap();
         assert_eq!(report["total"], "1");
         let row = &report["items"][0];
         assert_eq!(*row, rows[if perpetual { 2874 } else { 0 }]);
@@ -300,7 +457,7 @@ pub(crate) fn check_signal_page(
         assert!(report["summary"]["fill_rate"].is_null());
         assert_eq!(fills, 0);
     } else if input["definition"]["params"]["buy_offset_bps"]["integer"] == -5000 {
-        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, "UNFILLED", 0, 1).unwrap();
         assert_eq!(page["total"], "1");
         assert_eq!(page["items"][0], rows[if perpetual { 2874 } else { 0 }]);
         assert_eq!(
@@ -311,7 +468,7 @@ pub(crate) fn check_signal_page(
         assert!(page["items"][0]["wait_ns"].is_null());
         assert_eq!(fills, 0);
     } else if input["definition"]["params"]["buy_offset_bps"]["integer"] == -9600 {
-        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, "UNFILLED", 0, 1).unwrap();
         assert_eq!(page["total"], "24");
         assert_eq!(page["items"][0], rows[105]);
         assert_eq!(
@@ -329,7 +486,7 @@ pub(crate) fn check_signal_page(
         );
         assert_eq!(fills, 0);
     } else if input["minute"]["model"]["policy"]["maximum_notional"] == "175" {
-        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, "UNFILLED", 0, 1).unwrap();
         assert_eq!(page["total"], "61");
         assert_eq!(page["items"][0], rows[5]);
         assert_eq!(
@@ -345,9 +502,9 @@ pub(crate) fn check_signal_page(
         .is_some()
     {
         assert_eq!(fills, 3);
-        let opens = signals::report(&members, &stats, "OPEN", 0, 1).unwrap();
-        let next = signals::report(&members, &stats, "OPEN", 1, 1).unwrap();
-        let closes = signals::report(&members, &stats, "CLOSE", 0, 1).unwrap();
+        let opens = signals::report(test_projection(), &members, &stats, "OPEN", 0, 1).unwrap();
+        let next = signals::report(test_projection(), &members, &stats, "OPEN", 1, 1).unwrap();
+        let closes = signals::report(test_projection(), &members, &stats, "CLOSE", 0, 1).unwrap();
         assert_eq!(opens["total"], "2");
         assert_eq!(closes["total"], "1");
         assert_eq!(opens["items"][0], rows[5]);
@@ -388,7 +545,7 @@ pub(crate) fn check_signal_page(
             assert_eq!(rows[bar - 1]["factors"][alias], "1");
             assert_eq!(rows[bar - 1]["action"], action);
         }
-        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        let page = signals::report(test_projection(), &members, &stats, "UNFILLED", 0, 1).unwrap();
         assert_eq!(page["total"], "1");
         assert_eq!(page["items"][0]["order_status"], "EXPIRED");
         assert_eq!(page["summary"]["fill_rate"], "0.75");
@@ -690,7 +847,8 @@ pub(crate) fn check_minute_report(
     for range in [0..1, 1..n] {
         let fills = pages::rows(&members, &stats, true, range.clone()).unwrap();
         assert_eq!(fills.len(), range.len());
-        let positions = analysis::positions(&members, &stats, range.start, range.len()).unwrap();
+        let positions =
+            analysis::positions(&members, &stats, range.start, range.len(), false).unwrap();
         assert_eq!(positions["total"], stats["trade_count"]);
         let changes = array(&positions["items"]).unwrap();
         assert_eq!(changes.len(), range.len());
@@ -720,7 +878,7 @@ pub(crate) fn check_minute_report(
     }
     assert!(linked.next().is_none());
     assert_eq!(fees, amount(&stats["fees"]["USDT"]).unwrap());
-    let cycles = analysis::analyze(&members, &stats, 0, 4).unwrap();
+    let cycles = analysis::analyze(test_projection(), &members, &stats, 0, 4).unwrap();
     assert_eq!(cycles["closed_count"], stats["closed_cycles"]);
     assert_eq!(cycles["losing"], cycles["closed_count"]);
     assert_eq!(cycles["win_rate"], "0");
@@ -730,12 +888,17 @@ pub(crate) fn check_minute_report(
         assert!(cycles["open_position"].is_null());
         assert_eq!(cycles["items"][0]["gross_pnl"], "-0.20000000");
         assert_eq!(cycles["net_pnl"], "-0.29030000");
+        let detail = &cycles["items"][0]["attribution"];
+        assert_eq!(detail["entry"]["amount"], "90.40000000");
+        assert_eq!(detail["funding"], "-0.00118577");
+        assert_eq!(detail["pnl_after_funding"], "-0.29148577");
+        assert_eq!(detail["return_rate"], "-0.003224400111");
         assert_eq!(
             amount(&cycles["net_pnl"]).unwrap() + amount(&stats["funding"]).unwrap(),
             amount(&stats["final_equity"]).unwrap() - amount(&stats["initial_equity"]).unwrap()
         );
     } else {
-        let last = analysis::analyze(&members, &stats, 4, 4).unwrap();
+        let last = analysis::analyze(test_projection(), &members, &stats, 4, 4).unwrap();
         assert_eq!(cycles["open_position"]["quantity"], size);
         assert_eq!(cycles["items"].as_array().unwrap().len(), 4);
         assert_eq!(last["items"].as_array().unwrap().len(), 3);

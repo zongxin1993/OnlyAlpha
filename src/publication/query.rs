@@ -219,6 +219,11 @@ pub(crate) struct BacktestRead {
 }
 
 impl BacktestRead {
+    fn projection(&self) -> Result<MemoryReservation> {
+        self.reservation
+            .reserve_workspace(0)
+            .map_err(|_| Error::BudgetExceeded)
+    }
     pub(crate) fn trace(&self, manager: &MemoryManager) -> Result<super::Trace> {
         super::Trace::read(&self.members, &self.statistics, manager)
     }
@@ -226,7 +231,13 @@ impl BacktestRead {
         (self.binding, self.statistics)
     }
     pub(crate) fn positions(&self, offset: usize, limit: usize) -> Result<Value> {
-        super::analysis::positions(&self.members, &self.statistics, offset, limit)
+        super::analysis::position_report(
+            self.projection()?,
+            &self.members,
+            &self.statistics,
+            offset,
+            limit,
+        )
     }
 
     pub(crate) fn daily(&self, offset: usize, limit: usize) -> Result<Value> {
@@ -234,15 +245,33 @@ impl BacktestRead {
     }
 
     pub(crate) fn signal_report(&self, filter: &str, offset: usize, limit: usize) -> Result<Value> {
-        super::signals::report(&self.members, &self.statistics, filter, offset, limit)
+        super::signals::report(
+            self.projection()?,
+            &self.members,
+            &self.statistics,
+            filter,
+            offset,
+            limit,
+        )
     }
 
     pub(crate) fn signals(&self, range: std::ops::Range<usize>) -> Result<Vec<Value>> {
-        super::signals::rows(&self.members, &self.statistics, range)
+        super::signals::rows(
+            &self.members,
+            &self.statistics,
+            range,
+            super::signals::Projection::Joint,
+        )
     }
 
     pub(crate) fn analysis(&self, offset: usize, limit: usize) -> Result<Value> {
-        super::analysis::analyze(&self.members, &self.statistics, offset, limit)
+        super::analysis::analyze(
+            self.projection()?,
+            &self.members,
+            &self.statistics,
+            offset,
+            limit,
+        )
     }
 
     pub(crate) fn curve_risk(&self, after: usize, limit: usize) -> Result<super::CurveRisk> {

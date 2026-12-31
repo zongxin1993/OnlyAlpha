@@ -901,6 +901,8 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
                 let optional: &[&str] = match name.as_str() {
                     "StrategyInspection" => &["blend"],
                     "BacktestSignalsQuery" => &["filter"],
+                    "ConditionGroup" => &["confirm_bars", "on_change", "rearm_after_close"],
+                    "ExitConditionGroup" => &["confirm_bars", "on_change"],
                     "StrategyRequirements" => &["optional_parameters"],
                     "Manual" => &["profile", "initial_cash"],
                     "Confirmation" => &["profile"],

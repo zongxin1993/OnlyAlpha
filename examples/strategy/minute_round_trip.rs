@@ -1,41 +1,16 @@
 //! 窗口内两次信号。策略参数来自冻结定义，价格和时间不从未来行情推断。
 
-use onlyalpha_domain::{
-    enums::{OnlyOrderSide, OnlyTimeInForce},
-    numeric::OnlyDecimal,
-    strategy::OrderIntent,
-    time::OnlyTimestamp,
-    trading::{
-        OnlyCloseScope, OnlyExecutionIntent, OnlyExposureConstraint, OnlyPositionEffect,
-        OnlyPositionMode, OnlyPositionSide,
-    },
-};
+use onlyalpha_domain::{enums::OnlyOrderSide, time::OnlyTimestamp, trading::OnlyPositionSide};
 use onlyalpha_strategy::callback::{
     InstrumentContext, InstrumentDecision, InstrumentStrategy, StrategyError, StrategyParameter,
     StrategyResult,
 };
+use onlyalpha_strategy::weighted::LongAction;
 
 pub struct SpotRoundTrip;
 pub struct UsdmDayLong;
 
-fn positive(ctx: &InstrumentContext<'_>, name: &str) -> StrategyResult<OnlyDecimal> {
-    match ctx.params.get(name) {
-        Some(StrategyParameter::Decimal(value)) if !value.is_zero() && !value.is_negative() => {
-            Ok(value.clone())
-        }
-        _ => Err(StrategyError::InvalidInput("positive decimal required")),
-    }
-}
-
-#[derive(PartialEq, Eq)]
-enum Signal {
-    Open,
-    CancelEntry,
-    Close,
-    Hold,
-}
-
-fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<Signal> {
+fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<LongAction> {
     let (Some(StrategyParameter::Integer(open)), Some(StrategyParameter::Integer(close))) =
         (ctx.params.get("open_at_ns"), ctx.params.get("close_at_ns"))
     else {
@@ -67,21 +42,26 @@ fn signal(ctx: &InstrumentContext<'_>, spot: bool) -> StrategyResult<Signal> {
         && matches!(ctx.open_orders,[order] if order.side==OnlyOrderSide::Buy)
         && ctx.factors.get("close")?.is_some()
     {
-        return Ok(Signal::CancelEntry);
+        return Ok(LongAction::CancelEntry);
     }
     if ctx.factors.get("close")?.is_none() || !ctx.open_orders.is_empty() {
-        return Ok(Signal::Hold);
+        return Ok(LongAction::Hold);
     }
     if ctx.time.as_of == &OnlyTimestamp::from_unix_nanos((*open).into()) && ctx.position.is_none() {
-        Ok(Signal::Open)
+        Ok(LongAction::Open)
     } else if ctx.time.as_of == &OnlyTimestamp::from_unix_nanos((*close).into())
         && ctx
             .position
             .is_some_and(|p| p.side() == OnlyPositionSide::Long)
     {
-        Ok(Signal::Close)
+        Ok(LongAction::Close(
+            ctx.position
+                .ok_or(StrategyError::InvalidInput("missing position"))?
+                .quantity()
+                .clone(),
+        ))
     } else {
-        Ok(Signal::Hold)
+        Ok(LongAction::Hold)
     }
 }
 
@@ -91,13 +71,7 @@ impl InstrumentStrategy for SpotRoundTrip {
     const FACTORS: &'static [&'static str] = &["close"];
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
-        let target = positive(ctx, "target_quantity")?;
-        match signal(ctx, true)? {
-            Signal::Open => InstrumentDecision::target_quantity(target, "open-spot"),
-            Signal::Close => InstrumentDecision::target_quantity("0".parse()?, "close-spot"),
-            Signal::CancelEntry => Ok(InstrumentDecision::cancel_entry()),
-            Signal::Hold => InstrumentDecision::hold("hold-spot"),
-        }
+        signal(ctx, true)?.spot_decision(ctx, ["open-spot", "close-spot", "hold-spot"])
     }
 }
 
@@ -107,40 +81,13 @@ impl InstrumentStrategy for UsdmDayLong {
     const FACTORS: &'static [&'static str] = &["close"];
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
-        let quantity = positive(ctx, "quantity")?;
-        let (side, effect, constraint, price, reason) = match signal(ctx, false)? {
-            Signal::Open => (
-                OnlyOrderSide::Buy,
-                OnlyPositionEffect::Open,
-                OnlyExposureConstraint::None,
-                ctx.limit_price(OnlyOrderSide::Buy)?,
+        signal(ctx, false)?.contract_decision(
+            ctx,
+            [
                 "open on day signal",
-            ),
-            Signal::Close => (
-                OnlyOrderSide::Sell,
-                OnlyPositionEffect::Close,
-                OnlyExposureConstraint::ReduceOnly,
-                ctx.limit_price(OnlyOrderSide::Sell)?,
                 "reduce on day signal",
-            ),
-            Signal::CancelEntry => return Ok(InstrumentDecision::cancel_entry()),
-            Signal::Hold => return InstrumentDecision::hold("hold-perpetual"),
-        };
-        let execution = OnlyExecutionIntent::new(
-            side,
-            OnlyPositionSide::Long,
-            effect,
-            OnlyCloseScope::Any,
-            constraint,
-            OnlyPositionMode::Netting,
-        )?;
-        InstrumentDecision::contract_order(OrderIntent::contract_limit(
-            ctx.instrument.clone(),
-            execution,
-            quantity,
-            price,
-            OnlyTimeInForce::Gtc,
-            reason,
-        )?)
+                "hold-perpetual",
+            ],
+        )
     }
 }

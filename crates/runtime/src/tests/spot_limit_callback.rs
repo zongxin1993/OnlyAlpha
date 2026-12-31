@@ -57,6 +57,24 @@ fn frozen_prices_must_match_spot_precision_tick_and_bounds() {
         relative.price(OnlyOrderSide::Sell, &close).unwrap(),
         price("52.05")
     );
+    let mut params = BTreeMap::from([
+        ("target_quantity".into(), StrategyParameter::EquityBps(2000)),
+        (
+            "buy_limit".into(),
+            StrategyParameter::Decimal("1".parse().unwrap()),
+        ),
+        (
+            "sell_limit".into(),
+            StrategyParameter::Decimal("100".parse().unwrap()),
+        ),
+    ]);
+    policy.check_sizing(&params).unwrap();
+    assert!(relative.check_sizing(&params).is_err());
+    params.insert(
+        "buy_limit".into(),
+        StrategyParameter::Decimal("2".parse().unwrap()),
+    );
+    assert!(policy.check_sizing(&params).is_err());
     assert_eq!(policy.record()["rules"], rules.to_record());
     let expires = OnlyTimestamp::from_datetime(rules.effective_to().unwrap());
     let quantity = OnlyQuantity::new("5".parse().unwrap(), 2).unwrap();

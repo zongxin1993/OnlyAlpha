@@ -1,6 +1,5 @@
 use onlyalpha_strategy::callback::{
-    InstrumentContext, InstrumentDecision, InstrumentStrategy, StrategyError, StrategyParameter,
-    StrategyResult,
+    InstrumentContext, InstrumentDecision, InstrumentStrategy, StrategyParameter, StrategyResult,
 };
 
 pub struct MovingAverageStrategy;
@@ -15,12 +14,22 @@ impl InstrumentStrategy for MovingAverageStrategy {
             return InstrumentDecision::hold("均线缺值");
         };
         if fast > slow {
-            let Some(StrategyParameter::Decimal(target)) = ctx.params.get("target_quantity") else {
-                return Err(StrategyError::InvalidInput(
-                    "target_quantity must be a decimal",
-                ));
-            };
-            InstrumentDecision::target_quantity(target.clone(), "快线高于慢线")
+            if ctx
+                .params
+                .get("target_quantity")
+                .is_some_and(StrategyParameter::dynamic_size)
+            {
+                if let Some(position) = ctx.position {
+                    return InstrumentDecision::target_quantity(
+                        position.quantity().clone(),
+                        "快线高于慢线",
+                    );
+                }
+                if !ctx.open_orders.is_empty() {
+                    return InstrumentDecision::hold("买单在途");
+                }
+            }
+            onlyalpha_strategy::weighted::LongAction::Open.spot_decision(ctx, ["快线高于慢线"; 3])
         } else if fast < slow {
             InstrumentDecision::target_quantity("0".parse()?, "快线低于慢线")
         } else {

@@ -145,6 +145,9 @@
             },
             "type": "array"
           },
+          "configuration_changes": {
+            "$ref": "#/components/schemas/ConfigurationChanges"
+          },
           "differences": {
             "oneOf": [
               {
@@ -189,6 +192,7 @@
         "required": [
           "changed_factor_bindings",
           "changed_strategy_parameters",
+          "configuration_changes",
           "differences",
           "first_divergence",
           "input_differences",
@@ -430,6 +434,16 @@
       "BacktestCycle": {
         "additionalProperties": false,
         "properties": {
+          "attribution": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CycleAttribution"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "closed_ns": {
             "type": "string"
           },
@@ -459,6 +473,7 @@
           }
         },
         "required": [
+          "attribution",
           "closed_ns",
           "cycle",
           "fees",
@@ -624,6 +639,32 @@
       "BacktestDivergence": {
         "additionalProperties": false,
         "properties": {
+          "condition": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionDifference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "condition_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "cycle": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoundDifference"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fee_ns": {
             "type": [
               "string",
@@ -640,6 +681,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PositionDifference"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "position_ns": {
@@ -678,9 +729,13 @@
           }
         },
         "required": [
+          "condition",
+          "condition_ns",
+          "cycle",
           "fee_ns",
           "nav_ns",
           "order_ns",
+          "position",
           "position_ns",
           "signal",
           "signal_ns",
@@ -967,6 +1022,16 @@
           "cycle": {
             "type": "string"
           },
+          "source_signal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TradeSignal"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "trade": {
             "$ref": "#/components/schemas/BacktestTrade"
           }
@@ -976,6 +1041,7 @@
           "before_quantity",
           "change",
           "cycle",
+          "source_signal",
           "trade"
         ],
         "type": "object"
@@ -1452,6 +1518,16 @@
               "null"
             ]
           },
+          "management": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PositionManagement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "order_id": {
             "type": [
               "string",
@@ -1510,6 +1586,7 @@
           "factors",
           "lifecycle",
           "limit_price",
+          "management",
           "order_id",
           "order_quantity",
           "order_status",
@@ -2217,6 +2294,36 @@
         ],
         "type": "object"
       },
+      "ConditionDifference": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "right": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
       "ConditionEvidence": {
         "additionalProperties": false,
         "properties": {
@@ -2231,26 +2338,41 @@
               "string",
               "null"
             ]
+          },
+          "waiting_for_reset": {
+            "type": "boolean"
           }
         },
         "required": [
           "entry",
           "exit",
-          "no_signal_reason"
+          "no_signal_reason",
+          "waiting_for_reset"
         ],
         "type": "object"
       },
       "ConditionGroup": {
         "additionalProperties": false,
         "properties": {
+          "confirm_bars": {
+            "format": "int32",
+            "minimum": 1,
+            "type": "integer"
+          },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/ConditionClause"
+              "$ref": "#/components/schemas/ConditionItem"
             },
             "type": "array"
           },
           "mode": {
             "$ref": "#/components/schemas/ConditionMode"
+          },
+          "on_change": {
+            "type": "boolean"
+          },
+          "rearm_after_close": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -2258,6 +2380,16 @@
           "mode"
         ],
         "type": "object"
+      },
+      "ConditionItem": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ConditionClause"
+          },
+          {
+            "$ref": "#/components/schemas/ConditionSubgroup"
+          }
+        ]
       },
       "ConditionMode": {
         "enum": [
@@ -2317,6 +2449,66 @@
           }
         ]
       },
+      "ConditionSubgroup": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ConditionClause"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ConditionMode"
+          }
+        },
+        "required": [
+          "items",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "ConfigurationChanges": {
+        "additionalProperties": false,
+        "properties": {
+          "conditions": {
+            "items": {
+              "$ref": "#/components/schemas/RuleChange"
+            },
+            "type": "array"
+          },
+          "left_size": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TradeParameter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "right_size": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TradeParameter"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "size_changed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "conditions",
+          "left_size",
+          "right_size",
+          "size_changed"
+        ],
+        "type": "object"
+      },
       "ConfirmProposal": {
         "additionalProperties": false,
         "properties": {
@@ -2372,6 +2564,45 @@
         ],
         "type": "object"
       },
+      "CycleAttribution": {
+        "additionalProperties": false,
+        "properties": {
+          "entry": {
+            "$ref": "#/components/schemas/TradeLeg"
+          },
+          "exit": {
+            "$ref": "#/components/schemas/TradeLeg"
+          },
+          "funding": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_float_pnl": {
+            "type": "string"
+          },
+          "min_float_pnl": {
+            "type": "string"
+          },
+          "pnl_after_funding": {
+            "type": "string"
+          },
+          "return_rate": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "entry",
+          "exit",
+          "funding",
+          "max_float_pnl",
+          "min_float_pnl",
+          "pnl_after_funding",
+          "return_rate"
+        ],
+        "type": "object"
+      },
       "DirectoryQuery": {
         "additionalProperties": false,
         "properties": {
@@ -2405,6 +2636,33 @@
         },
         "required": [
           "session_id"
+        ],
+        "type": "object"
+      },
+      "ExitConditionGroup": {
+        "additionalProperties": false,
+        "properties": {
+          "confirm_bars": {
+            "format": "int32",
+            "minimum": 1,
+            "type": "integer"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ConditionItem"
+            },
+            "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ConditionMode"
+          },
+          "on_change": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "items",
+          "mode"
         ],
         "type": "object"
       },
@@ -3002,9 +3260,14 @@
       "GroupEvidence": {
         "additionalProperties": false,
         "properties": {
+          "confirmed_bars": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
           "items": {
             "items": {
-              "$ref": "#/components/schemas/ClauseEvidence"
+              "$ref": "#/components/schemas/ItemEvidence"
             },
             "type": "array"
           },
@@ -3016,12 +3279,26 @@
           },
           "mode": {
             "$ref": "#/components/schemas/ConditionMode"
+          },
+          "required_bars": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "triggered": {
+            "type": [
+              "boolean",
+              "null"
+            ]
           }
         },
         "required": [
+          "confirmed_bars",
           "items",
           "matched",
-          "mode"
+          "mode",
+          "required_bars",
+          "triggered"
         ],
         "type": "object"
       },
@@ -3082,6 +3359,16 @@
           "strategy_revision_fingerprint"
         ],
         "type": "object"
+      },
+      "ItemEvidence": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ClauseEvidence"
+          },
+          {
+            "$ref": "#/components/schemas/SubgroupEvidence"
+          }
+        ]
       },
       "Manual": {
         "additionalProperties": false,
@@ -3657,6 +3944,101 @@
         "required": [
           "decimal_value",
           "status"
+        ],
+        "type": "object"
+      },
+      "PositionDifference": {
+        "additionalProperties": false,
+        "properties": {
+          "applied_ns": {
+            "type": "string"
+          },
+          "left": {
+            "type": "string"
+          },
+          "right": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "applied_ns",
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
+      "PositionManagement": {
+        "additionalProperties": false,
+        "properties": {
+          "average_cost": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "close": {
+            "type": "string"
+          },
+          "cooldown_remaining": {
+            "type": "string"
+          },
+          "equity": {
+            "type": "string"
+          },
+          "held_bars": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "peak_close": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "position_quantity": {
+            "type": "string"
+          },
+          "stop_loss": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "take_profit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_notional": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trailing_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "average_cost",
+          "close",
+          "cooldown_remaining",
+          "equity",
+          "held_bars",
+          "peak_close",
+          "position_quantity",
+          "stop_loss",
+          "take_profit",
+          "target_notional",
+          "trailing_stop"
         ],
         "type": "object"
       },
@@ -4643,6 +5025,98 @@
           "integration_revision_fingerprint",
           "market_data_revision_fingerprint",
           "start_ns"
+        ],
+        "type": "object"
+      },
+      "RoundDifference": {
+        "additionalProperties": false,
+        "properties": {
+          "cycle": {
+            "type": "string"
+          },
+          "left": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoundSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "right": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RoundSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "cycle",
+          "left",
+          "right"
+        ],
+        "type": "object"
+      },
+      "RoundSummary": {
+        "additionalProperties": false,
+        "properties": {
+          "closed_ns": {
+            "type": "string"
+          },
+          "fees": {
+            "type": "string"
+          },
+          "fill_count": {
+            "type": "string"
+          },
+          "net_pnl": {
+            "type": "string"
+          },
+          "opened_ns": {
+            "type": "string"
+          },
+          "quantity": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "closed_ns",
+          "fees",
+          "fill_count",
+          "net_pnl",
+          "opened_ns",
+          "quantity"
+        ],
+        "type": "object"
+      },
+      "RuleChange": {
+        "additionalProperties": false,
+        "properties": {
+          "left": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "right": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "left",
+          "path",
+          "right"
         ],
         "type": "object"
       },
@@ -6107,6 +6581,9 @@
             },
             "type": "array"
           },
+          "configuration_changes": {
+            "$ref": "#/components/schemas/ConfigurationChanges"
+          },
           "left": {
             "$ref": "#/components/schemas/StrategyPlan"
           },
@@ -6121,6 +6598,7 @@
           "blend_changed",
           "changed_factors",
           "changed_parameters",
+          "configuration_changes",
           "left",
           "right",
           "target_changed"
@@ -6415,6 +6893,52 @@
         ],
         "type": "object"
       },
+      "SubgroupEvidence": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ClauseEvidence"
+            },
+            "type": "array"
+          },
+          "matched": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ConditionMode"
+          }
+        },
+        "required": [
+          "items",
+          "matched",
+          "mode"
+        ],
+        "type": "object"
+      },
+      "TradeLeg": {
+        "additionalProperties": false,
+        "properties": {
+          "amount": {
+            "type": "string"
+          },
+          "signal": {
+            "$ref": "#/components/schemas/TradeSignal"
+          },
+          "trade": {
+            "$ref": "#/components/schemas/BacktestTrade"
+          }
+        },
+        "required": [
+          "amount",
+          "signal",
+          "trade"
+        ],
+        "type": "object"
+      },
       "TradeParameter": {
         "oneOf": [
           {
@@ -6423,11 +6947,35 @@
           {
             "additionalProperties": false,
             "properties": {
+              "notional": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "notional"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "equity_bps": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "equity_bps"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
               "entry": {
                 "$ref": "#/components/schemas/ConditionGroup"
               },
               "exit": {
-                "$ref": "#/components/schemas/ConditionGroup"
+                "$ref": "#/components/schemas/ExitConditionGroup"
               }
             },
             "required": [
@@ -6437,6 +6985,33 @@
             "type": "object"
           }
         ]
+      },
+      "TradeSignal": {
+        "additionalProperties": false,
+        "properties": {
+          "conditions": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ConditionEvidence"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "signal_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "conditions",
+          "reason",
+          "signal_ns"
+        ],
+        "type": "object"
       }
     },
     "securitySchemes": {

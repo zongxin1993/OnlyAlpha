@@ -6,6 +6,7 @@ pub mod freeze;
 pub mod limits;
 pub mod management;
 mod record;
+pub mod sizing;
 pub mod weekly_momentum_top10;
 pub mod weighted;
 pub use record::record_fingerprint;

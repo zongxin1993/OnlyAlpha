@@ -84,6 +84,7 @@ fn differences(left: &Value, right: &Value) -> Result<Value> {
     }
     Ok(
         json!({"target_changed":left["target"]!=right["target"],"blend_changed":left["blend"]!=right["blend"],
+        "configuration_changes":super::configuration_changes(&left["strategy_parameters"],&right["strategy_parameters"]),
         "changed_parameters":changed(&left["strategy_parameters"],&right["strategy_parameters"])?,
         "changed_factors":changed(&left["factors"],&right["factors"])?,"left":left,"right":right}),
     )

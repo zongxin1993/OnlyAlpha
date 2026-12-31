@@ -596,6 +596,7 @@ fn compare(left: Detail, right: Detail) -> Result<Value> {
             == b["strategy"]["strategy_revision_fingerprint"];
     Ok(
         json!({"left":a,"right":b,"same_inputs":same,"input_differences":inputs,
+        "configuration_changes":super::strategy::configuration_changes(&a["strategy_parameters"],&b["strategy_parameters"]),
         "same_strategy_revision":revision,"changed_strategy_parameters":changed(parameters(a)?,parameters(b)?),
         "changed_factor_bindings":changed(bindings(a)?,bindings(b)?),"differences":deltas,"first_divergence":divergence}),
     )

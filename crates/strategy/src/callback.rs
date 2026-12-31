@@ -356,6 +356,8 @@ impl CallbackStrategy for NativePortfolioStrategy {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StrategyParameter {
     Conditions(crate::conditions::Conditions),
+    Notional(OnlyDecimal),
+    EquityBps(i64),
     Integer(i64),
     Decimal(OnlyDecimal),
 }
@@ -437,6 +439,7 @@ impl<'a> From<&'a ReadonlyAccountState> for AccountSummary<'a> {
 pub struct InstrumentContext<'a> {
     /// 条件策略上一根已闭合柱的因子。首柱、时间缺口及其他策略为 None。
     pub previous_factors: Option<&'a StrategyFactors>,
+    pub condition_triggers: Option<(bool, bool)>,
     /// 原生合约回调的相对限价基准。仅从当前已闭合成交柱及绑定市场规则取得。
     pub limit_basis: Option<crate::limits::LimitBasis<'a>>,
     pub time: DecisionTime<'a>,

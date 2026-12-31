@@ -192,7 +192,7 @@ pub(crate) fn run_model(
     let settings = json!({"conditions":params["conditions"],"management":management,"offsets_bps":offsets,"mean":mean,"weights_q18":weights,"threshold":threshold,"dual":dual,
         "entry_direction":params["entry_direction"]["integer"],"exit_direction":params["exit_direction"]["integer"], "signal_direction":params["signal_direction"]["integer"],
         "open_threshold":params["open_threshold"]["decimal"],"close_threshold":params["close_threshold"]["decimal"],"open_at_ns":params["open_at_ns"]["integer"],"close_at_ns":params["close_at_ns"]["integer"],
-        "quantity":params[quantity]["decimal"],"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
+        "quantity":params[quantity].get("decimal").unwrap_or(&params[quantity]),"buy_limit":params["buy_limit"]["decimal"],"sell_limit":params["sell_limit"]["decimal"],
         "initial_cash":cash,"source_rules":simulation});
     build(profile, &instrument, start, end, false, Some(&settings))
 }
@@ -446,11 +446,18 @@ fn build(
             fields.remove("close_at_ns");
         }
         let spec = parsed.specification();
-        let qty = checked(onlyalpha_domain::value::OnlyQuantity::new(
-            checked(super::text(params, "quantity")?.parse())?,
-            *spec.quantity_precision(),
-        ))?;
-        require(checked(spec.validates_quantity(&qty))?, "MINUTE_QUANTITY")?;
+        let qty = if params["quantity"].is_object() {
+            let size = super::order_size(params)?;
+            require(size.dynamic_size() && size.valid_size(), "MINUTE_SIZE")?;
+            None
+        } else {
+            let q = checked(onlyalpha_domain::value::OnlyQuantity::new(
+                checked(super::text(params, "quantity")?.parse())?,
+                *spec.quantity_precision(),
+            ))?;
+            require(checked(spec.validates_quantity(&q))?, "MINUTE_QUANTITY")?;
+            Some(q)
+        };
         if params["management"]
             .as_object()
             .is_some_and(|m| !m.is_empty())
@@ -472,20 +479,37 @@ fn build(
             ))?;
             require(
                 checked(spec.validates_price(&price))?
-                    && checked(
-                        rules.validates_at(
-                            &price,
-                            &qty,
-                            checked(
-                                timestamp(if continuous {
-                                    start_ns + MINUTE
-                                } else {
-                                    super::number(params, at)?
-                                })
-                                .to_datetime_exact(),
-                            )?,
-                        ),
-                    )?,
+                    && rules
+                        .minimum_price()
+                        .as_ref()
+                        .is_none_or(|min| price.value() >= min)
+                    && rules
+                        .maximum_price()
+                        .as_ref()
+                        .is_none_or(|max| price.value() <= max)
+                    && checked(onlyalpha_domain::numeric::only_remainder(
+                        price.value(),
+                        rules.price_tick(),
+                    ))?
+                    .is_zero(),
+                "MINUTE_LIMIT",
+            )?;
+            let Some(qty) = qty.as_ref() else { continue };
+            require(
+                checked(
+                    rules.validates_at(
+                        &price,
+                        qty,
+                        checked(
+                            timestamp(if continuous {
+                                start_ns + MINUTE
+                            } else {
+                                super::number(params, at)?
+                            })
+                            .to_datetime_exact(),
+                        )?,
+                    ),
+                )?,
                 "MINUTE_LIMIT",
             )?;
         }

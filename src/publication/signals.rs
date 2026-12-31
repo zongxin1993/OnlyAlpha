@@ -8,9 +8,20 @@ use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_json::{Value, json, record_fields};
 use std::{collections::BTreeMap, ops::Range};
 
-pub(super) fn rows(members: &[Member], stats: &Value, range: Range<usize>) -> Result<Vec<Value>> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Projection {
+    Detail,
+    Joint,
+}
+
+pub(super) fn rows(
+    members: &[Member],
+    stats: &Value,
+    range: Range<usize>,
+    projection: Projection,
+) -> Result<Vec<Value>> {
     let mut out = Vec::new();
-    visit(members, stats, range, |row| {
+    project(members, stats, range, projection, |row| {
         out.push(row);
         Ok(())
     })?;
@@ -22,6 +33,16 @@ pub(super) fn visit(
     members: &[Member],
     stats: &Value,
     range: Range<usize>,
+    output: impl FnMut(Value) -> Result<()>,
+) -> Result<()> {
+    project(members, stats, range, Projection::Detail, output)
+}
+
+fn project(
+    members: &[Member],
+    stats: &Value,
+    range: Range<usize>,
+    projection: Projection,
     mut output: impl FnMut(Value) -> Result<()>,
 ) -> Result<()> {
     let count = |key: &str| {
@@ -71,6 +92,7 @@ pub(super) fn visit(
             bars,
             range.clone(),
             profile == MINUTE_SPOT_PROFILE,
+            projection,
             &mut accept,
         )?,
         None => next_open(
@@ -204,7 +226,18 @@ impl Totals {
     }
 }
 
+// 当前行按流式投影处理。加入页内集合前，按原文大小预留存储与组装副本。
+pub(super) fn retain_signal(
+    budget: &mut crate::memory::MemoryReservation,
+    row: &Value,
+) -> Result<()> {
+    budget
+        .retain_history(onlyalpha_json::compact_len(row))
+        .map_err(|_| Error::BudgetExceeded)
+}
+
 pub(super) fn report(
+    mut budget: crate::memory::MemoryReservation,
     members: &[Member],
     stats: &Value,
     filter: &str,
@@ -220,6 +253,7 @@ pub(super) fn report(
     visit(members, stats, 0..bars, |row| {
         if totals.observe(&row, filter)? {
             if matched >= offset && items.len() < limit {
+                retain_signal(&mut budget, &row)?;
                 items.push(row);
             }
             matched += 1;
@@ -248,7 +282,7 @@ impl Signal {
             decimal(target)?;
         }
         let row = json!({
-            "timestamp_ns": at.to_string(), "factors": factors, "conditions":null,
+            "timestamp_ns": at.to_string(), "factors": factors, "conditions":null, "management":null,
             "reason": text(&decision["reason"])?, "target_quantity": target,
             "action": null, "order_id": null, "order_status": null, "trades": [],
             "order_quantity":null,"limit_price":null,"wait_ns":null,"lifecycle":null,
@@ -382,11 +416,97 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
     Ok(StrategyFactors::new(map))
 }
 
+// 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
+#[derive(Default)]
+struct HoldingTrace {
+    peak: Option<OnlyDecimal>,
+    held: Option<u64>,
+    remaining: i64,
+}
+impl HoldingTrace {
+    fn observe(
+        &mut self,
+        row: &Value,
+        definition: &onlyalpha_strategy::definition::StrategyDefinition,
+        rules: onlyalpha_strategy::management::Management,
+        spot: bool,
+    ) -> Result<Value> {
+        let equity = decimal(&row["account"]["total_equity"])?;
+        let close = decimal(&row["close"])?;
+        let positions = array(&row["account"]["positions"])?;
+        let (quantity, cost) = match positions {
+            [] => {
+                if self.held.take().is_some() {
+                    self.remaining = rules.cooldown_bars.unwrap_or_default();
+                }
+                self.peak = None;
+                if row["decision"]["reason"] == "cooldown" {
+                    ensure(self.remaining > 0)?;
+                    self.remaining -= 1;
+                }
+                ("0", None)
+            }
+            [position] => {
+                self.held = Some(self.held.map_or(0, |n| n + 1));
+                if self.peak.as_ref().is_none_or(|v| v < &close) {
+                    self.peak = Some(close.clone())
+                }
+                (
+                    text(&position["quantity"])?,
+                    Some(decimal(&position["average_cost"])?),
+                )
+            }
+            _ => return Err(Error::Integrity),
+        };
+        let level = |base: Option<&OnlyDecimal>, change: Option<i64>| -> Option<String> {
+            base.zip(change).map(|(v, bps)| {
+                (v.as_big_decimal()
+                    * bigdecimal::BigDecimal::new((10000_i128 + i128::from(bps)).into(), 4))
+                .normalized()
+                .to_plain_string()
+            })
+        };
+        let size = definition
+            .params()
+            .get(if spot { "target_quantity" } else { "quantity" })
+            .ok_or(Error::MissingEvidence)?;
+        let intent = &row["intent"];
+        let budget = if intent["side"] == "BUY"
+            || matches!(
+                row["decision"]["reason"].as_str(),
+                Some("size-below-step" | "size-out-of-range")
+            )
+            || (row["decision"]["blocked"] == "SPOT_LIMIT_RULES" && positions.is_empty())
+        {
+            match size.budget(&equity).map_err(|_| Error::Integrity)? {
+                Some(n) => Some(n.as_big_decimal().normalized().to_plain_string()),
+                None if intent["side"] == "BUY" => Some(
+                    (decimal(&intent["quantity"])?.as_big_decimal()
+                        * decimal(&intent["price"])?.as_big_decimal())
+                    .normalized()
+                    .to_plain_string(),
+                ),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        Ok(
+            json!({"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+        "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
+        "stop_loss":level(cost.as_ref(),rules.stop_loss_bps.map(|b|-b)),
+        "take_profit":level(cost.as_ref(),rules.take_profit_bps),
+        "trailing_stop":level(self.peak.as_ref(),rules.trailing_stop_bps.map(|b|-b)),
+        "cooldown_remaining":self.remaining.to_string(),"target_notional":budget}),
+        )
+    }
+}
 fn minute(
     members: &[Member],
     bars: usize,
     range: Range<usize>,
     spot: bool,
+    projection: Projection,
     mut accept: impl FnMut(Signal) -> Result<()>,
 ) -> Result<()> {
     let envelope = fields(content(members, "causal_evidence")?, 5)?;
@@ -394,12 +514,24 @@ fn minute(
     // 原件已经独立复演。这里仅读取原冻结绑定，不能从待投影行反推别名。
     let original = record_fields(required(&cause, "input")?, 13).map_err(|_| Error::Integrity)?;
     let definition = original.get("definition").map(|s| parse(s)).transpose()?;
-    let plan = definition
+    let definition = definition
         .as_ref()
-        .and_then(|d| d["params"].get("conditions"))
-        .map(onlyalpha_strategy::conditions::Conditions::from_record)
+        .map(onlyalpha_strategy::definition::StrategyDefinition::from_record)
         .transpose()
         .map_err(|_| Error::Integrity)?;
+    let management = definition
+        .as_ref()
+        .map(|d| onlyalpha_strategy::management::Management::parse(d.params()))
+        .transpose()
+        .map_err(|_| Error::Integrity)?
+        .unwrap_or_default();
+    let mut history = HoldingTrace::default();
+    let plan = definition
+        .as_ref()
+        .and_then(|d| match d.params().get("conditions") {
+            Some(onlyalpha_strategy::callback::StrategyParameter::Conditions(c)) => Some(c),
+            _ => None,
+        });
     let frozen = parse(required(&original, "factors")?)?;
     let aliases = frozen.as_object().ok_or(Error::Integrity)?;
     ensure((1..=8).contains(&aliases.len()))?;
@@ -417,30 +549,22 @@ fn minute(
             .ok_or(Error::Integrity)?;
         ensure(by_time.insert(time, snapshot).is_none())?;
     }
-    let mut cycle = 0;
+    // 联合研究只按页取原始因子和成交。详细复盘须从起点推进确认、冷却和持仓。
+    let detail = projection == Projection::Detail;
     let mut timelines = BTreeMap::new();
-    for (at, order) in &by_time {
-        timelines.insert(
-            *at,
-            lifecycle(order, array(&observations)?, bars, &mut cycle)?,
-        );
+    if detail {
+        let mut cycle = 0;
+        for (at, order) in &by_time {
+            timelines.insert(
+                *at,
+                lifecycle(order, array(&observations)?, bars, &mut cycle)?,
+            );
+        }
     }
-    // 只额外读取页首之前的一根，缺失或预热值不能跳过。
-    let mut previous = if range.start > 0 && plan.as_ref().is_some_and(|c| c.needs_previous()) {
-        let prior = crate::worker::minute::pages::range(
-            array(&observations)?,
-            bars,
-            range.start - 1..range.start,
-        )
-        .map_err(|_| Error::Integrity)?
-        .next()
-        .ok_or(Error::MissingEvidence)?
-        .map_err(|_| Error::Integrity)?;
-        Some(condition_values(&prior["factors"])?)
-    } else {
-        None
-    };
-    crate::worker::minute::pages::range(array(&observations)?, bars, range)
+    let first = if detail { 0 } else { range.start };
+    let mut previous = None;
+    let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
+    crate::worker::minute::pages::range(array(&observations)?, bars, first..range.end)
         .map_err(|_| Error::Integrity)?
         .map(|item| -> Result<Signal> {
             let row = item.map_err(|_| Error::Integrity)?;
@@ -463,13 +587,17 @@ fn minute(
                 json!({"close":text(&row["close"])?})
             };
             let mut signal = Signal::new(at, factors, &row["decision"])?;
-            if let Some(rules) = &plan {
+            if detail && let Some(d) = &definition {
+                signal.row["management"] = history.observe(&row, d, management, spot)?;
+            }
+            if detail && let Some(rules) = plan {
                 let values = condition_values(&signal.row["factors"])?;
-                let mut evidence = rules
-                    .explain(&values, previous.as_ref())
-                    .map_err(|_| Error::Integrity)?;
-                previous = Some(values);
                 let holding = !array(&row["account"]["positions"])?.is_empty();
+                let evaluation = clock
+                    .advance(rules, &values, previous.as_ref(), holding, true)
+                    .map_err(|_| Error::Integrity)?;
+                let mut evidence = evaluation.evidence.ok_or(Error::Integrity)?;
+                previous = Some(values);
                 let pending = !array(&row["open_orders"])?.is_empty();
                 evidence["no_signal_reason"] = match signal.row["reason"].as_str() {
                     Some("cooldown") => json!("COOLDOWN"),
@@ -479,6 +607,17 @@ fn minute(
                             || (!holding && evidence["entry"]["matched"].is_null()) =>
                     {
                         json!("INPUT_NOT_READY")
+                    }
+                    Some("size-below-step") => json!("SIZE_BELOW_STEP"),
+                    Some("size-out-of-range") => json!("SIZE_OUT_OF_RANGE"),
+                    Some("condition-hold") if !holding && evidence["waiting_for_reset"] == true => {
+                        json!("WAITING_FOR_RESET")
+                    }
+                    Some("condition-hold") if evaluation.confirming => json!("CONFIRMING"),
+                    Some("condition-hold")
+                        if evidence[if holding { "exit" } else { "entry" }]["matched"] == true =>
+                    {
+                        json!("WAITING_FOR_CHANGE")
                     }
                     Some("condition-hold") if holding => json!("EXIT_NOT_MATCHED"),
                     Some("condition-hold") => json!("ENTRY_NOT_MATCHED"),
@@ -541,11 +680,13 @@ fn minute(
                     && decimal(&intent["price"])? == decimal(&order["price"]["value"])?,
             )?;
             signal.action(&intent["side"], &order["status"])?;
-            let mut life = timelines.remove(&at).ok_or(Error::MissingEvidence)?;
-            if intent["side"] == "SELL" {
-                life["exit_reason"] = row["decision"]["reason"].clone();
+            if detail {
+                let mut life = timelines.remove(&at).ok_or(Error::MissingEvidence)?;
+                if intent["side"] == "SELL" {
+                    life["exit_reason"] = row["decision"]["reason"].clone();
+                }
+                signal.row["lifecycle"] = life;
             }
-            signal.row["lifecycle"] = life;
             signal.row["order_quantity"] = intent["quantity"].clone();
             signal.row["limit_price"] = intent["price"].clone();
             let id = &order["order_id"]["value"];
@@ -557,7 +698,14 @@ fn minute(
             }
             Ok(signal)
         })
-        .try_for_each(|item| accept(item?))
+        .enumerate()
+        .try_for_each(|(i, item)| {
+            let signal = item?;
+            if first + i >= range.start {
+                accept(signal)?
+            }
+            Ok(())
+        })
 }
 
 fn next_open(
@@ -701,6 +849,7 @@ mod tests {
                 ],
                 &stats,
                 126..129,
+                Projection::Detail,
             )
         };
         let page = read(&order).unwrap();
@@ -709,7 +858,7 @@ mod tests {
         assert_eq!(page[0]["unfilled_reason"], "CALLBACK_OPEN_ORDER_CONFLICT");
         assert_eq!(
             page[2],
-            json!({"timestamp_ns":"129","conditions":null,"factors":{"fast":"19","slow":"18"},
+            json!({"timestamp_ns":"129","conditions":null,"management":null,"factors":{"fast":"19","slow":"18"},
             "lifecycle":{"submitted_ns":"129","accepted_ns":"129","first_eligible_close_ns":null,"terminal_ns":"130","waiting_bars":"0","cancel_requested_ns":null,"cycle":null,"exit_reason":null,"terminal_reason":"EXPIRED"},
             "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[],"unfilled_reason":"LIMIT_EXPIRED","limit_price":"18","order_quantity":"1","wait_ns":null})
         );
@@ -721,8 +870,36 @@ mod tests {
             ),
             member("close_curve", &curve),
         ];
-        let first = report(&members, &stats, "UNFILLED", 0, 1).unwrap();
-        let second = report(&members, &stats, "UNFILLED", 1, 1).unwrap();
+        let joint = rows(&members, &stats, 126..129, Projection::Joint).unwrap();
+        let mut expected = page.clone();
+        expected[2]["lifecycle"] = Value::Null;
+        assert_eq!(joint, expected);
+        let manager = crate::memory::MemoryManager::new(1).unwrap();
+        let budget = manager
+            .try_reserve(crate::memory::MemoryCharge::default())
+            .unwrap();
+        assert!(matches!(
+            report(budget, &members, &stats, "UNFILLED", 0, 1),
+            Err(Error::BudgetExceeded)
+        ));
+        let first = report(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            "UNFILLED",
+            0,
+            1,
+        )
+        .unwrap();
+        let second = report(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            "UNFILLED",
+            1,
+            1,
+        )
+        .unwrap();
         assert_eq!(first["total"], "2");
         assert_eq!(first["items"][0], page[0]);
         assert_eq!(second["items"][0], page[2]);
@@ -734,7 +911,15 @@ mod tests {
             "fill_rate":"0","expiry_rate":"1","no_order_count":"127",
             "unfilled_reasons":{"CALLBACK_OPEN_ORDER_CONFLICT":"1","LIMIT_EXPIRED":"1"}})
         );
-        let none = report(&members, &stats, "CLOSE", 0, 1).unwrap();
+        let none = report(
+            crate::publication::test_projection(),
+            &members,
+            &stats,
+            "CLOSE",
+            0,
+            1,
+        )
+        .unwrap();
         assert_eq!(none["total"], "0");
         assert_eq!(none["items"], json!([]));
         assert_eq!(none["summary"], first["summary"]);
@@ -840,7 +1025,7 @@ mod tests {
         ];
         let read = || {
             let mut out = None;
-            minute(&members, 1, 0..1, false, |s| {
+            minute(&members, 1, 0..1, false, Projection::Detail, |s| {
                 out = Some(s);
                 Ok(())
             })
@@ -855,7 +1040,7 @@ mod tests {
         signal.attach(fill.clone()).unwrap();
         assert_eq!(
             signal.finish().unwrap(),
-            json!({"timestamp_ns":"1","conditions":null,"factors":{"close":"20"},
+            json!({"timestamp_ns":"1","conditions":null,"management":null,"factors":{"close":"20"},
             "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill],"limit_price":"21","order_quantity":"1","wait_ns":"60000000000",
                 "lifecycle":{"submitted_ns":"1","accepted_ns":"1","first_eligible_close_ns":"60000000001","terminal_ns":"60000000001",
                 "cancel_requested_ns":null,"waiting_bars":"1","cycle":"1","terminal_reason":"FILLED","exit_reason":null}})
