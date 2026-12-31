@@ -311,7 +311,9 @@ pub(super) fn run(
                         (_, "EXECUTION_RISK_DENIED")
                             | (
                                 false,
-                                "EXECUTION_MARKET_LIMIT_RULES" | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+                                "EXECUTION_MARKET_LIMIT_RULES"
+                                    | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
+                                    | "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
                             )
                     )
                 {

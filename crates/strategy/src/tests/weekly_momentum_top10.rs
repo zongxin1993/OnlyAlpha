@@ -258,6 +258,7 @@ fn unresolved_order() -> OpenOrder {
         request_id: "previous".parse().unwrap(),
         instrument: "M0.X".parse().unwrap(),
         side: OnlyOrderSide::Buy,
+        reduces_exposure: false,
         status: OpenOrderStatus::Unknown,
         filled_quantity: "0".parse().unwrap(),
         remaining_quantity: None,

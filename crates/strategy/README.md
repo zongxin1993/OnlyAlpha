@@ -16,6 +16,8 @@
 
 ## 公开接口
 
+[开仓限制](src/entry.rs)由 `Management::manages_entries` 判断是否启用。`EntryClock::advance` 仅在单标的、初始空仓、无外部出入金的分钟模型中使用。按回调顺序传入冻结规则、收盘纳秒时刻、账户总权益与实际持仓状态，返回 `EntryStatus`。非递增时间和清仓时缺失原空仓权益均报错。`block` 返回首个有效原因，全部规则及变化供复盘使用。每次回放从空状态重新推进。原生回调的 [OpenOrder](src/callback.rs) 通过 `reduces_exposure` 标明在途单是否减仓，合约开平取规范执行意图。
+
 [开仓规模](src/sizing.rs)由 `StrategyParameter` 的 `Decimal`、`Notional`、`EquityBps` 或 `RiskBps` 表示。`risk_budget` 返回按权益计算的单笔预算，`managed_size` 分别按止损距离和名义上限向下取整后取较小量。`InstrumentContext::opening_block` 在 ATR 缺失、非正或止损距离无效时给出维持原因。`InstrumentContext::opening_quantity` 按买入限价、权益、乘数和数量步长换算。金额不足一步返回零，冻结规则缺失或标的不符时报错。`sizing::opening_hold_reason` 区分零手与换算数量超出目标精度，二者均维持原仓。动态参数只用于原生分钟策略。
 
 [条件策略](src/conditions.rs)的 `Conditions::from_record` 校验两个独立的非空条件组，`aliases` 列出条件引用，`declared_aliases` 按冻结参数调用 `required_aliases`，补入止损需要的 `atr`，去重后至多八项。`ConditionClock::advance` 读取当前值、前一柱的值和持仓状态，按单标的跟踪两层条件的连续确认、变化触发和归零后重置。`Evaluation::confirming` 表示当前方向已具备触发资格、仍需后续柱确认。按需输出逐项证据。`interrupt_sequence` 在同标的时间缺口处清空连续确认，保留归零后等待状态。缺值返回未就绪，未声明的别名返回错误。`StrategyParameter::Conditions` 仅供原生入口。订单管理在平仓确认后计数冷却期，按持仓内最高可见收盘价判断移动止损。

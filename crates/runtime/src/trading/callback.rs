@@ -381,6 +381,7 @@ mod tests {
             request_id: "target-order".parse().unwrap(),
             instrument: "BTCUSDT.X".parse().unwrap(),
             side,
+            reduces_exposure: side == OnlyOrderSide::Sell,
             status: OpenOrderStatus::Known(OnlyOrderStatus::Accepted),
             filled_quantity: "0".parse().unwrap(),
             remaining_quantity: Some(remaining.parse().unwrap()),

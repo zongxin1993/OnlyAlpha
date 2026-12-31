@@ -390,6 +390,43 @@ fn mean_target(
     })
 }
 
+const FUNDING_UNRESOLVED: &str = "MEMORY_PERPETUAL_FUNDING_UNRESOLVED";
+
+fn verify_funding_block(
+    row: &Value,
+    eligible_open: bool,
+    at: i64,
+    next_posting: Option<i64>,
+) -> Result<bool> {
+    let due =
+        eligible_open && next_posting.is_some_and(|t| t.checked_sub(at) == Some(super::MINUTE));
+    require(
+        (row["decision"]["blocked"] == FUNDING_UNRESOLVED) == due
+            && (!due || row["intent"]["side"] == "BUY"),
+        "MINUTE_FUNDING_BLOCK",
+    )?;
+    Ok(due)
+}
+
+#[test]
+fn pending_funding_requires_an_open_at_the_verified_slot() {
+    let at = 1440 * super::MINUTE;
+    let next = Some(at + super::MINUTE);
+    let mut row = json!({"decision":{"blocked":FUNDING_UNRESOLVED},"intent":{"side":"BUY"}});
+    assert!(verify_funding_block(&row, true, at, next).unwrap());
+    assert!(verify_funding_block(&row, true, at - super::MINUTE, next).is_err());
+    assert!(verify_funding_block(&row, true, at, None).is_err());
+    assert!(verify_funding_block(&row, false, at, next).is_err());
+    row["intent"]["side"] = json!("SELL");
+    assert!(verify_funding_block(&row, true, at, next).is_err());
+    row["decision"] = json!({});
+    assert!(!verify_funding_block(&row, false, at, next).unwrap());
+    row["intent"]["side"] = json!("BUY");
+    assert!(verify_funding_block(&row, true, at, next).is_err());
+    row["decision"]["blocked"] = json!("EXECUTION_RISK_DENIED");
+    assert!(verify_funding_block(&row, true, at, next).is_err());
+}
+
 fn check_observations(
     run: &Run<'_>,
     rows: &[Value],
@@ -428,8 +465,14 @@ fn check_observations(
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
+    // check_funding 和曲线已逐槽核对官方原件、入账命令和时刻。该分钟模型在槽后
+    // 第一根收盘入账。零仓也有结算记录，不能从有无资金费金额推断开仓资格。
+    let mut settlements = inputs
+        .iter()
+        .filter(|input| input.get("op").is_some_and(|op| op == "FUNDING"))
+        .peekable();
     let relative_rules =
-        if run.model.get("offsets_bps").is_some() || run.model["quantity"].is_object() {
+        if !spot || run.model.get("offsets_bps").is_some() || run.model["quantity"].is_object() {
             Some(checked(
                 onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(
                     &run.model["limit_rules"],
@@ -446,6 +489,7 @@ fn check_observations(
     let mut cooldown = 0;
     let mut previous = None;
     let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
+    let mut entries = onlyalpha_strategy::entry::EntryClock::default();
     let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
         Some(checked(
             onlyalpha_strategy::conditions::Conditions::from_record(&run.model["conditions"]),
@@ -512,6 +556,18 @@ fn check_observations(
         )?;
         book.check(row, &snapshot["snapshot"], instrument)?;
         require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
+        // 重新按执行原件的成交簿和同刻账户快照推进，不采信回调自报的次数或盈亏。
+        let entry_block = if management.manages_entries() {
+            checked(entries.advance(
+                management,
+                at,
+                &decimal(&snapshot["snapshot"], "equity")?,
+                book.long.is_some(),
+            ))?
+            .block()
+        } else {
+            None
+        };
         let reverse;
         let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
             let (reason, target) = mean_target(run, row, index + 1)?;
@@ -671,6 +727,8 @@ fn check_observations(
             let waited = checked(i64::try_from(index - book.pending_at))?;
             let cancel = if management.max_pending_bars.is_some_and(|n| waited >= n) {
                 Some("pending-timeout")
+            } else if entry_block.is_some() && pending["request"]["side"] == "BUY" {
+                Some("risk-entry-cancel")
             } else if management.cancel_on_reverse && reverse && pending["request"]["side"] == "BUY"
             {
                 Some("reverse-entry")
@@ -721,6 +779,12 @@ fn check_observations(
                 target = Some(canonical_decimal(&quantity).ok_or("MINUTE_TARGET_QUANTITY")?);
             }
         }
+        if open && let Some(why) = entry_block {
+            reason = why;
+            open = false;
+            target = None;
+            entry_atr = None;
+        }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
         if let Some(rules) = &relative_rules
@@ -748,6 +812,18 @@ fn check_observations(
                 } else {
                     "EXECUTION_MARKET_LIMIT_RULES"
                 });
+            }
+        }
+        if !spot && (open || row["decision"]["blocked"] == FUNDING_UNRESOLVED) {
+            while let Some(next) = settlements.peek() {
+                if number(next, "time")? > at {
+                    break;
+                }
+                settlements.next();
+            }
+            let next = settlements.peek().map(|v| number(v, "time")).transpose()?;
+            if verify_funding_block(row, open && block.is_none(), at, next)? {
+                block = Some(FUNDING_UNRESOLVED);
             }
         }
         if block.is_none() && open && !row["decision"]["blocked"].is_null() {
@@ -780,6 +856,7 @@ fn check_observations(
             block,
             Some(
                 "EXECUTION_MARKET_LIMIT_RULES"
+                    | FUNDING_UNRESOLVED
                     | "EXECUTION_RISK_DENIED"
                     | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
             )

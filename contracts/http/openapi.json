@@ -687,6 +687,12 @@
               }
             ]
           },
+          "entry_control_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "fee_ns": {
             "type": [
               "string",
@@ -766,6 +772,7 @@
           "condition",
           "condition_ns",
           "cycle",
+          "entry_control_ns",
           "fee_ns",
           "nav_ns",
           "order_ns",
@@ -2697,6 +2704,102 @@
         ],
         "type": "object"
       },
+      "EntryControl": {
+        "additionalProperties": false,
+        "properties": {
+          "active_rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "blocked": {
+            "type": "boolean"
+          },
+          "cancel_requested": {
+            "type": "boolean"
+          },
+          "consecutive_losses": {
+            "type": "string"
+          },
+          "daily_entries": {
+            "type": "string"
+          },
+          "day_high_equity": {
+            "type": "string"
+          },
+          "day_open_equity": {
+            "type": "string"
+          },
+          "ended_rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "loss_cooldown_remaining": {
+            "type": "string"
+          },
+          "paused_since_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resumed": {
+            "type": "boolean"
+          },
+          "started_rules": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "active_rules",
+          "blocked",
+          "cancel_requested",
+          "consecutive_losses",
+          "daily_entries",
+          "day_high_equity",
+          "day_open_equity",
+          "ended_rules",
+          "loss_cooldown_remaining",
+          "paused_since_ns",
+          "resumed",
+          "started_rules"
+        ],
+        "type": "object"
+      },
+      "EntryControlTotals": {
+        "additionalProperties": false,
+        "properties": {
+          "blocked_entries": {
+            "type": "string"
+          },
+          "cancel_requests": {
+            "type": "string"
+          },
+          "paused_bars": {
+            "type": "string"
+          },
+          "pauses": {
+            "type": "string"
+          },
+          "resumptions": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blocked_entries",
+          "cancel_requests",
+          "paused_bars",
+          "pauses",
+          "resumptions"
+        ],
+        "type": "object"
+      },
       "ExitConditionGroup": {
         "additionalProperties": false,
         "properties": {
@@ -4117,6 +4220,16 @@
               "null"
             ]
           },
+          "entry_control": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EntryControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "equity": {
             "type": "string"
           },
@@ -4193,6 +4306,7 @@
           "cooldown_remaining",
           "effective_stop",
           "entry_atr",
+          "entry_control",
           "equity",
           "held_bars",
           "max_position_bps",
@@ -5792,7 +5906,10 @@
           "BREAKEVEN_STOP",
           "COOLDOWN",
           "MAX_HOLDING",
-          "SIGNAL_EXIT"
+          "SIGNAL_EXIT",
+          "ENTRY_RISK",
+          "ENTRY_BLOCKED",
+          "ENTRY_RESUMED"
         ],
         "type": "string"
       },
@@ -6976,6 +7093,9 @@
             },
             "type": "array"
           },
+          "entry_control": {
+            "$ref": "#/components/schemas/EntryControlTotals"
+          },
           "max_consecutive_losses": {
             "type": "string"
           },
@@ -6985,6 +7105,7 @@
         },
         "required": [
           "by_exit",
+          "entry_control",
           "max_consecutive_losses",
           "overall"
         ],

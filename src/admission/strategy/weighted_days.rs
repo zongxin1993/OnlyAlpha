@@ -86,6 +86,10 @@ fn official_three_day_insufficient_spot() {
 }
 
 #[test]
+fn official_three_day_window_cancel_spot() {
+    check_managed_spot("entry_end_minute");
+}
+#[test]
 fn official_three_day_timeout_spot() {
     check_managed_spot("max_pending_bars");
 }
@@ -203,6 +207,14 @@ fn official_three_day_channel_spot() {
     check_condition_spot("channel")
 }
 #[test]
+fn official_three_day_daily_loss_spot() {
+    check_condition_spot("max_daily_loss_bps")
+}
+#[test]
+fn official_three_day_daily_drawdown_spot() {
+    check_condition_spot("max_daily_drawdown_bps")
+}
+#[test]
 fn official_three_day_cooldown_spot() {
     check_condition_spot("cooldown")
 }
@@ -242,6 +254,14 @@ fn official_three_day_reentry_spot() {
 fn official_three_day_breakout_spot() {
     check_compound_spot("breakout")
 }
+#[test]
+fn official_three_day_ema_daily_spot() {
+    check_compound_spot("ema_daily")
+}
+#[test]
+fn official_three_day_macd_session_spot() {
+    check_compound_spot("macd_session")
+}
 fn check_compound_spot(example: &str) {
     use crate::worker::minute::{
         calculation::{self, official_history},
@@ -253,7 +273,12 @@ fn check_compound_spot(example: &str) {
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
-    calculation::validate_verified(metadata, &result, replay, official_history::check_compound)
+    let check = if matches!(example, "ema_daily" | "macd_session") {
+        official_history::check_daily
+    } else {
+        official_history::check_compound
+    };
+    calculation::validate_verified(metadata, &result, replay, check)
         .unwrap();
     crate::publication::check_signal_page(&result, &submitted, false, 3);
 }
@@ -273,6 +298,10 @@ fn check_condition_spot(example: &str) {
         official_history::check_condition(events, true, example)
     })
     .unwrap();
+    if matches!(example, "max_daily_loss_bps" | "max_daily_drawdown_bps") {
+        crate::publication::check_signal_page(&result, &submitted, false, 3);
+        return;
+    }
     let account = &result["economic_result"]["final_account"];
     // 2500.25 + (59000 - 59900) × 0.003，现货受控费率为零。
     assert_eq!(

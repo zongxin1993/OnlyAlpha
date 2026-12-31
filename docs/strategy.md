@@ -76,6 +76,20 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 - `breakeven_trigger_bps` 为正整数。最高收盘相对成本涨幅达到设定基点后启用保本线。可选的 `breakeven_offset_bps` 缺省为零，必须非负且小于触发基点，按成本上浮计算。仅在配置移动止损时可用正整数 `trailing_trigger_bps` 延迟启动，缺省自持仓可见起生效。激活后保护线不会随收盘价回落而下移。
 - `cooldown_bars` 为正整数。持仓由多转空仓后，首次观察到空仓的收盘回调计为第 1 根，连续 N 根不允许开仓，第 N+1 根按当时信号重新判断。仅提交卖单、买单到期或撤回不会启动冷却。
 
+**连续交易的开仓限制**适用于同一单标的分钟回测。参数均按整数冻结，缺省关闭。每个已闭合分钟先纳入当前可见的成交、仓位和账户总权益，再判断能否新增风险。多条规则同时生效时，依下表顺序报告第一个拦截原因，详情保留全部原因。
+
+| 参数 | 生效与解除 | 原因 |
+| --- | --- | --- |
+| `max_daily_entries` | 正整数。空仓首次变为多仓计一次。达到上限暂停至次日。持仓跨日不重复计数 | `daily-entry-limit` |
+| `max_daily_loss_bps` | 相对日初权益的跌幅达到指定基点，暂停至次日 | `daily-loss-limit` |
+| `max_daily_drawdown_bps` | 相对当日最高收盘权益的跌幅达到指定基点，暂停至次日 | `daily-drawdown-limit` |
+| `max_consecutive_losses`、`loss_cooldown_bars` | 成对正整数。连亏达到上限后，每次新亏损均从观察到清仓的当根起暂停 N 根，第 N+1 根解除。持平或盈利中断连亏 | `loss-cooldown` |
+| `entry_start_minute`、`entry_end_minute` | 成对设置一个 UTC 开仓时段。起点 0 至 1439，终点 0 至 1440，左闭右开，起止不得相同。起点较大时跨午夜 | `outside-entry-window` |
+
+按收盘回调的 UTC 日期计数，00:00 收盘权益同时作为新日基准和初始高点，首日从空仓初始权益开始。两个权益阈值均取 1 至 10000，按原始金额比较，触线后当天反弹也不解除。只在清仓后比较本轮开仓前后两次空仓总权益，包含已入账手续费和资金费，不使用可用余额。日界不重置连亏、连亏暂停或普通冷却。
+
+时段限制约束发出开仓意图的收盘时刻。已确认在途买单先按超时规则处理，限制生效时请求撤回剩余买量（`risk-entry-cancel`），然后才考虑反向信号撤单。成交可能先于撤单确认，仍按实际成交入账。未知或撤单中继续等待。已有卖单和止损、平仓、减仓沿原路径处理。原有冷却、重新触发、资金及市场规则仍须满足。恢复后只评估当时信号，不补发历史信号。
+
 [单因子现货](../examples/strategy/threshold_spot_strategy.rs)和[单因子永续](../examples/strategy/threshold_usdm_strategy.rs)绑定一个已认证的 `signal`。默认高于 `open_threshold` 时空仓开多，低于 `close_threshold` 时平多。两个阈值使用因子本身的单位，可为负数。默认方向或显式指定 `signal_direction=1` 时开仓阈值不得小于平仓阈值。指定 `signal_direction=-1` 时开仓阈值不得大于平仓阈值，严格低于开仓阈值开多，严格高于平仓阈值平多。等于边界、预热缺值、区间内或有未完成委托时维持。阈值变化须重新发布。
 
 [现货](../examples/strategy/weighted_spot_strategy.rs)与[永续](../examples/strategy/weighted_usdm_strategy.rs)权重组合入口读取[冻结修订](manual-backtest-strategy-validation.md#分钟权重组合)的原始信号，按研究相同的定点口径求和。默认空仓且组合为正时开多，持有多仓且组合为负时按实际持仓清仓。零值、缺值、已有在途委托或已满足方向时维持。永续只用单向多仓，卖出须为 `ReduceOnly`。两市场期末都只让剩余挂单到期，保留实际仓位。

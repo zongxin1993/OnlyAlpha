@@ -82,6 +82,7 @@ pub(crate) struct Trace {
     conditions: Vec<Point>,
     sizing: Vec<Point>,
     protection: Vec<Point>,
+    entry_control: Vec<Point>,
     pub(crate) risk: Value,
     fees: Vec<Point>,
     nav: Vec<Point>,
@@ -89,7 +90,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(7)
+            .checked_mul(8)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -116,6 +117,7 @@ impl Trace {
             conditions: Vec::with_capacity(bars),
             sizing: Vec::with_capacity(bars),
             protection: Vec::with_capacity(bars),
+            entry_control: Vec::with_capacity(bars),
             risk: Value::Null,
             fees: Vec::with_capacity(fills),
         })
@@ -134,6 +136,18 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        let control = &state["entry_control"];
+        // 比较实际生效的开仓限制，未触发的配置只出现在参数差异中。
+        if !control["paused_since_ns"].is_null() {
+            self.entry_control.push(point(
+                at,
+                &json!([
+                    control["active_rules"],
+                    control["blocked"],
+                    control["cancel_requested"]
+                ]),
+            ));
+        }
         let opening = if row["action"] == "BUY" {
             row["order_quantity"].clone()
         } else if !perpetual
@@ -319,7 +333,8 @@ impl Trace {
         };
         let position = position_difference(&self.positions, &other.positions);
         Ok(
-            json!({"sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
+            json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
+            "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
         "position_ns":position["applied_ns"],"fee_ns":first(&self.fees,&other.fees),"nav_ns":first(&self.nav,&other.nav)}),
@@ -358,6 +373,28 @@ fn sizing_keeps_spot_targets_rejected_before_the_order() {
     let d = a.compare(&b).unwrap();
     assert_eq!(d["sizing_ns"], "7");
     assert!(d["order_ns"].is_null());
+}
+#[cfg(test)]
+#[test]
+fn first_pause_can_precede_a_changed_order_or_signal() {
+    let (mut a, mut b) = (Trace::sample(), Trace::sample());
+    for (trace, control) in [
+        (&mut a, Value::Null),
+        (
+            &mut b,
+            json!({"paused_since_ns":"7","active_rules":["daily-loss-limit"],"blocked":false,"cancel_requested":false}),
+        ),
+    ] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"7","reason":"hold","management":{"entry_control":control}}),
+                false,
+            )
+            .unwrap();
+    }
+    let difference = a.compare(&b).unwrap();
+    assert_eq!(difference["entry_control_ns"], "7");
+    assert!(difference["signal_ns"].is_null() && difference["order_ns"].is_null());
 }
 #[cfg(test)]
 #[test]

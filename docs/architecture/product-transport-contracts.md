@@ -164,7 +164,7 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 `target` 包含 `entry_point`、`market` 和 `instrument_id`。现货用 `BINANCE_SPOT`，可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`threshold_spot_strategy`、`dual_spot_strategy`、`conditional_spot_strategy`、`weighted_spot_strategy`。永续用 `BINANCE_USDM` 和 `BTCUSDT-PERP.BINANCE`，可选 `moving_average_usdm_strategy`、`official_minute_usdm_day_long`、`threshold_usdm_strategy`、`dual_usdm_strategy`、`conditional_usdm_strategy`、`weighted_usdm_strategy`。策略数量、限价和信号时间见[分钟策略](../strategy.md)。`strategy_parameters` 中的固定数量和限价使用正的规范十进制字符串，如 `{"decimal":"0.003"}`，整分钟 UTC 纳秒使用 `{"integer":"1796140560000000000"}`。
 
-两市使用同一组模板 ID。基础入口为 `average`、`threshold`、`dual` 和 `blend`。组合条件为 `ema_trend`、`macd_trend`、`reentry`、`breakout`，带保护配置的变体为 `ema_risk`、`macd_protected`、`reentry_atr`、`breakout_risk`。各别名传 `factor_confirmation_command_id` 和 `factor_publication_command_id`。模板填入周期，收盘价须绑定可复核的 `$close`。计划仍须经原有预览、保存、发布和回测步骤。见[双市场样例](../manual-backtest-strategy-validation.md)。
+两市使用同一组模板 ID。基础入口为 `average`、`threshold`、`dual` 和 `blend`。组合条件为 `ema_trend`、`macd_trend`、`reentry`、`breakout`，带保护配置的变体为 `ema_risk`、`macd_protected`、`reentry_atr`、`breakout_risk`。`ema_daily` 和 `macd_session` 演示[连续交易的开仓限制](../strategy.md#分钟回测策略)。各别名传 `factor_confirmation_command_id` 和 `factor_publication_command_id`。模板填入周期，收盘价须绑定可复核的 `$close`。计划仍须经原有预览、保存、发布和回测步骤。见[双市场样例](../manual-backtest-strategy-validation.md)。
 
 要求查询把现货 `target_quantity` 或永续 `quantity` 标为 `size`。四种互斥表示见[开仓规模](../strategy.md#分钟回测策略)。固定金额用 `{"notional":"200"}`，权益比例用 `{"equity_bps":"2000"}`，单笔风险用 `{"risk_bps":"10"}`，预览、保存、回读和研究转换共用该表示。两种版本比较都返回 `configuration_changes`，其中 `conditions` 按条款路径列出左右值，`management` 列出变更的保护与委托参数，缺项为 null。`size_changed`、`left_size`、`right_size` 保留数量单位与金额单位的区别。
 
@@ -173,6 +173,8 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 [条件策略](../manual-backtest-strategy-validation.md#条件策略)要求 `strategy_parameters.conditions` 同时给出 `entry` 和 `exit`。查询要求时 `factor_aliases` 返回空数组，实际别名由条件确定。`requires_saved_blend` 为 false。每组允许一层 `ALL` 或 `ANY` 子组。外层可设 `confirm_bars` 和 `on_change`，只有开仓外层可设 `rearm_after_close`。条件组不接收脚本文本。预览时会检查冻结定义能否放入手工回测的 256 KiB 记录。
 
 独立开平策略要求 `open_threshold`、`close_threshold` 两项十进制参数及 `entry_direction`、`exit_direction` 两项整数参数。每项方向单独指定，1 为严格大于，−1 为严格小于。分钟限价策略可单独提交 `max_pending_bars`、`cancel_on_reverse`、`take_profit_bps`、`stop_loss_bps`、`trailing_stop_bps`、`cooldown_bars`、`max_holding_bars`，按组合约束可设 `max_position_bps`、`breakeven_trigger_bps`、`breakeven_offset_bps`、`trailing_trigger_bps`，条件策略还支持 `stop_atr_milli` 和 `trailing_atr_milli`，均用带 `integer` 标签的整数文本。定义、触发顺序与缺省行为见[分钟回测策略](../strategy.md#分钟回测策略)。
+
+开仓限制可选 `max_daily_entries`、`max_daily_loss_bps`、`max_daily_drawdown_bps`。`max_consecutive_losses` 与 `loss_cooldown_bars` 同时设置。`entry_start_minute` 与 `entry_end_minute` 同时设置，使用 UTC 日内分钟。七项都是带 `integer` 标签的整数文本。
 
 单因子阈值策略的 `factors` 只绑定 `signal`，可传本人因子修订的精确参数，`blend` 传 null。给定 ROC 的开仓阈值 `"open_threshold":{"decimal":"2"}` 和平仓阈值 `"close_threshold":{"decimal":"-1"}`，分别表示大于 2% 时开多、小于 −1% 时平多。可选的 `signal_direction` 取整数文本 `"1"` 或 `"-1"`。后者在低于开仓阈值时开多，高于平仓阈值时平多。阈值按[策略规则](../strategy.md#分钟回测策略)检查。
 
@@ -251,11 +253,19 @@ CLI、HTTP 和 MCP 交付同一份派生统计。随结果标明 Run、Attempt�
 
 可选的 `filter` 默认 `ALL`。按委托方向筛选用 `OPEN`（买入）或 `CLOSE`（卖出），按结果用 `FILLED`、`UNFILLED`（含在途冲突、现货限价规则阻断、被拒或到期）或 `NO_ORDER`（未触发）。改变筛选条件要从首页开始。`total` 是命中行数。`order_quantity` 取原意图或待撮合信号数量，`limit_price` 仅限价单有值。`wait_ns` 是信号收盘到成交入账的纳秒数，未成交时为 null。
 
+开仓意图被限制拦截的行也属于 `NO_ORDER`。此时条件的 `entry.triggered` 可以为真，最终没有发出委托，故不增加 `summary.trigger_count`。
+
+永续的开仓限制解除时，若已到资金费结算槽且尚未入账，Runtime 仍会拒绝新增敞口。信号以 `REJECTED` 和 `unfilled_reason=MEMORY_PERPETUAL_FUNDING_UNRESOLVED` 计入触发和未成交统计，无订单 ID 或成交，不进入委托数。减仓不受此限制。结算后重新评估当时的信号。
+
+分钟信号的 `management.entry_control` 在启用开仓限制时提供日内开仓次数、日初和当日最高收盘权益、连亏次数及含当前柱的剩余暂停柱数。`active_rules`、`started_rules`、`ended_rules` 分列当前、开始和解除的原因。`paused_since_ns` 记录本次连续暂停的起点，最后一条限制解除时 `resumed` 为真。各事件的时刻取本行 `timestamp_ns`。普通冷却、信号和准入仍独立判断。
+
+`ENTRY_RISK` 筛选规则开始、解除、拦截开仓和请求撤回买单的行。`ENTRY_BLOCKED` 只含实际开仓意图被拦截的行（`blocked`），这些行没有委托，不进入成交率分母。`ENTRY_RESUMED` 只含最后一条限制解除的行。发起风险撤单时 `cancel_requested` 为真，原买单的撤单原因是 `risk-entry-cancel`。
+
 已受理的分钟限价单在原信号行带 `lifecycle`。按时间依次读取 `submitted_ns`、`accepted_ns`、`first_eligible_close_ns`、`cancel_requested_ns` 和 `terminal_ns`，可空项表示未发生。`waiting_bars` 从提交起按可撮合的完整分钟计数，撤单时截至申请，排除等待确认的时间。另有终态原因 `terminal_reason`、持仓周期 `cycle`、平仓决策原因 `exit_reason`。买单未成交时无持仓周期。可按 `CANCELLED`、`EXPIRED`、`REJECTED` 过滤终态，按 `PENDING_TIMEOUT`、`REVERSE_ENTRY` 过滤撤单，按 `STOP_LOSS`、`BREAKEVEN_STOP`、`TRAILING_STOP`、`TAKE_PROFIT`、`MAX_HOLDING`、`SIGNAL_EXIT` 过滤平仓原因。`COOLDOWN` 筛选平仓后冷却的收盘行。更换条件从首页读取。
 
 分钟信号的 `management` 给出当时的收盘、权益、持仓量、成本、持仓柱数、峰值收盘、止损线、止盈线、移动止损线、当前柱处理后的剩余冷却柱数和目标名义金额。开仓时还可读取 `entry_atr`、`risk_budget`、`max_position_bps`、`planned_stop` 和 `planned_risk`，持仓时给出 `breakeven_stop` 和 `effective_stop`。`BREAKEVEN_STOP` 单独筛选保本退出。配合 `order_quantity` 核对实际委托量。无对应事实的字段为 null。`backtest_positions` 通过 `source_signal` 关联原信号。`backtest_analysis` 每个已平仓周期的 `attribution` 提供[逐轮归因](../backtest_result.md#订单和策略差异)。
 
-条件策略的信号行包含 `conditions`。其中 `entry` 与 `exit` 各自返回组合方式、整体 `matched` 和每项 `clause` 的 `left_value`、`right_value`、`previous_left`、`previous_right`、`matched`。子组保留层级。交叉比较额外返回前值。外层提供 `confirmed_bars`、`required_bars` 和 `triggered`，`waiting_for_reset` 标明平仓后是否仍需等条件失效。未就绪的匹配结果为 null。未触发时 `no_signal_reason` 区分 `INPUT_NOT_READY`、`ENTRY_NOT_MATCHED`、`EXIT_NOT_MATCHED`、`PENDING_ORDER`、`COOLDOWN`、`CONFIRMING`、`WAITING_FOR_RESET`、`WAITING_FOR_CHANGE`、`ATR_NOT_READY`、`INVALID_STOP_DISTANCE`、`SIZE_BELOW_STEP` 和 `SIZE_OUT_OF_RANGE`。后两项分别表示预算不足一个数量步长、换算量超出目标精度。ATR 缺失或非正、初始止损距离不小于买入限价也会分别记录原因，均不创建委托。订单拒绝和未成交继续看 `unfilled_reason`。
+条件策略的信号行包含 `conditions`。其中 `entry` 与 `exit` 各自返回组合方式、整体 `matched` 和每项 `clause` 的 `left_value`、`right_value`、`previous_left`、`previous_right`、`matched`。子组保留层级。交叉比较额外返回前值。外层提供 `confirmed_bars`、`required_bars` 和 `triggered`，`waiting_for_reset` 标明平仓后是否仍需等条件失效。未就绪的匹配结果为 null。未触发时 `no_signal_reason` 区分 `INPUT_NOT_READY`、`ENTRY_NOT_MATCHED`、`EXIT_NOT_MATCHED`、`PENDING_ORDER`、`ENTRY_BLOCKED`（开仓意图被拦截）、`RISK_ENTRY_CANCEL`（本柱请求风险撤单）、`COOLDOWN`、`CONFIRMING`、`WAITING_FOR_RESET`、`WAITING_FOR_CHANGE`、`ATR_NOT_READY`、`INVALID_STOP_DISTANCE`、`SIZE_BELOW_STEP` 和 `SIZE_OUT_OF_RANGE`。后两项分别表示预算不足一个数量步长、换算量超出目标精度。ATR 缺失或非正、初始止损距离不小于买入限价也会分别记录原因，均不创建委托。订单拒绝和未成交继续看 `unfilled_reason`。
 
 `compare_backtests` 仅在 `same_inputs` 为真时给出 `first_divergence`。`sizing_ns` 和 `protection_ns` 定位首个仓位计算和保护线差异。`signal_ns`、`order_ns`、`terminal_ns`、`trade_ns`、`position_ns`、`fee_ns`、`nav_ns` 分别定位首次不同的回调、下单、终态、成交入账、持仓变化、手续费和收盘权益。相同项为 null。`first_divergence.signal` 在首个不同信号处给出 `left`、`right` 两侧因子、条件、决策原因、目标和委托摘要。`condition_ns` 和 `condition` 定位首次条件判定差异。`position` 给出首次实际持仓差异的入账时刻及两侧数量。`cycle` 按闭仓序号比较首个不同周期，给出开平时间、数量、成交笔数、费用和净盈亏，缺少的一侧为 null。金额差继续使用右侧减左侧。
 

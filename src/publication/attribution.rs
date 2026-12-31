@@ -241,6 +241,11 @@ impl Outcomes {
 
 #[derive(Default)]
 pub(in crate::publication) struct RiskSummary {
+    pauses: usize,
+    paused_bars: usize,
+    resumptions: usize,
+    blocked_entries: usize,
+    cancel_requests: usize,
     flows: Option<Vec<(i128, Decimal)>>,
     entry: Option<(i128, Value)>,
     next: usize,
@@ -261,6 +266,16 @@ impl RiskSummary {
         row: &Value,
         positions: &[Value],
     ) -> Result<()> {
+        let control = &row["management"]["entry_control"];
+        if !control.is_null() {
+            if !control["paused_since_ns"].is_null() {
+                self.paused_bars += 1;
+                self.pauses += usize::from(control["paused_since_ns"] == row["timestamp_ns"]);
+            }
+            self.resumptions += usize::from(control["resumed"] == true);
+            self.blocked_entries += usize::from(control["blocked"] == true);
+            self.cancel_requests += usize::from(control["cancel_requested"] == true);
+        }
         for trade in array(&row["trades"])? {
             let position = positions.get(self.next).ok_or(Error::Integrity)?;
             ensure(position["trade"] == *trade)?;
@@ -301,7 +316,10 @@ impl RiskSummary {
             .map(|(reason, data)| json!({"reason":reason,"outcomes":data.record()}))
             .collect::<Vec<_>>();
         Ok(
-            json!({"overall":self.all.record(),"max_consecutive_losses":self.longest.to_string(),"by_exit":groups}),
+            json!({"overall":self.all.record(),"max_consecutive_losses":self.longest.to_string(),"by_exit":groups,
+                "entry_control":{"pauses":self.pauses.to_string(),"paused_bars":self.paused_bars.to_string(),
+                    "resumptions":self.resumptions.to_string(),"blocked_entries":self.blocked_entries.to_string(),
+                    "cancel_requests":self.cancel_requests.to_string()}}),
         )
     }
 }

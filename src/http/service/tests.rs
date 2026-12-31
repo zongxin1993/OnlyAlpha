@@ -450,7 +450,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
         "configuration_changes":{"management":[],"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},
-        "left_risk":null,"right_risk":null,"first_divergence":{"sizing_ns":null,"protection_ns":null,"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "left_risk":null,"right_risk":null,"first_divergence":{"entry_control_ns":null,"sizing_ns":null,"protection_ns":null,"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
@@ -1664,7 +1664,7 @@ fn strict_grants_and_exact_protocol_values() {
         .record()
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
-    assert_eq!(listing["items"].as_array().unwrap().len(), 12);
+    assert_eq!(listing["items"].as_array().unwrap().len(), 14);
     assert!(decode::<StrategyTemplates>(&listing).is_ok());
     check_factor_roles();
     check_report_responses();

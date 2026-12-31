@@ -2,6 +2,7 @@
 pub mod callback;
 pub mod conditions;
 pub mod definition;
+pub mod entry;
 pub mod freeze;
 pub mod limits;
 pub mod management;

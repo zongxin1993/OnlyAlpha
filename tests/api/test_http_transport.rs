@@ -920,7 +920,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert_eq!(schemas["SignalFilter"]["enum"], json!([
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
-                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT"
+                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
+                    "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED"
                 ]));
             fields("SignalSummary", &[
                 "bar_count", "trigger_count", "no_order_count", "open_count", "close_count",
@@ -1259,13 +1260,17 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     fields("ConditionEvidence",&["entry","exit","waiting_for_reset","no_signal_reason"]);
     fields("GroupEvidence",&["mode","matched","items","confirmed_bars","required_bars","triggered"]);
-    fields("PositionManagement",&["equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
+    fields("PositionManagement",&["entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
+    fields("EntryControl", &["daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
+        "active_rules","started_rules","ended_rules","paused_since_ns","resumed","blocked","cancel_requested"]);
+    fields("EntryControlTotals", &["pauses","paused_bars","resumptions","blocked_entries","cancel_requests"]);
+    fields("StrategyRisk", &["overall","max_consecutive_losses","by_exit","entry_control"]);
     fields("ConfigurationChanges",&["conditions","management","size_changed","left_size","right_size"]);
     fields("CycleAttribution",&["risk","entry","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
-        "sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+        "entry_control_ns","sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
     ]);
     fields(
         "BacktestSignalRow",&["conditions","management","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);

@@ -154,7 +154,124 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["definition"]["params"]["cooldown_bars"]["integer"] == 2160 {
+    let verified_stats = || {
+        let mut verified = stats.clone();
+        verified["publication_fingerprint"] = json!(hash(&payload["economic_result"]));
+        verified["instrument_id"] = json!(if perpetual {
+            crate::integration::USDM_INSTRUMENT
+        } else {
+            "BTCUSDT.BINANCE"
+        });
+        verified["start_ns"] = json!(
+            (rows[0]["timestamp_ns"]
+                .as_str()
+                .unwrap()
+                .parse::<i64>()
+                .unwrap()
+                - 60_000_000_000)
+                .to_string()
+        );
+        verified["end_ns"] = rows.last().unwrap()["timestamp_ns"].clone();
+        verified
+    };
+    if input["definition"]["params"]
+        .get("max_daily_entries")
+        .is_some()
+    {
+        check_entry_control(
+            &rows,
+            &members,
+            &verified_stats(),
+            &input["definition"]["params"],
+        );
+    } else if input["definition"]["params"]["max_daily_loss_bps"]["integer"] == 1
+        || input["definition"]["params"]["max_daily_drawdown_bps"]["integer"] == 1
+    {
+        // 单独使用一条权益限制。第一笔买入后触线，允许卖出，空仓后持续拦截到日界。
+        let reason = if input["definition"]["params"]
+            .get("max_daily_loss_bps")
+            .is_some()
+        {
+            "daily-loss-limit"
+        } else {
+            "daily-drawdown-limit"
+        };
+        assert_eq!(rows[0]["action"], "BUY");
+        assert_eq!(rows[1]["action"], "SELL");
+        assert_eq!(
+            rows[1]["management"]["entry_control"]["started_rules"],
+            json!([reason])
+        );
+        for r in &rows[if perpetual { 3 } else { 2 }..1439] {
+            assert_eq!(r["reason"], reason);
+            assert_eq!(r["management"]["entry_control"]["blocked"], true);
+            assert!(r["order_id"].is_null());
+        }
+        let midnight = &rows[1439];
+        let control = &midnight["management"]["entry_control"];
+        assert_eq!(control["blocked"], false);
+        for key in ["day_open_equity", "day_high_equity"] {
+            assert_eq!(
+                amount(&control[key]).unwrap(),
+                amount(&midnight["management"]["equity"]).unwrap()
+            );
+        }
+        assert_eq!(midnight["management"]["entry_control"]["resumed"], true);
+        assert_eq!(
+            midnight["management"]["entry_control"]["ended_rules"],
+            json!([reason])
+        );
+        assert_eq!(midnight["action"], "BUY");
+        if perpetual {
+            assert_eq!(midnight["order_status"], "REJECTED");
+            assert_eq!(
+                midnight["unfilled_reason"],
+                "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
+            );
+            assert!(
+                midnight["order_id"].is_null() && array(&midnight["trades"]).unwrap().is_empty()
+            );
+            assert_eq!(rows[1440]["action"], "BUY");
+            assert!(rows[1440]["order_id"].is_string());
+        } else {
+            assert!(midnight["order_id"].is_string());
+        }
+    } else if input["definition"]["params"]
+        .get("entry_end_minute")
+        .is_some()
+    {
+        // 00:01 提交未成交买单，00:02 时段结束，原单只撤一次。每日 00:00 重新允许开仓。
+        assert_eq!(fills, 0);
+        assert_eq!(rows[0]["lifecycle"]["terminal_reason"], "risk-entry-cancel");
+        assert_eq!(
+            rows[0]["lifecycle"]["cancel_requested_ns"],
+            rows[1]["timestamp_ns"]
+        );
+        assert_eq!(
+            rows[1]["management"]["entry_control"]["cancel_requested"],
+            true
+        );
+        assert!(
+            rows.iter()
+                .all(|r| r["management"]["entry_control"]["daily_entries"] == "0")
+        );
+        let trace = Trace::read(&members, &verified_stats(), &report_manager()).unwrap();
+        assert_eq!(
+            trace.risk["entry_control"],
+            json!({"pauses":"3","paused_bars":"4314",
+            "resumptions":"3","blocked_entries":"0","cancel_requests":"1"})
+        );
+        for (offset, indices) in [(0, [1, 1439, 1441]), (3, [2879, 2881, 4319])] {
+            let events =
+                signals::report(test_projection(), &members, &stats, "ENTRY_RISK", offset, 3)
+                    .unwrap();
+            assert_eq!(events["total"], "6");
+            for (event, index) in array(&events["items"]).unwrap().iter().zip(indices) {
+                assert_eq!(event, &rows[index]);
+            }
+            assert_eq!(array(&events["items"]).unwrap().len(), 3);
+        }
+    } else if input["definition"]["params"]["cooldown_bars"]["integer"] == 2160 {
         assert_eq!(fills, 4);
         let executed = rows
             .iter()
@@ -275,23 +392,7 @@ pub(crate) fn check_signal_page(
             }
         }
         assert!(executed[2].0 > executed[1].0 + 2160);
-        let mut verified = stats.clone();
-        verified["publication_fingerprint"] = json!(hash(&payload["economic_result"]));
-        verified["instrument_id"] = json!(if perpetual {
-            crate::integration::USDM_INSTRUMENT
-        } else {
-            "BTCUSDT.BINANCE"
-        });
-        verified["start_ns"] = json!(
-            (rows[0]["timestamp_ns"]
-                .as_str()
-                .unwrap()
-                .parse::<i64>()
-                .unwrap()
-                - 60_000_000_000)
-                .to_string()
-        );
-        verified["end_ns"] = rows.last().unwrap()["timestamp_ns"].clone();
+        let verified = verified_stats();
         let page = analysis::analyze(test_projection(), &members, &verified, 0, 2).unwrap();
         if input["definition"]["params"]
             .get("stop_atr_milli")
@@ -814,6 +915,88 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_entry_control(rows: &[Value], members: &[Member], stats: &Value, params: &Value) {
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    let closed = array(&details["items"]).unwrap();
+    let session = params.get("entry_start_minute").is_some();
+    let mut streak = 0;
+    let mut exits = 0;
+    let mut daily = 0;
+    let mut blocked = 0;
+    let mut resumes = 0;
+    let mut paused = false;
+    let mut release = 0;
+    let mut day_open = amount(&stats["initial_equity"]).unwrap();
+    let mut peak = day_open.clone();
+    for (i, row) in rows.iter().enumerate() {
+        let state = &row["management"];
+        let control = &state["entry_control"];
+        let minute = (i + 1) % 1440;
+        let equity = amount(&state["equity"]).unwrap();
+        if minute == 0 {
+            daily = 0;
+            day_open = equity.clone();
+            peak = equity.clone();
+        }
+        peak = peak.max(equity);
+        assert_eq!(amount(&control["day_open_equity"]).unwrap(), day_open);
+        assert_eq!(amount(&control["day_high_equity"]).unwrap(), peak);
+        if i > 0 {
+            let prev = &rows[i - 1];
+            if prev["order_status"] == "FILLED" {
+                assert_eq!(prev["trades"][0]["applied_ns"], row["timestamp_ns"]);
+                if prev["action"] == "BUY" {
+                    daily += 1;
+                    assert_eq!(daily, 1);
+                } else {
+                    let net = amount(&closed[exits]["attribution"]["pnl_after_funding"]).unwrap();
+                    streak = if net < 0 { streak + 1 } else { 0 };
+                    if session && streak >= 2 {
+                        release = i + 120;
+                    }
+                    exits += 1;
+                }
+            }
+        }
+        assert_eq!(control["daily_entries"], daily.to_string());
+        assert_eq!(control["consecutive_losses"], streak.to_string());
+        assert_eq!(
+            control["loss_cooldown_remaining"],
+            release.saturating_sub(i).to_string()
+        );
+        let outside = session && (120..1320).contains(&minute);
+        let active = daily == 1 || outside || i < release;
+        assert_eq!(control["paused_since_ns"].is_string(), active);
+        assert_eq!(control["resumed"], paused && !active);
+        resumes += usize::from(paused && !active);
+        paused = active;
+        if row["action"] == "BUY" {
+            assert!(!active);
+        }
+        if control["blocked"] == true {
+            assert!(active && row["action"].is_null() && row["order_id"].is_null());
+            assert_eq!(row["conditions"]["entry"]["triggered"], true);
+            assert_eq!(row["conditions"]["no_signal_reason"], "ENTRY_BLOCKED");
+            if blocked == 0 {
+                crate::http::assert_signal_row(row);
+            }
+            blocked += 1;
+        }
+    }
+    assert!(blocked > 0 && resumes > 0);
+    assert_eq!(exits, closed.len());
+    let totals = &trace.risk["entry_control"];
+    assert_eq!(totals["blocked_entries"], blocked.to_string());
+    assert_eq!(totals["resumptions"], resumes.to_string());
+    assert!(trace.compare(&trace).unwrap()["entry_control_ns"].is_null());
+    for (filter, total) in [("ENTRY_BLOCKED", blocked), ("ENTRY_RESUMED", resumes)] {
+        let report = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(report["total"], total.to_string());
+    }
 }
 
 #[cfg(test)]

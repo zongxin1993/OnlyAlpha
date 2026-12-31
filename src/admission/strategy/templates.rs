@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 12] = [
+const CATALOG: [(&str, &str); 14] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -15,6 +15,8 @@ const CATALOG: [(&str, &str); 12] = [
     ("macd_protected", "MACD 趋势与保本移动止损"),
     ("reentry_atr", "布林带回归与 ATR 止损"),
     ("breakout_risk", "唐奇安突破与 ATR 移动止损"),
+    ("ema_daily", "EMA 趋势与日内风险限制"),
+    ("macd_session", "MACD 跨午夜开仓与连亏暂停"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -37,8 +39,8 @@ fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
 fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Value> {
     let variant = id;
     let id = match variant {
-        "ema_risk" => "ema_trend",
-        "macd_protected" => "macd_trend",
+        "ema_risk" | "ema_daily" => "ema_trend",
+        "macd_protected" | "macd_session" => "macd_trend",
         "reentry_atr" => "reentry",
         "breakout_risk" => "breakout",
         other => other,
@@ -136,8 +138,20 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             params["conditions"] = json!({"entry":entry,"exit":{"mode":"ANY","items":[exit]}});
         }
     }
-    if variant != id {
-        let integer = |n: i64| json!({"integer":n.to_string()});
+    let integer = |n: i64| json!({"integer":n.to_string()});
+    if matches!(variant, "ema_daily" | "macd_session") {
+        params["max_daily_entries"] = integer(1);
+        params["max_holding_bars"] = integer(30);
+        if variant == "ema_daily" {
+            params["max_daily_loss_bps"] = integer(300);
+            params["max_daily_drawdown_bps"] = integer(500);
+        } else {
+            params["entry_start_minute"] = integer(1320);
+            params["entry_end_minute"] = integer(120);
+            params["max_consecutive_losses"] = integer(2);
+            params["loss_cooldown_bars"] = integer(120);
+        }
+    } else if variant != id {
         params
             .as_object_mut()
             .ok_or(Error::Corrupt)?
@@ -277,7 +291,12 @@ pub(crate) fn sample(spot: bool, id: &str) -> (Value, BTreeMap<String, StrategyP
         .take();
     item["target"]["market"] = json!(if spot { "SPOT" } else { "USDM" });
     // 仅回测夹具延长冷却，以便逐笔核对两轮入场和退出。
-    item["strategy_parameters"]["cooldown_bars"] = json!({"integer":"2160"});
+    if item["strategy_parameters"]
+        .get("max_daily_entries")
+        .is_none()
+    {
+        item["strategy_parameters"]["cooldown_bars"] = json!({"integer":"2160"});
+    }
     let rules = strategy_requirements(&item["target"]).unwrap();
     let params =
         super::product::parse_trade_parameters(&item, &rules, text(&rules["entry_point"]).unwrap())

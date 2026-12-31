@@ -187,6 +187,19 @@ impl Totals {
             "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
             "COOLDOWN" => row["reason"] == "cooldown",
+            "ENTRY_RISK" => {
+                let risk = &row["management"]["entry_control"];
+                risk["started_rules"]
+                    .as_array()
+                    .is_some_and(|v| !v.is_empty())
+                    || risk["ended_rules"]
+                        .as_array()
+                        .is_some_and(|v| !v.is_empty())
+                    || risk["blocked"] == true
+                    || risk["cancel_requested"] == true
+            }
+            "ENTRY_BLOCKED" => row["management"]["entry_control"]["blocked"] == true,
+            "ENTRY_RESUMED" => row["management"]["entry_control"]["resumed"] == true,
             "MAX_HOLDING" => row["reason"] == "max-holding",
             "SIGNAL_EXIT" => {
                 (row["action"] == "SELL"
@@ -384,7 +397,10 @@ fn lifecycle(
         let reason = text(&row["decision"]["reason"])?;
         ensure(
             row["timestamp_ns"] == cancel
-                && matches!(reason, "pending-timeout" | "reverse-entry")
+                && matches!(
+                    reason,
+                    "pending-timeout" | "reverse-entry" | "risk-entry-cancel"
+                )
                 && row["open_orders"][0]["request_id"] == snapshot["request_id"]["value"],
         )?;
         (Some(cancel), reason.to_owned())
@@ -426,6 +442,7 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
+    entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     peak: Option<OnlyDecimal>,
     held: Option<u64>,
@@ -468,6 +485,25 @@ impl HoldingTrace {
             _ => return Err(Error::Integrity),
         };
         let show = |n: &OnlyDecimal| n.as_big_decimal().normalized().to_plain_string();
+        let entry_control = if rules.manages_entries() {
+            let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+            let state = self
+                .entries
+                .advance(rules, at, &equity, cost.is_some())
+                .map_err(|_| Error::Integrity)?;
+            let reason = text(&row["decision"]["reason"])?;
+            json!({
+                "daily_entries":state.daily_entries.to_string(),
+                "day_open_equity":show(&state.day_open),"day_high_equity":show(&state.day_high),
+                "consecutive_losses":state.consecutive_losses.to_string(),
+                "loss_cooldown_remaining":state.loss_cooldown_remaining.to_string(),
+                "active_rules":state.active,"started_rules":state.started,"ended_rules":state.ended,
+                "paused_since_ns":state.paused_since_ns.map(|n|n.to_string()),"resumed":state.resumed,
+                "blocked":state.block()==Some(reason),"cancel_requested":reason=="risk-entry-cancel"
+            })
+        } else {
+            Value::Null
+        };
         let size = definition
             .params()
             .get(if spot { "target_quantity" } else { "quantity" })
@@ -547,7 +583,7 @@ impl HoldingTrace {
             None
         };
         Ok(
-            json!({"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+            json!({"entry_control":entry_control,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
@@ -656,6 +692,10 @@ fn minute(
                 previous = Some(values);
                 let pending = !array(&row["open_orders"])?.is_empty();
                 evidence["no_signal_reason"] = match signal.row["reason"].as_str() {
+                    _ if signal.row["management"]["entry_control"]["blocked"] == true => {
+                        json!("ENTRY_BLOCKED")
+                    }
+                    Some("risk-entry-cancel") => json!("RISK_ENTRY_CANCEL"),
                     Some("cooldown") => json!("COOLDOWN"),
                     Some("condition-hold") if pending => json!("PENDING_ORDER"),
                     Some("condition-hold")
@@ -701,6 +741,8 @@ fn minute(
             if !row["decision"]["blocked"].is_null() {
                 ensure(
                     order.is_none()
+                        && (row["decision"]["blocked"] != "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
+                            || intent["side"] == "BUY")
                         && matches!(
                             (spot, row["decision"]["blocked"].as_str()),
                             (_, Some("EXECUTION_RISK_DENIED"))
@@ -708,6 +750,7 @@ fn minute(
                                     false,
                                     Some(
                                         "EXECUTION_MARKET_LIMIT_RULES"
+                                            | "MEMORY_PERPETUAL_FUNDING_UNRESOLVED"
                                             | "EXECUTION_MARGIN_NOTIONAL_DOMAIN"
                                     )
                                 )
