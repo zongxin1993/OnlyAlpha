@@ -6,7 +6,8 @@ use bigdecimal::{BigDecimal, RoundingMode};
 // 从官方成交柱独立运行研究 Worker，核对回测两个日界及检查点恢复前后的所有信号。
 pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     let days = research_days(perpetual);
-    let multi = events[0]["factors"].get("bop").is_some();
+    let volume = events[0]["factors"].get("atr").is_some();
+    let multi = events[0]["factors"].get("bop").is_some() || volume;
     let rows = days
         .iter()
         .flatten()
@@ -35,7 +36,20 @@ pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     input["sampling"]["replicates"] = json!(400);
     input["rows"] = Value::Array(rows);
     let mut assets = Vec::new();
-    if multi {
+    if volume {
+        for (name, source) in crate::factor_build::VOLUME_ASSETS {
+            assets.push((
+                name,
+                source,
+                if name == "atr" { 5 } else { 0 },
+                if name == "atr" {
+                    json!({"period":5})
+                } else {
+                    json!({})
+                },
+            ));
+        }
+    } else if multi {
         for ((name, source), warmup) in crate::factor_build::BAR_ASSETS.into_iter().zip([0, 1, 5]) {
             assets.push((
                 name,
@@ -58,6 +72,32 @@ pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
         let parameters = crate::admission::operator::parse_parameters(&overrides).unwrap();
         let plan = PreparedBuild::new(&"a".repeat(64), &published, source, &parameters).unwrap();
         assert_eq!(plan.expression().minimum_observations(), warmup + 1);
+        if volume {
+            input["rows"] = Value::Array(
+                days.iter()
+                    .flatten()
+                    .map(|bar| {
+                        let time =
+                            i64::try_from(bar.bar_end().timestamp().total_nanoseconds()).unwrap();
+                        let close = bar.close().value().to_string();
+                        let volume = bar.volume().value().to_string();
+                        let high = bar.high().value().to_string();
+                        let low = bar.low().value().to_string();
+                        match name {
+                            "obv" => json!([time, close, volume]),
+                            "ad" => json!([time, high, low, close, volume]),
+                            "atr" => {
+                                json!([time, bar.open().value().to_string(), high, low, close])
+                            }
+                            _ => unreachable!(),
+                        }
+                    })
+                    .collect(),
+            );
+            input["snapshot"] = json!(onlyalpha_domain::execution_history::record_digest(
+                &input["rows"]
+            ));
+        }
         input["warmup"] = json!(warmup);
         input["observations_start_ns"] = input["rows"][warmup][0].clone();
         input["study"] = study_for(&input).unwrap().to_record();
@@ -561,9 +601,10 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             let warmup = period - 1;
             let dataset =
                 crate::research_dataset::materialize_test_days(days.clone(), warmup, horizon).await;
-            let (instrument, rows) = execution::panel_rows(&dataset, false).unwrap();
+            let (instrument, rows) = execution::panel_rows(&dataset, &["close"]).unwrap();
             if period == 5 && horizon == 1 {
-                let (_, ohlc) = execution::panel_rows(&dataset, true).unwrap();
+                let (_, ohlc) =
+                    execution::panel_rows(&dataset, &["open", "high", "low", "close"]).unwrap();
                 for ((bar, single), row) in days.iter().flatten().zip(&rows).zip(ohlc) {
                     assert_eq!(row[0], single[0]);
                     assert_eq!(row[4], single[1]);

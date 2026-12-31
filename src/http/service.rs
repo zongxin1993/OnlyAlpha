@@ -432,6 +432,10 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 | "preview_strategy"
                 | "save_strategy_draft"
                 | "publish_strategy_revision"
+                | "list_strategy_drafts"
+                | "current_strategy_draft"
+                | "copy_strategy_revision"
+                | "compare_strategy_revisions"
                 | "observe_strategy_draft"
                 | "observe_strategy_revision"
                 | "observe_factor_proposal"
@@ -456,6 +460,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 | "read_statistics"
                 | "backtest_details"
                 | "backtest_trades"
+                | "backtest_signals"
                 | "backtest_curve"
                 | "compare_backtests"
                 | "backtest_history"
@@ -543,6 +548,18 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         }
         "preview_strategy" => json!(decode::<StrategyPreview>(&v).map_err(|_| Fault::INTEGRITY)?),
         "save_strategy_draft" => json!(decode::<StrategySaved>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "list_strategy_drafts" => {
+            json!(decode::<StrategyDraftDirectory>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "current_strategy_draft" => {
+            json!(decode::<StrategyEdit>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "copy_strategy_revision" => {
+            json!(decode::<StrategyPlan>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "compare_strategy_revisions" => {
+            json!(decode::<StrategyRevisionDiff>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
         "observe_strategy_draft" => {
             json!(decode::<StrategyDraftStatus>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
@@ -644,6 +661,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "read_statistics" => json!(Statistics::deserialize(v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_details" => json!(decode::<BacktestDetails>(&v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_trades" => json!(decode::<BacktestTrades>(&v).map_err(|_| Fault::INTEGRITY)?),
+        "backtest_signals" => json!(decode::<BacktestSignals>(&v).map_err(|_| Fault::INTEGRITY)?),
         "backtest_curve" => json!(decode::<BacktestCurve>(&v).map_err(|_| Fault::INTEGRITY)?),
         "compare_backtests" => {
             json!(decode::<BacktestComparison>(&v).map_err(|_| Fault::INTEGRITY)?)

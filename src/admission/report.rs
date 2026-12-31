@@ -73,6 +73,7 @@ fn identity(body: &Value) -> Result<Reference<'_>> {
 #[derive(Clone, Copy, PartialEq)]
 enum Kind<'a> {
     Trades,
+    Signals,
     Curve,
     Analysis,
     Positions,
@@ -160,8 +161,8 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 reference(&body["right"])?,
             ))
         }
-        "backtest_trades" | "backtest_curve" | "backtest_analysis" | "backtest_positions"
-        | "backtest_daily" | "backtest_research" => {
+        "backtest_signals" | "backtest_trades" | "backtest_curve" | "backtest_analysis"
+        | "backtest_positions" | "backtest_daily" | "backtest_research" => {
             if op == "backtest_research" {
                 exact_fields(
                     body,
@@ -183,6 +184,7 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
             let (limit, cursor, offset) = page_arguments(body)?;
             let kind = match op {
                 "backtest_trades" => Kind::Trades,
+                "backtest_signals" => Kind::Signals,
                 "backtest_curve" => Kind::Curve,
                 "backtest_analysis" => Kind::Analysis,
                 "backtest_positions" => Kind::Positions,
@@ -219,6 +221,7 @@ impl Page<'_> {
             self.reference.fingerprint,
             match self.kind {
                 Kind::Trades => Value::Bool(true),
+                Kind::Signals => json!("strategy_signals"),
                 Kind::Curve => Value::Bool(false),
                 Kind::Analysis => json!("closed_cycles"),
                 Kind::Positions => json!("position_changes"),
@@ -248,14 +251,14 @@ impl Page<'_> {
     ) -> std::result::Result<Value, publication::Error> {
         let key = match self.kind {
             Kind::Trades => "trade_count",
-            Kind::Curve => "bar_count",
+            Kind::Curve | Kind::Signals => "bar_count",
             _ => return Err(publication::Error::Integrity),
         };
         let total = count(&stats[key]).map_err(|_| publication::Error::Integrity)?;
         if self.offset >= total && self.cursor.is_some() {
             return Err(publication::Error::Mismatch);
         }
-        if (self.kind == Kind::Curve && total == 0)
+        if (matches!(self.kind, Kind::Curve | Kind::Signals) && total == 0)
             || stats["run_id"] != self.reference.run.as_str()
             || stats["publication_fingerprint"] != self.reference.fingerprint
         {
@@ -403,6 +406,13 @@ pub(super) async fn read(
                 Kind::Positions => original.positions(page.offset, page.limit),
                 Kind::Daily => original.daily(page.offset, page.limit),
                 Kind::Analysis => original.analysis(page.offset, page.limit),
+                Kind::Signals => {
+                    return page
+                        .render(&original.statistics, |range| {
+                            standalone_signals(original.signals(range)?)
+                        })
+                        .map_err(read_error);
+                }
                 Kind::Trades | Kind::Curve => {
                     return page
                         .render(&original.statistics, |range| {
@@ -424,6 +434,37 @@ pub(super) async fn read(
             compare(left, right).map_err(admission_error)
         }
     }
+}
+
+// 只投影已核对的委托终态和策略原因。未发单时不能推测限价、风控或资金原因。
+fn standalone_signals(mut rows: Vec<Value>) -> std::result::Result<Vec<Value>, publication::Error> {
+    for row in &mut rows {
+        let status = row
+            .get("order_status")
+            .ok_or(publication::Error::MissingEvidence)?;
+        let trades = row["trades"]
+            .as_array()
+            .ok_or(publication::Error::Integrity)?;
+        row["unfilled_reason"] = match (status.as_str(), trades.len()) {
+            (Some("FILLED"), 1) => Value::Null,
+            (None, 0)
+                if status.is_null() && row["action"].is_null() && row["order_id"].is_null() =>
+            {
+                row.get("unfilled_reason")
+                    .cloned()
+                    .unwrap_or_else(|| json!("NO_ORDER"))
+            }
+            (Some("EXPIRED"), 0) => json!("LIMIT_EXPIRED"),
+            (Some("CANCELLED"), 0) if row["order_id"].is_null() => json!("INPUT_EXHAUSTED"),
+            (Some("REJECTED"), 0) if row["order_id"].is_null() => row
+                .get("unfilled_reason")
+                .cloned()
+                .ok_or(publication::Error::MissingEvidence)?,
+            (Some(code @ ("CANCELLED" | "REJECTED" | "FAILED")), 0) => json!(code),
+            _ => return Err(publication::Error::Integrity),
+        };
+    }
+    Ok(rows)
 }
 
 fn subtract(a: &Value, b: &Value) -> Result<String> {
@@ -646,6 +687,49 @@ mod tests {
     }
 
     #[test]
+    fn signals_bind_their_cursor_and_only_report_recorded_outcomes() {
+        let mut body =
+            json!({"run_id":RUN,"publication_fingerprint":"c".repeat(64),"limit":2,"cursor":null});
+        let stats = json!({"bar_count":"3","run_id":RUN,"publication_fingerprint":body["publication_fingerprint"]});
+        let query = page("backtest_signals", &body);
+        let first=query.render(&stats,|range|{
+            assert_eq!(range,0..2);
+            standalone_signals(vec![
+                json!({"action":null,"reason":"预热","order_status":null,"order_id":null,"trades":[]}),
+                json!({"action":"BUY","order_id":"a","order_status":"EXPIRED","trades":[]})])
+        }).unwrap();
+        assert_eq!(first["items"][0]["unfilled_reason"], "NO_ORDER");
+        assert_eq!(first["items"][1]["unfilled_reason"], "LIMIT_EXPIRED");
+        body["cursor"] = first["next_cursor"].clone();
+        assert_eq!(
+            page("backtest_curve", &body).validate_cursor(),
+            Err(Error::Conflict)
+        );
+        let last = page("backtest_signals", &body);
+        last.validate_cursor().unwrap();
+        let page=last.render(&stats,|range|{
+            assert_eq!(range,2..3);
+            standalone_signals(vec![json!({"action":"BUY","order_status":"FILLED","order_id":"b","trades":[{"order_id":"b"}]})])
+        }).unwrap();
+        assert!(page["next_cursor"].is_null() && page["items"][0]["unfilled_reason"].is_null());
+        for status in ["FILLED", "UNKNOWN"] {
+            assert!(standalone_signals(vec![json!({"order_status":status,"trades":[]})]).is_err());
+        }
+        for (status, reason) in [
+            ("CANCELLED", "INPUT_EXHAUSTED"),
+            ("REJECTED", "INSUFFICIENT_FUNDS"),
+        ] {
+            assert_eq!(
+                standalone_signals(vec![
+                    json!({"order_status":status,"order_id":null,"action":"BUY","unfilled_reason":reason,"trades":[]})
+                ])
+                .unwrap()[0]["unfilled_reason"],
+                reason
+            );
+        }
+    }
+
+    #[test]
     fn report_pages_are_bound_to_the_view_and_every_research_pin() {
         use crate::admission::strategy_view::tests::{FAST, SLOW};
         let mut body =
@@ -659,6 +743,7 @@ mod tests {
         );
         for op in [
             "backtest_trades",
+            "backtest_signals",
             "backtest_analysis",
             "backtest_curve",
             "backtest_daily",

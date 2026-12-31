@@ -394,7 +394,7 @@ fn study_examples() -> [(&'static str, &'static str, Value, Value); 7] {
 }
 
 // 回环端只检验协议身份、精确文本和显式空值。正式经济结果由发布端核验。
-pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 17] {
+pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 18] {
     let pin = "a".repeat(64);
     let cursor = format!("1.{}", "b".repeat(64));
     let publication = json!({"run_id":ID,"publication_fingerprint":pin});
@@ -427,6 +427,12 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     trades["items"] = json!([{"sequence":"1","transaction":"25","trade_id":"T1","order_id":"O1",
         "side":"BUY","quantity":"0.00300","price":"59900.00","liquidity_side":"MAKER",
         "event_ns":"1796085000000000000","applied_ns":"1796085000000000001","fees":{"USDT":"0.00000000"}}]);
+    let mut signals = page.clone();
+    signals["total"] = json!("1440");
+    signals["offset"] = json!("0");
+    signals["next_cursor"] = json!(format!("1.{}", "c".repeat(64)));
+    signals["items"] = json!([{"timestamp_ns":"1796083260000000000","factors":{"fast":null,"slow":null},
+        "target_quantity":null,"action":null,"reason":"预热","order_id":null,"order_status":null,"unfilled_reason":"NO_ORDER","trades":[]}]);
     let mut curve = page;
     curve["total"] = json!("1440");
     curve["offset"] = json!("1");
@@ -533,6 +539,12 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
             "backtest_curve",
             json!({"run_id":ID,"publication_fingerprint":pin,"limit":1,"cursor":cursor}),
             curve,
+        ),
+        (
+            "backtests/signals",
+            "backtest_signals",
+            json!({"run_id":ID,"publication_fingerprint":pin,"limit":1,"cursor":null}),
+            signals,
         ),
         (
             "backtests/compare",
@@ -917,6 +929,7 @@ fn check_report_responses() {
         (_, _, _, mut detail),
         (_, _, _, mut trades),
         (_, _, _, mut curve),
+        (_, _, query, mut signals),
         (_, _, _, mut comparison),
         (_, _, _, history_page),
         (_, _, _, mut analysis),
@@ -932,6 +945,13 @@ fn check_report_responses() {
         (_, _, mut blend_query, mut blend),
         (_, _, handoff_query, mut matched),
     ] = report_examples();
+    assert_eq!(
+        routes::input::<BacktestSignalsQuery>(&query).unwrap(),
+        query
+    );
+    assert!(decode::<BacktestSignals>(&signals).is_ok());
+    signals["items"][0]["factors"]["fast"] = json!(1.0);
+    assert!(decode::<BacktestSignals>(&signals).is_err());
     assert_eq!(
         routes::input::<CompareStrategyBlend>(&handoff_query).unwrap(),
         handoff_query
@@ -1303,6 +1323,14 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
         "factor_revisions":detail["factors"].as_array().unwrap().iter().map(|v|json!({"alias":v["alias"],"factor_id":v["factor_id"],"factor_revision_fingerprint":v["factor_revision_fingerprint"]})).collect::<Vec<_>>(),"blend":null});
     let publish = json!({"strategy_id":id,"command_id":PREP,"save_command_id":ID,"draft_fingerprint":receipt["draft_fingerprint"]});
     let result = json!({"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64),"definition_fingerprint":detail["definition_fingerprint"]});
+    let page = json!({"limit":2,"cursor":null});
+    let current = json!({"strategy_id":id});
+    let copy = json!({"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64)});
+    let pair = json!({"strategy_id":id,"left_revision_fingerprint":"b".repeat(64),"right_revision_fingerprint":"c".repeat(64)});
+    let diff = json!({"left":plan,"right":plan,"target_changed":false,"blend_changed":false,"changed_factors":[],"changed_parameters":[]});
+    let edit = json!({"plan":plan,"status":status});
+    let directory = json!({"items":[status],"next_cursor":null});
+    let template = plan.clone();
     vec![
         (
             "strategies/describe",
@@ -1345,6 +1373,34 @@ pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value
             publish.clone(),
             publish,
             result,
+        ),
+        (
+            "strategies/drafts/list",
+            "list_strategy_drafts",
+            page.clone(),
+            page,
+            directory,
+        ),
+        (
+            "strategies/drafts/current",
+            "current_strategy_draft",
+            current.clone(),
+            current,
+            edit,
+        ),
+        (
+            "strategies/publications/copy",
+            "copy_strategy_revision",
+            copy.clone(),
+            copy,
+            template,
+        ),
+        (
+            "strategies/publications/compare",
+            "compare_strategy_revisions",
+            pair.clone(),
+            pair,
+            diff,
         ),
     ]
 }
@@ -1394,6 +1450,10 @@ fn check_factor_roles() {
             "describe_strategy" => check::<StrategyRequirements>(reply),
             "preview_strategy" => check::<StrategyPreview>(reply),
             "save_strategy_draft" => check::<StrategySaved>(reply),
+            "list_strategy_drafts" => check::<StrategyDraftDirectory>(reply),
+            "current_strategy_draft" => check::<StrategyEdit>(reply),
+            "copy_strategy_revision" => check::<StrategyPlan>(reply),
+            "compare_strategy_revisions" => check::<StrategyRevisionDiff>(reply),
             "observe_strategy_draft" => check::<StrategyDraftStatus>(reply),
             _ => check::<StrategyPublished>(reply),
         }

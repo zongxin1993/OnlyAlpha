@@ -35,8 +35,10 @@ mod strategy_view;
 use onlyalpha_json::Value;
 use std::{fmt, ops::AsyncFnOnce, sync::Arc};
 pub(crate) use strategy::{
-    MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, USDM_BLEND_ENTRY, USDM_MINUTE_ENTRY,
-    blend_value, blend_weights, minute_callback, minute_factors, registry_for_executable,
+    MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_MINUTE_ENTRY, SPOT_THRESHOLD_ENTRY,
+    USDM_BLEND_ENTRY, USDM_MEAN_ENTRY, USDM_MINUTE_ENTRY, USDM_THRESHOLD_ENTRY, blend_value,
+    blend_weights, is_average, is_threshold, minute_callback, minute_factors,
+    registry_for_executable,
 };
 pub(crate) use strategy_view::validate_strategy_query;
 

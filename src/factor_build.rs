@@ -14,10 +14,17 @@ pub(crate) const BAR_ASSETS: [(&str, &str); 3] = [
     ),
 ];
 
+pub(crate) const VOLUME_ASSETS: [(&str, &str); 3] = [
+    ("atr", include_str!("../examples/tb-lib/indicator/atr.json")),
+    ("obv", include_str!("../examples/tb-lib/indicator/obv.json")),
+    ("ad", include_str!("../examples/tb-lib/indicator/ad.json")),
+];
+
 /// 依据获准的公开公式重建参考图。只按字段集合选候选，调用方还须比较完整的计算图。
 pub(crate) fn bar_reference(
     fields: &BTreeSet<String>,
     minimum: usize,
+    wilder: bool,
 ) -> Option<(&'static str, BoundFactorAsset)> {
     let mut params = BTreeMap::new();
     let (name, source) = match fields
@@ -27,7 +34,16 @@ pub(crate) fn bar_reference(
         .as_slice()
     {
         ["close", "high", "low", "open"] if minimum == 1 => BAR_ASSETS[0],
+        ["close", "high", "low"] if wilder => {
+            params.insert(
+                "period".into(),
+                FactorParameter::Integer(minimum.checked_sub(1)?.try_into().ok()?),
+            );
+            VOLUME_ASSETS[0]
+        }
         ["close", "high", "low"] if minimum == 2 => BAR_ASSETS[1],
+        ["close", "volume"] if minimum == 1 => VOLUME_ASSETS[1],
+        ["close", "high", "low", "volume"] if minimum == 1 => VOLUME_ASSETS[2],
         ["high", "low"] if (2..=onlyalpha_operators::algebra::MAX_WINDOW).contains(&minimum) => {
             params.insert(
                 "period".into(),
@@ -78,6 +94,14 @@ pub(crate) enum BuildState {
     Building,
     Ready,
     Failed,
+}
+
+pub(crate) fn is_minute_average(expr: &FactorExpr) -> bool {
+    let period = expr.minimum_observations();
+    is_close_mean(expr)
+        || (period >= 2
+            && expr.canonical() == format!("SeededEMA($close, {period}, $close)")
+            && supports_certification(expr))
 }
 
 pub(crate) fn is_close_mean(expr: &FactorExpr) -> bool {
@@ -672,6 +696,12 @@ fn bind(
     Ok((bound.expr().clone(), bound.record()["parameters"].clone()))
 }
 
+pub(crate) fn imports_true_range(asset: &FactorAsset) -> bool {
+    asset.name() == "atr"
+        && asset.factor_set() == "onlyalpha.talib.indicators"
+        && asset.factor_set_version() == "1"
+}
+
 pub(crate) fn bind_parameterized(
     asset: &FactorAsset,
     allowed: &BTreeSet<String>,
@@ -680,8 +710,14 @@ pub(crate) fn bind_parameterized(
     let request =
         FactorBindingRequest::asset(asset.factor_set(), asset.factor_set_version(), asset.name())
             .with_parameters(overrides.clone());
+    // 只解析发行资产中明确支持的依赖。导入原件、精度及参数一并进入绑定图身份。
+    let dependencies = if imports_true_range(asset) {
+        &[("trange.json", BAR_ASSETS[1].1)][..]
+    } else {
+        &[]
+    };
     asset
-        .bind_with_allowed_fields(&request, &[], allowed)
+        .bind_with_allowed_fields(&request, dependencies, allowed)
         .map_err(|_| {
             if overrides.is_empty() {
                 BuildError::UnsupportedCertification

@@ -139,9 +139,55 @@ fn plan_vector_columns(
     Ok(columns)
 }
 
+/// 单标的因子的连续向量计算。节点失败时，整页状态一起丢弃。
+#[derive(Clone)]
+pub struct VectorPages {
+    dag: Arc<CompiledDag>,
+    nodes: BTreeMap<usize, onlyalpha_operators::algebra::VectorKernelPages>,
+}
+
+impl VectorPages {
+    pub(super) fn new(dag: Arc<CompiledDag>) -> Result<Self> {
+        use onlyalpha_operators::{algebra::VectorKernelPages, registry::StateCapability};
+        if dag.has_cross_section {
+            return Err(err("FACTOR_EXPR_CROSS_SECTION_REQUIRED"));
+        }
+        let mut nodes = BTreeMap::new();
+        for (index, instruction) in dag.instructions.iter().enumerate() {
+            if let Instruction::Op { kernel, .. } = instruction
+                && kernel.operator().spec().state() == StateCapability::Checkpointable
+            {
+                nodes.insert(
+                    index,
+                    VectorKernelPages::new(kernel.clone()).map_err(map_op_error)?,
+                );
+            }
+        }
+        Ok(Self { dag, nodes })
+    }
+
+    pub fn evaluate(
+        &mut self,
+        inputs: &BTreeMap<String, Vec<Option<Decimal>>>,
+    ) -> Result<Vec<Option<Decimal>>> {
+        let mut nodes = self.nodes.clone();
+        let result = vector_columns(&self.dag, inputs, &mut nodes)?;
+        self.nodes = nodes;
+        Ok(result)
+    }
+}
+
 pub(crate) fn evaluate_vector(
     dag: &CompiledDag,
     inputs: &BTreeMap<String, Vec<Option<Decimal>>>,
+) -> Result<Vec<Option<Decimal>>> {
+    vector_columns(dag, inputs, &mut BTreeMap::new())
+}
+
+fn vector_columns(
+    dag: &CompiledDag,
+    inputs: &BTreeMap<String, Vec<Option<Decimal>>>,
+    pages: &mut BTreeMap<usize, onlyalpha_operators::algebra::VectorKernelPages>,
 ) -> Result<Vec<Option<Decimal>>> {
     if dag.has_cross_section {
         return Err(err("FACTOR_EXPR_CROSS_SECTION_REQUIRED"));
@@ -172,7 +218,11 @@ pub(crate) fn evaluate_vector(
                         columns.argument(index, inputs, position, &mut values[id])
                     })
                     .collect();
-                VectorKernel::evaluate(kernel, &args).map_err(map_op_error)?
+                match pages.get_mut(&index) {
+                    Some(page) => page.evaluate(&args),
+                    None => VectorKernel::evaluate(kernel, &args),
+                }
+                .map_err(map_op_error)?
             }
             Instruction::Lead { input, offset } => {
                 let src = &values[*input];

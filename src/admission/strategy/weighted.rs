@@ -34,7 +34,10 @@ pub(crate) fn blend_weights(
     };
     let params = definition.params();
     let weights = declared::weights(params).map_err(|_| Error::Invalid)?;
-    if params.len()!=weights.len()+3
+    let custom = declared::blend_thresholds(params)
+        .map_err(|_| Error::Invalid)?
+        .is_some();
+    if params.len()!=weights.len()+(if custom {6}else{3})
         || !weights.keys().copied().eq(definition.factors().keys().map(String::as_str))
         || [quantity,"buy_limit","sell_limit"].iter().any(|&key|
             !matches!(params.get(key),Some(StrategyParameter::Decimal(value)) if !value.is_zero()&&!value.is_negative()))
@@ -78,7 +81,7 @@ pub(in crate::admission) fn nodes(expr: &FactorExpr) -> Result<Value> {
     for (index, instruction) in expr.instructions().iter().enumerate() {
         let node = match instruction {
             Instruction::Input(field)
-                if matches!(field.as_str(), "open" | "high" | "low" | "close") =>
+                if matches!(field.as_str(), "open" | "high" | "low" | "close" | "volume") =>
             {
                 json!({"index":index,"field":field})
             }
@@ -117,6 +120,9 @@ pub(super) fn validate_fields(callback: &Value) -> Result<()> {
         "definition",
         "factor_publications",
     ];
+    if callback.get("author_target").is_some() {
+        fields.push("author_target");
+    }
     if is_blend(text(&callback["entry_point"])?) {
         fields.extend([
             "blend_id",

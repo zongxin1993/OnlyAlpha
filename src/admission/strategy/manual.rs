@@ -1,6 +1,5 @@
 //! 从原作者发布和只读构建证明还原手工策略，冻结和重开共用同一份材料。
 use super::*;
-use onlyalpha_calculation::factor_expr::Instruction;
 use onlyalpha_strategy::freeze::{
     ArtifactVerifier, AuthorRevision, BuildEvidence, FreezeInput, FreezeMaterial, FreezeProvenance,
 };
@@ -23,25 +22,8 @@ impl VerifiedFactor {
         let plan = &self.plan;
         let expr = plan.expression();
         // 分钟入口的原始输入在核对发布时已经校验，不得伪造额外的算子节点。
-        let nodes = if is_blend(entry) {
+        let nodes = if is_blend(entry) || is_threshold(entry) || is_average(entry) {
             weighted::nodes(expr)?
-        } else if entry == MOVING_AVERAGE_ENTRY {
-            let [
-                Instruction::Input(field),
-                Instruction::Op { kernel, inputs, .. },
-            ] = expr.instructions()
-            else {
-                return Err(Error::MissingEvidence);
-            };
-            if field != "close"
-                || inputs.as_slice() != [0]
-                || !crate::factor_build::is_close_mean(expr)
-            {
-                return Err(Error::MissingEvidence);
-            }
-            json!([{"index":0,"field":field},
-                {"index":1,"type_id":kernel.operator().type_id(),"inputs":inputs,
-                    "window":expr.minimum_observations()}])
         } else {
             json!([{"index":0,"field":"close"}])
         };
@@ -69,7 +51,7 @@ impl VerifiedFactor {
             "bound_program":certificate["bound_program"],
             "nodes":nodes,
         });
-        if is_blend(entry) {
+        if is_blend(entry) || is_threshold(entry) {
             evidence["minimum_observations"] = json!(expr.minimum_observations());
         }
         Ok(evidence)

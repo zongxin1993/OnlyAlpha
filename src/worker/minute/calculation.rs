@@ -227,6 +227,21 @@ pub(super) fn strategy(
     factors: &[FrozenFactor],
 ) -> Result<StrategyDefinition> {
     let mut params = std::collections::BTreeMap::new();
+    let threshold = crate::admission::is_threshold(text(model, "entry_point")?);
+    if model.get("signal_direction").is_some() {
+        params.insert(
+            "signal_direction".into(),
+            StrategyParameter::Integer(number(model, "signal_direction")?),
+        );
+    }
+    if threshold || model.get("signal_direction").is_some() {
+        for name in ["open_threshold", "close_threshold"] {
+            params.insert(
+                name.into(),
+                StrategyParameter::Decimal(checked(text(model, name)?.parse())?),
+            );
+        }
+    }
     if let Some(weights) = model.get("weights_q18") {
         for factor in factors {
             let name = factor.expression.name();
@@ -235,7 +250,7 @@ pub(super) fn strategy(
                 StrategyParameter::Integer(number(weights, name)?),
             );
         }
-    } else if model["entry_point"] != crate::admission::MOVING_AVERAGE_ENTRY {
+    } else if !threshold && !crate::admission::is_average(text(model, "entry_point")?) {
         for key in ["open_at_ns", "close_at_ns"] {
             params.insert(key.into(), StrategyParameter::Integer(number(model, key)?));
         }

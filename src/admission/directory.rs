@@ -113,7 +113,7 @@ impl<'a> Query<'a> {
                     .filter(|v| matches!(*v, "RESEARCH" | "BACKTEST"))
                     .ok_or(Error::Invalid)?
             }
-            "list_factors" | "list_strategies" => {
+            "list_factors" | "list_strategies" | "list_strategy_drafts" => {
                 exact_fields(body, &["limit", "cursor"])?;
                 ""
             }
@@ -142,6 +142,10 @@ impl<'a> Query<'a> {
         let pin = match (self.op, self.purpose) {
             ("list_factors", _) => &item["factor_revision_fingerprint"],
             ("list_strategies", _) => &item["strategy_revision_fingerprint"],
+            ("list_strategy_drafts", _) if item["is_unpublished_current_draft"] == true => {
+                &item["draft_fingerprint"]
+            }
+            ("list_strategy_drafts", _) => &item["current_revision_fingerprint"],
             ("list_market_data", purpose) if item["purpose"] == purpose => {
                 if purpose == "BACKTEST" {
                     &item["source"]["market_data_revision_fingerprint"]
@@ -215,6 +219,9 @@ pub(super) async fn list(
     let read = async |tx: &mut crate::storage::AuthorityTransaction<'_, '_>| {
         let (items, version) = match q.op {
             "list_factors" => catalog::list_factor_revisions(tx, subject, q.after, limit).await?,
+            "list_strategy_drafts" => {
+                super::strategy::editor::list(tx, subject, q.after, limit).await?
+            }
             "list_strategies" => {
                 catalog::list_strategy_revisions(tx, subject, q.after, limit).await?
             }

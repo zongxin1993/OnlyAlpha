@@ -44,7 +44,7 @@ struct Reopened {
     hold: RuntimeInputHold,
     published: PublishedFactor,
     dataset: MaterializedDataset,
-    ohlc: bool,
+    fields: &'static [&'static str],
     expression: Value,
 }
 const CREATE: &str = "CREATE_RESEARCH_RUN";
@@ -511,7 +511,7 @@ impl AdmissionService {
         }
         Ok(Some(Reopened {
             hold,
-            ohlc: expr.inputs().len() > 1,
+            fields: crate::worker::research::research_fields(expr),
             expression: execution::expression_input(
                 &build,
                 &published,

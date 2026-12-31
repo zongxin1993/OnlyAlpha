@@ -1,0 +1,8 @@
+{
+  "factor_set": "onlyalpha.price",
+  "factor_set_version": "1",
+  "name": "volume",
+  "description": "已闭合成交柱的基础资产成交量。零成交量仍是有效数值。",
+  "precision": "q28",
+  "expression": "$volume"
+}

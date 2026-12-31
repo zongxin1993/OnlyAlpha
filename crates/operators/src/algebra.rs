@@ -142,20 +142,41 @@ pub struct Kernel {
     intermediate: bool,
 }
 
-/// EMA 的连续向量页。保存内核的原始窗口与递推值，避免从已量化的输出反推状态。
+/// 连续向量页保存算子原始状态，页边界不会引入额外舍入或重新预热。
 #[derive(Clone)]
-pub struct ExponentialFilterPages {
+pub struct VectorKernelPages {
     kernel: Kernel,
-    state: Incremental,
+    state: PageState,
 }
 
-impl ExponentialFilterPages {
-    /// 仅允许已绑定的指数滤波器。其他算子的工作量可能依赖前页预热状态。
+#[derive(Clone)]
+enum PageState {
+    Incremental(Box<Incremental>),
+    Sum(RecurrenceState),
+    Delay(DelayHistory),
+}
+
+impl VectorKernelPages {
+    /// 限定为可按本页长度独立核算预算的递推、累计和滞后算子。
     pub fn new(kernel: Kernel) -> Result<Self> {
-        if kernel.operator() != Operator::ExponentialFilter {
-            return Err(Error::InvalidParameters);
-        }
-        let state = Incremental::new(&kernel)?.ok_or(Error::InvalidParameters)?;
+        let state = match kernel.operator() {
+            Operator::ExponentialFilter | Operator::WilderFilter | Operator::SignedAccumulation => {
+                PageState::Incremental(Box::new(
+                    Incremental::new(&kernel)?.ok_or(Error::InvalidParameters)?,
+                ))
+            }
+            Operator::CumSum => {
+                PageState::Sum(RecurrenceState::new(&kernel).ok_or(Error::InvalidParameters)?)
+            }
+            Operator::Delay => PageState::Delay(DelayHistory::new(
+                kernel
+                    .parameters()
+                    .period
+                    .ok_or(Error::InvalidParameters)?
+                    .get(),
+            )),
+            _ => return Err(Error::InvalidParameters),
+        };
         Ok(Self { kernel, state })
     }
 
@@ -169,9 +190,24 @@ impl ExponentialFilterPages {
             return Err(Error::BudgetExceeded);
         }
         let mut next = self.state.clone();
-        let values = self
-            .kernel
-            .incremental_values(columns, n, &mut next, || Ok(()))?;
+        let values = match &mut next {
+            PageState::Incremental(state) => {
+                self.kernel
+                    .incremental_values(columns, n, state, || Ok(()))?
+            }
+            PageState::Sum(state) => columns[0]
+                .iter()
+                .map(|cell| state.step(&self.kernel, cell, None))
+                .collect::<Result<_>>()?,
+            PageState::Delay(state) => columns[0]
+                .iter()
+                .map(|cell| {
+                    let prior = builtin::delay::evaluate(&state.value(), self.kernel.intermediate)?;
+                    state.push(cell.clone());
+                    Ok(prior)
+                })
+                .collect::<Result<_>>()?,
+        };
         self.state = next;
         Ok(values)
     }

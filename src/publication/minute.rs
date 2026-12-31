@@ -134,7 +134,49 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["factors"].get("ema").is_some() || input["factors"].get("bop").is_some() {
+    if input["definition"]["params"]["signal_direction"]["integer"] == -1 {
+        // 用整数分按 3:2:-5 加权独立核算。首次越过 -2，随后反向越过 2。
+        let (buy, sell) = if perpetual { (50, 51) } else { (57, 62) };
+        assert_eq!(rows[buy - 1]["action"], "BUY");
+        assert_eq!(
+            rows[buy - 1]["trades"][0]["applied_ns"],
+            rows[buy]["timestamp_ns"]
+        );
+        assert_eq!(rows[sell - 1]["action"], "SELL");
+        assert_eq!(rows[sell - 1]["order_status"], "EXPIRED");
+        assert_eq!(fills, 1);
+    } else if input["factors"]["fast"]["asset"]["name"] == "ema" {
+        // 独立核算。前五根按分求均值，此后快线每根取 (前值×2+收盘价)/3，慢线用最近二十根之和。
+        assert_eq!(
+            rows[19]["factors"]["fast"],
+            if perpetual {
+                "59065.967128082996"
+            } else {
+                "59094.043933432421"
+            }
+        );
+        assert_eq!(
+            rows[19]["factors"]["slow"],
+            if perpetual { "59040.93" } else { "59070.501" }
+        );
+        assert_eq!(rows[19]["action"], "BUY");
+        assert_eq!(
+            rows[19]["trades"][0]["applied_ns"],
+            rows[20]["timestamp_ns"]
+        );
+        assert_eq!(rows[49]["action"], "SELL");
+        assert_eq!(rows[49]["order_status"], "EXPIRED");
+        assert_eq!(fills, 1);
+    } else if input["factors"].get("signal").is_some() {
+        assert_eq!(fills, 1);
+        assert!(rows[..5].iter().all(|r| r["factors"]["signal"].is_null()));
+        assert_eq!(rows[5]["action"], "BUY");
+        assert_eq!(rows[5]["trades"][0]["applied_ns"], rows[6]["timestamp_ns"]);
+        assert!(rows[5..].iter().all(|r| r["factors"]["signal"].is_string()));
+    } else if ["ema", "bop", "atr"]
+        .iter()
+        .any(|key| input["factors"].get(*key).is_some())
+    {
         assert_eq!(days, 3);
         assert_eq!(fills, 1);
         assert_eq!(rows[5]["action"], "BUY");

@@ -165,7 +165,10 @@ pub(super) fn run(
     };
     type Outcome = (OnlyTimestamp, Value, Option<Value>, Option<String>);
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
-    let blend = run.model.get("weights_q18").is_some();
+    let continuous = mean
+        || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
+        || run.model.get("weights_q18").is_some()
+        || crate::admission::is_threshold(super::text(run.model, "entry_point")?);
     let mut outcomes = Vec::new();
     let mut decisions = super::super::pages::Builder::default();
     let mut probe_rows = Vec::new();
@@ -190,7 +193,7 @@ pub(super) fn run(
                     },
                 "MINUTE_CALLBACK_INPUT",
             )?;
-            if mean || blend {
+            if continuous {
                 require(row["factors"] == values, "MINUTE_CALLBACK_FACTOR")?;
                 if let Some(input) = input {
                     row["close"] = json!(
@@ -244,7 +247,7 @@ pub(super) fn run(
             {
                 return Err(Error("MINUTE_DECISION_BLOCK".into()));
             }
-            let close = if blend && run.policy.is_none() {
+            let close = if continuous && run.policy.is_none() {
                 let [leg] = market.cohort() else {
                     return Err(Error("MINUTE_INSTRUMENT_COUNT".into()));
                 };

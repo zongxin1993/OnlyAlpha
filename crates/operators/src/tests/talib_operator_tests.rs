@@ -181,7 +181,7 @@ fn window_statistics_certify_first_full_window_and_restart_after_gap() {
 
 #[test]
 fn continuous_vector_pages_keep_seeded_state_and_reject_bad_columns() {
-    use crate::algebra::ExponentialFilterPages;
+    use crate::algebra::VectorKernelPages;
     let filter = kernel(Operator::ExponentialFilter, 3);
     let series = values("10 14 10 18 21 8 _ 3 6 9 5");
     let columns = |v: &[Cell]| [v.to_vec(), v.to_vec()];
@@ -194,7 +194,7 @@ fn continuous_vector_pages_keep_seeded_state_and_reject_bad_columns() {
         );
     }
     for cut in 0..=series.len() {
-        let mut pages = ExponentialFilterPages::new(filter.clone()).unwrap();
+        let mut pages = VectorKernelPages::new(filter.clone()).unwrap();
         assert_eq!(
             pages.evaluate(&columns(&series[..cut])).unwrap(),
             expected[..cut]
@@ -208,7 +208,36 @@ fn continuous_vector_pages_keep_seeded_state_and_reject_bad_columns() {
             expected[cut..]
         );
     }
-    assert!(ExponentialFilterPages::new(kernel(Operator::Delay, 2)).is_err());
+    assert!(VectorKernelPages::new(kernel(Operator::RollingMean, 2)).is_err());
+    for (operator, n, cols) in [
+        (Operator::Delay, 2, 1),
+        (Operator::WilderFilter, 3, 2),
+        (Operator::SignedAccumulation, 0, 3),
+        (Operator::CumSum, 0, 1),
+    ] {
+        let kernel = kernel(operator, n);
+        let columns = vec![series.clone(); cols];
+        let all = VectorKernel::evaluate(&kernel, &columns).unwrap();
+        let mut stream = Stream::new(kernel.clone()).unwrap();
+        for (i, cell) in series.iter().enumerate() {
+            assert_eq!(
+                EventKernel::step(&mut stream, &vec![cell.clone(); cols]).unwrap(),
+                all[i]
+            );
+        }
+        for cut in 0..=series.len() {
+            let mut pages = VectorKernelPages::new(kernel.clone()).unwrap();
+            assert_eq!(
+                pages.evaluate(&vec![series[..cut].to_vec(); cols]).unwrap(),
+                all[..cut]
+            );
+            assert_eq!(pages.evaluate(&[]), Err(Error::InvalidInputs));
+            assert_eq!(
+                pages.evaluate(&vec![series[cut..].to_vec(); cols]).unwrap(),
+                all[cut..]
+            );
+        }
+    }
 }
 
 #[test]
@@ -289,7 +318,7 @@ fn gaussian_operator_charges_first_dot_product_after_prewarm() {
     assert!(wide.vector_work(101_000) > MAX_WINDOW_WORK);
     assert!(wide.work_per_row() < MAX_WINDOW_WORK);
     assert!(matches!(
-        crate::algebra::ExponentialFilterPages::new(wide),
+        crate::algebra::VectorKernelPages::new(wide),
         Err(Error::InvalidParameters)
     ));
 }

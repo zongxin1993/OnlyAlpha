@@ -17,15 +17,19 @@
 
 ## 多列信号
 
-研究与现货、永续的分钟权重策略可绑定下列指标。所有价格均来自同一标的的已闭合成交柱。研究收益标签继续使用收盘价。
+研究与现货、永续的分钟阈值和权重策略可绑定下列指标。所有价格均来自同一标的的已闭合成交柱。研究收益标签继续使用收盘价。
 
 | 因子 | 计算和预热 |
 | --- | --- |
 | [BOP](../examples/tb-lib/indicator/bop.json) | 收盘价减开盘价，再除以高低价差。高低价相同时取零。首根有效 |
 | [TRANGE](../examples/tb-lib/indicator/trange.json) | 高低价差、最高价与前收盘价的绝对差、最低价与前收盘价的绝对差取最大值。第二根有效 |
 | [MIDPRICE](../examples/tb-lib/indicator/midprice.json) | 最近 `period` 根的最高价与最低价取平均，默认 14，至少 2。第 `period` 根有效 |
+| [原始成交量](../examples/factor/onlyalpha/price/volume.json) | 当前成交柱基础资产成交量，零值有效，首根有效 |
+| [ATR](../examples/tb-lib/indicator/atr.json) | 从发行资产导入 [TRANGE](../examples/tb-lib/indicator/trange.json)，周期默认 14，先取完整均值再做 Wilder 平滑，首个值在第 `period + 1` 根 |
+| [OBV](../examples/tb-lib/indicator/obv.json) | 以连续段首根成交量初始化，按收盘涨跌增减，平价时保持 |
+| [AD](../examples/tb-lib/indicator/ad.json) | 按收盘在高低价区间的位置加权成交量再累加，平价柱贡献为零。缺值当根无输出，保留累计值 |
 
-多列信号的预检与构建核对完整公式、输入字段和算子指令，要求与示例使用相同的 `q28` 中间精度。即使规范表达式相同，使用普通精度的公式也不能复用这些用例。独立数值用例覆盖平价、双向跳空、极值移出窗口和缺失值。回测按各列实际需要保留跨页历史，首个完整信号由预热最久的成员决定。
+多列信号的预检与构建核对完整公式、输入字段和算子指令，要求与示例使用相同的 `q28` 中间精度。即使规范表达式相同，使用普通精度的公式也不能复用这些用例。独立数值用例覆盖平价、双向跳空、极值移出窗口和缺失值。回测按各列实际需要保留跨页历史，首个完整信号由预热最久的成员决定。 研究面板按图补充成交量列，收益标签仍取收盘价。ATR、OBV、AD 和 EMA 使用连续向量页复核，保留上页的递推状态及计算精度。
 
 ## 参数与认证
 
@@ -35,8 +39,8 @@
 
 [`FactorBuildService`](../src/factor_build.rs) 接收从正式发布入口取得的不可变因子版本和明确的参数覆盖。Builder 从 PostgreSQL 读取原版本，用 Calculation 实际编译声明式 `FactorAsset`，按声明绑定参数。除上述信号外，认证用例还覆盖收盘价、至少 2 周期的单列收盘均线，以及 3 周期收盘价均值减当前收盘价。均线周期受资产声明和算子资源预算约束。[SMA 示例](../examples/tb-lib/indicator/sma.json)可以按同一发布版本分别绑定 `period=5` 和 `period=20`，每份有效参数分别取得认证。2 至 4 周期保留原黄金序列。更长周期使用两条独立的阶跃序列，首项高出基线一个窗口长度，首个完整均值高出基线 1，次值回到基线。缺口使包含它的窗口全部缺值。用例包含独立预期数值、向量／事件逐点比较、前缀、空值、预热、检查点恢复和独立实例。缺少对应数值用例时拒绝签发认证。
 
-研究和现货分钟双均线都按原声明、资产名称和请求参数重建参数化因子。[研究执行](../src/admission/research/execution.rs)从已核验的发布修订和原请求交付这些材料。[计算和独立复核](../src/worker/research.rs)分别核对原文摘要、有效参数、规范表达式和冻结图指纹。普通公式仍按原文编译。参数化资产不能由展开后的公式替代。
+研究和两市场分钟双均线都按原声明、资产名称和请求参数重建参数化因子。[研究执行](../src/admission/research/execution.rs)从已核验的发布修订和原请求交付这些材料。[计算和独立复核](../src/worker/research.rs)分别核对原文摘要、有效参数、规范表达式和冻结图指纹。普通公式仍按原文编译。参数化资产不能由展开后的公式替代。
 
-现货分钟双均线的执行和冷读还要核对策略中的绑定摘要。策略作者可以通过 [NamedFactorExpr::from_bound_asset_as](../crates/runtime/src/trading.rs) 绑定 `fast` 和 `slow`，用 [FrozenFactor::expression_sha256](../crates/runtime/src/trading/callback.rs) 取得每个输入的摘要。
+两市场分钟双均线的执行和冷读还要核对策略中的绑定摘要。策略作者可以通过 [NamedFactorExpr::from_bound_asset_as](../crates/runtime/src/trading.rs) 绑定 `fast` 和 `slow`，用 [FrozenFactor::expression_sha256](../crates/runtime/src/trading/callback.rs) 取得每个输入的摘要。
 
 构建与 READY 查询都会按原发布命令复核原确认、提案、回执和不可变版本源码。程序、参数证书、构建证明和 READY 更新由独立 Builder 在同一 PostgreSQL 事务内提交。READY reader 使用独立的只读会话，按原版本、原请求、有效参数、工件和认证关系核对全部记录。原 `DEFAULT` 请求保留首个构建环境的终态，工件变更后的默认参数请求按新环境精确定位。Linux 取运行中进程的可执行文件字节，Mac 绑定检查期间稳定的本地可执行文件字节及其观察方式。运行环境的装配与 Generation 证明见 [ADR 0117](adr/0117-immutable-distribution-runtime-generation-and-new-work-activation.md)。

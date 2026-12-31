@@ -8,7 +8,7 @@ use onlyalpha_domain::{
     strategy::{NamedFactor, OrderIntent, ReadonlyAccountState},
     trading::{OnlyPositionEffect, OnlyPositionMode, OnlyPositionSide},
 };
-use onlyalpha_operators::algebra::{Decimal, ExponentialFilterPages, Operator, quantize_output};
+use onlyalpha_operators::algebra::{Decimal, Operator};
 use onlyalpha_runtime::{
     Error as RuntimeError, EventOutcome, ExecutionPort, OnlyAlphaRuntime, StrategyPort, Submission,
     TradingEvent, TradingEventPort, TradingRunState,
@@ -50,6 +50,8 @@ impl ExecutionPort for ReadOnly<'_> {
 enum Window<'a> {
     Average(&'a OnlyDecimal),
     MinuteAverage(&'a OnlyDecimal),
+    ContractAverage,
+    MinuteThreshold,
     MinuteBlend,
     Minute,
 }
@@ -179,6 +181,38 @@ impl StrategyPort for ValidateCallback<'_> {
                     &decision,
                 )?
             }
+            Window::ContractAverage => {
+                let [fast, slow] = values else {
+                    return Err(mismatch());
+                };
+                let open = fast
+                    .value()
+                    .zip(slow.value())
+                    .is_some_and(|(fast, slow)| fast > slow);
+                if decision.reason() != if open { "average-open" } else { "average-hold" } {
+                    return Err(mismatch());
+                }
+                self.minute_action(instrument, open, &decision)?
+            }
+            Window::MinuteThreshold => {
+                let [signal] = values else {
+                    return Err(mismatch());
+                };
+                let (limit, _) =
+                    onlyalpha_strategy::weighted::thresholds(self.callback.definition().params())
+                        .map_err(|_| mismatch())?;
+                let open = signal.value().is_some_and(|v| v > limit);
+                if decision.reason()
+                    != if open {
+                        "threshold-open"
+                    } else {
+                        "threshold-hold"
+                    }
+                {
+                    return Err(mismatch());
+                }
+                self.minute_action(instrument, open, &decision)?
+            }
             Window::MinuteBlend => {
                 let signals = values
                     .iter()
@@ -187,7 +221,15 @@ impl StrategyPort for ValidateCallback<'_> {
                 let signal =
                     crate::admission::blend_value(self.callback.definition().params(), &signals)
                         .map_err(|_| mismatch())?;
-                let open = signal.is_some_and(|v| !v.is_zero() && !v.is_negative());
+                let bounds = onlyalpha_strategy::weighted::blend_thresholds(
+                    self.callback.definition().params(),
+                )
+                .map_err(|_| mismatch())?;
+                let open = signal.is_some_and(|v| match bounds {
+                    Some(b) if b.reverse => &v < b.open,
+                    Some(b) => &v > b.open,
+                    None => !v.is_zero() && !v.is_negative(),
+                });
                 if decision.reason() != if open { "blend-open" } else { "blend-hold" } {
                     return Err(mismatch());
                 }
@@ -257,6 +299,14 @@ pub(crate) fn validate_minute(
             .any(|k| k.starts_with("weight_q18_"))
         {
             Window::MinuteBlend
+        } else if strategy
+            .definition()
+            .params()
+            .contains_key("open_threshold")
+        {
+            Window::MinuteThreshold
+        } else if factors.len() == 2 && strategy.definition().params().contains_key("quantity") {
+            Window::ContractAverage
         } else if factors.len() == 2 {
             let Some(StrategyParameter::Decimal(q)) =
                 strategy.definition().params().get("target_quantity")
@@ -270,32 +320,24 @@ pub(crate) fn validate_minute(
     )
 }
 
-// 有限窗口重算上页末尾的输入。EMA 的预热长度不足以恢复递推值，必须连续推进向量内核。
+// 滚动窗口重算上页尾部，递推和累计图按原始精度延续向量状态。
 #[derive(Clone)]
 struct FactorPages<'a> {
     expr: &'a FactorExpr,
-    ema: Option<ExponentialFilterPages>,
+    continuous: Option<onlyalpha_calculation::factor_expr::VectorPages>,
 }
 
 impl<'a> FactorPages<'a> {
     fn new(expr: &'a FactorExpr) -> Result<Self> {
-        let ema = match expr.instructions() {
-            [
-                Instruction::Input(field),
-                Instruction::Op { kernel, inputs, .. },
-            ] if kernel.operator() == Operator::ExponentialFilter => {
-                if field != "close" || inputs != &[0, 0] {
-                    return Err(Error::Invalid);
-                }
-                Some(checked(ExponentialFilterPages::new(kernel.clone()))?)
-            }
-            _ => None,
-        };
-        Ok(Self { expr, ema })
+        let recursive=expr.instructions().iter().any(|i| matches!(i,Instruction::Op{kernel,..} if matches!(kernel.operator(),Operator::ExponentialFilter|Operator::WilderFilter|Operator::SignedAccumulation|Operator::CumSum)));
+        let continuous = recursive
+            .then(|| checked(expr.vector_pages()))
+            .transpose()?;
+        Ok(Self { expr, continuous })
     }
 
     fn overlap(&self) -> usize {
-        if self.ema.is_some() {
+        if self.continuous.is_some() {
             0
         } else {
             self.expr.minimum_observations().saturating_sub(1)
@@ -313,20 +355,15 @@ impl<'a> FactorPages<'a> {
                 .and_then(|col| col.get(range.clone()))
                 .ok_or_else(mismatch)
         };
-        if let Some(filter) = &mut self.ema {
-            let cells = slice("close")?;
-            // 两个输入都绑定收盘价。仅在输出端量化，跨页保留内核自己的精度。
-            filter
-                .evaluate(&[cells.to_vec(), cells.to_vec()])
-                .and_then(|column| column.into_iter().map(quantize_output).collect())
-                .map_err(|_| mismatch())
-        } else {
-            let mut inputs = BTreeMap::new();
-            for field in self.expr.inputs() {
-                inputs.insert(field.clone(), slice(field)?.to_vec());
-            }
-            self.expr.evaluate_vector(&inputs).map_err(|_| mismatch())
+        let mut inputs = BTreeMap::new();
+        for field in self.expr.inputs() {
+            inputs.insert(field.clone(), slice(field)?.to_vec());
         }
+        match &mut self.continuous {
+            Some(pages) => pages.evaluate(&inputs),
+            None => self.expr.evaluate_vector(&inputs),
+        }
+        .map_err(|_| mismatch())
     }
 }
 
@@ -461,15 +498,20 @@ fn validate_window(
         {
             ("ONLYALPHA_BACKTEST_WINDOW_VALIDATION_V1", *slow)
         }
-        (Window::MinuteAverage(_), [fast, slow])
+        (Window::MinuteAverage(_) | Window::ContractAverage, [fast, slow])
             if n >= 3
                 && fast < slow
                 && n >= *slow
                 && factors
                     .iter()
-                    .all(|f| crate::factor_build::is_close_mean(f.expression.expr())) =>
+                    .all(|f| crate::factor_build::is_minute_average(f.expression.expr())) =>
         {
             ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *slow)
+        }
+        (Window::MinuteThreshold, [minimum])
+            if n >= 3 && (1..=n).contains(minimum) && factors[0].expression.name() == "signal" =>
+        {
+            ("ONLYALPHA_MINUTE_WINDOW_VALIDATION_V1", *minimum)
         }
         (Window::MinuteBlend, minima)
             if n >= 3
@@ -516,7 +558,17 @@ fn validate_window(
             }
             false
         }
-        Err(_) if matches!(window, Window::Minute | Window::MinuteBlend) => true,
+        Err(_)
+            if matches!(
+                window,
+                Window::Minute
+                    | Window::MinuteBlend
+                    | Window::MinuteThreshold
+                    | Window::ContractAverage
+            ) =>
+        {
+            true
+        }
         Err(_) => return Err(Error::Invalid),
     };
     let strategy = ValidateCallback {
@@ -558,6 +610,10 @@ fn validate_window(
                 let bar = input.bar();
                 for (field, values) in &mut history {
                     let price = match field.as_str() {
+                        "volume" => {
+                            values.push(Some(bar.volume().value().as_big_decimal().clone()));
+                            continue;
+                        }
                         "open" => bar.open(),
                         "high" => bar.high(),
                         "low" => bar.low(),

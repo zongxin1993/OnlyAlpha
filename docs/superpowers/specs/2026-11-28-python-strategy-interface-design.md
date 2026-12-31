@@ -58,7 +58,13 @@
 
 作者从 `onlyalpha_strategy` 导入 `Strategy`，声明 `fast` 和 `slow` 两个因子别名，并在冻结时分别绑定 5 期、20 期收盘价均线的版本以及精确十进制参数 `target_quantity`。每根 Bar 收盘时，宿主调用 `on_bar(self, ctx)`。快线高于慢线时，策略读取该参数作为目标总持仓。快线低于慢线时目标为 0，任一均线缺值或两线相等时维持。投资域由运行配置指定，每次 `ctx.target_quantity(...)` 作用于本次 `ctx.instrument`。[Python 双均线策略](../../../examples/strategy/moving_average_strategy.py) · [Rust 双均线策略](../../../examples/strategy/moving_average_strategy.rs)
 
+分钟回测的两条线可以独立选用 SMA、EMA，快线周期须更短。永续双均线（[Python](../../../examples/strategy/moving_average_usdm_strategy.py)、[Rust](../../../examples/strategy/moving_average_usdm_strategy.rs)）按 `quantity` 开多，按已确认持仓只减仓。在途、相等或缺值时不发单。
+
 例如冻结参数 `target_quantity` 为 `100` 时，已有 60、另有已确认仍有效的买单 40，目标已被覆盖，本次新增量为 0。原派单结果未知时，经济与执行端按原命令对账，暂停依赖该未知数量的新增风险。目标仅在本次决策生效；`hold` 不新增命令，也不补发上一次被拒订单。`target_quantity(0)` 遇到相反方向的在途买单时，执行端须关联原单撤单，等待最终撤单和途中成交确证。例如原有 60、撤单期间又成交 10，重新核对后按 70 计算可卖量。结果未知时保持观察、撤单和对账，缺证的新增派发暂停。现有 `OrderIntent` 只表达新单；支撑这个目标语义还需要执行端的撤单协调与可恢复记录。
+
+### 单因子阈值
+
+现货（[Python](../../../examples/strategy/threshold_spot_strategy.py)、[Rust](../../../examples/strategy/threshold_spot_strategy.rs)）和永续（[Python](../../../examples/strategy/threshold_usdm_strategy.py)、[Rust](../../../examples/strategy/threshold_usdm_strategy.rs)）声明单一 `signal`。只有严格高于 `open_threshold` 或低于 `close_threshold` 时才分别考虑开多、平多。信号缺失、相等或存在在途订单时维持。与下列加权信号相同，Python 示例仅说明作者接口。
 
 ### 2.1 单标的加权信号
 
@@ -66,7 +72,7 @@
 
 声明 `factors=weighted_aliases` 表示从冻结的 `weight_q18_<别名>` 整数参数取得 2 至 8 个别名。宿主核对每项与原组合修订的因子版本、参数、图和权重一致。参数值除以 10¹⁸ 即为有符号权重，各项绝对值合计为 1。`ctx.weighted_signal()` 按别名对齐当前信号，完整求和后按半偶舍入到 18 位小数，与研究的组合值同口径。预热或缺值时整组缺值。例如，原信号为 3、4，权重为 0.6、−0.4，组合值为 0.2。
 
-正值且空仓时现货设为 `target_quantity`，永续用 `quantity` 买入开多。负值且已有多仓时现货目标为零，永续按实际多仓卖出平多并限制只减仓。其他情形及存在未完结订单时维持。两个方向的限价分别由 `buy_limit` 和 `sell_limit` 提供。持仓归属异常或计算错误时拒绝决策。
+默认正值且空仓时现货设为 `target_quantity`，永续用 `quantity` 买入开多。负值且已有多仓时现货目标为零，永续按实际多仓卖出平多并限制只减仓。其他情形及存在未完结订单时维持。两个方向的限价分别由 `buy_limit` 和 `sell_limit` 提供。持仓归属异常或计算错误时拒绝决策。 设定 `open_threshold`、`close_threshold` 和 `signal_direction` 时，方向 1 采用严格高开低平，方向 −1 采用严格低开高平，等于阈值时维持。
 
 ## 3. 多标的示例：每周选动量前十，等权持有
 

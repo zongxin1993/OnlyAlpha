@@ -327,6 +327,10 @@ record!(StrategyTarget {
 record!(StrategyRequirements {
     entry_point:String, required_parameters:BTreeMap<String,String>,
     factor_aliases:Vec<String>, requires_saved_blend:bool,
+    /// 组合策略可选。整组同时给出，signal_direction 为 1 或 -1。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    optional_parameters:Option<BTreeMap<String,String>>,
 });
 record!(StrategyPlan {
     target:StrategyTarget,
@@ -349,6 +353,20 @@ record!(StrategySaved {
     strategy_id: String,
     draft_fingerprint: String
 });
+record!(StrategyDraftDirectory { items:Vec<StrategyDraftStatus>, next_cursor:Option<String> });
+record!(CurrentStrategyDraft {
+    strategy_id: String
+});
+record!(StrategyEdit {
+    status: StrategyDraftStatus,
+    plan: StrategyPlan
+});
+record!(StrategyRevisionPair {
+    strategy_id: String,
+    left_revision_fingerprint: String,
+    right_revision_fingerprint: String
+});
+record!(StrategyRevisionDiff { target_changed:bool, blend_changed:bool, changed_parameters:Vec<String>,changed_factors:Vec<String>,left:StrategyPlan,right:StrategyPlan });
 record!(StrategyDraftLookup {
     strategy_id: String,
     command_id: String
@@ -1043,6 +1061,19 @@ macro_rules! report_page {
 }
 report_page!(BacktestTradesQuery, BacktestTrades, BacktestTrade);
 report_page!(BacktestCurveQuery, BacktestCurve, BacktestCurvePoint);
+record!(BacktestSignalRow {
+    timestamp_ns:String,
+    factors:BTreeMap<String,Option<String>>,
+    reason:String,
+    target_quantity:Option<String>,
+    action:Option<String>,
+    order_id:Option<String>,
+    order_status:Option<String>,
+    /// 成交时为空。无委托时结合策略 reason 读取，其余取已核对的委托终态。
+    unfilled_reason:Option<String>,
+    trades:Vec<BacktestTrade>,
+});
+report_page!(BacktestSignalsQuery, BacktestSignals, BacktestSignalRow);
 record!(CompareBacktests {
     left: BacktestPublication,
     right: BacktestPublication,
@@ -1342,6 +1373,7 @@ report_input!(ResearchHistoryQuery, "research_history");
 report_input!(BacktestPublication, "backtest_details");
 report_input!(BacktestTradesQuery, "backtest_trades");
 report_input!(BacktestCurveQuery, "backtest_curve");
+report_input!(BacktestSignalsQuery, "backtest_signals");
 report_input!(CompareBacktests, "compare_backtests");
 report_input!(BacktestHistoryQuery, "backtest_history");
 report_input!(BacktestAnalysisQuery, "backtest_analysis");
@@ -1436,6 +1468,20 @@ impl Input for SaveStrategyDraft {
         let mut record = json!(self);
         record["plan"] = self.plan.record()?;
         Ok(record)
+    }
+}
+impl Input for CurrentStrategyDraft {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::strategy_id(&json!(self.strategy_id)).map_err(|_| Fault::INVALID)?;
+        Ok(json!(self))
+    }
+}
+impl Input for StrategyRevisionPair {
+    fn record(self) -> Result<Value, Fault> {
+        crate::admission::strategy_id(&json!(self.strategy_id)).map_err(|_| Fault::INVALID)?;
+        validate_pin(&self.left_revision_fingerprint)?;
+        validate_pin(&self.right_revision_fingerprint)?;
+        Ok(json!(self))
     }
 }
 impl Input for StrategyDraftLookup {

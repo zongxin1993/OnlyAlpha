@@ -25,7 +25,7 @@ pub use compile::{
     CompareOp, ExprKind, Instruction, MAX_DAG_NODES, MAX_INPUT_FIELDS, ResourceEstimate,
 };
 pub use composition::FactorParameter;
-pub use execute::{DagState, EventExecutor, PanelDagState, PanelEventExecutor};
+pub use execute::{DagState, EventExecutor, PanelDagState, PanelEventExecutor, VectorPages};
 pub use group::{BoundFactorGroup, BoundFactorMember, FactorGroup};
 pub use parser::{MAX_CALL_ARGS, MAX_EXPR_BYTES, MAX_EXPR_DEPTH, MAX_IDENT_LEN};
 
@@ -102,6 +102,11 @@ impl FactorExpr {
 
     pub fn instructions(&self) -> &[Instruction] {
         &self.dag.instructions
+    }
+
+    /// 连续单序列向量页，拒绝不支持跨页延续的有状态算子。
+    pub fn vector_pages(&self) -> Result<VectorPages> {
+        VectorPages::new(self.dag.clone())
     }
 
     /// Vectorized batch evaluation for one time series.

@@ -1,16 +1,59 @@
 // Binance 现货 2026-12-03 至 05 的官方分钟柱，使用受控的零手续费和整单限价模型。
 #[test]
-fn official_three_day_price_signals_spot() {
-    check_positive_signals_spot(crate::worker::minute::calculation::official_history::bind_price_signals);
+fn official_three_day_threshold_spot() {
+    check_positive_signals_spot(
+        crate::worker::minute::calculation::official_history::bind_threshold,
+    );
 }
 
 #[test]
-fn official_three_day_bar_signals_spot(){
-    check_positive_signals_spot(crate::worker::minute::calculation::official_history::bind_bar_signals);
+fn official_three_day_price_signals_spot() {
+    check_positive_signals_spot(
+        crate::worker::minute::calculation::official_history::bind_price_signals,
+    );
 }
 
-fn check_positive_signals_spot(bind:fn(&mut Value)){
-    use crate::worker::minute::{calculation::{self, official_history}, retained};
+#[test]
+fn official_three_day_volume_signals_spot() {
+    check_positive_signals_spot(
+        crate::worker::minute::calculation::official_history::bind_volume_signals,
+    );
+}
+
+#[test]
+fn official_three_day_bar_signals_spot() {
+    check_positive_signals_spot(
+        crate::worker::minute::calculation::official_history::bind_bar_signals,
+    );
+}
+
+#[test]
+fn official_three_day_reverse_spot() {
+    check_signal_orders_spot(
+        crate::worker::minute::calculation::official_history::bind_reverse,
+        57,
+        Some((62, "SELL")),
+    );
+}
+
+#[test]
+fn official_three_day_cross_spot() {
+    check_signal_orders_spot(
+        crate::worker::minute::calculation::official_history::bind_cross,
+        20,
+        Some((50, "SELL")),
+    );
+}
+
+fn check_positive_signals_spot(bind: fn(&mut Value)) {
+    check_signal_orders_spot(bind, 6, None);
+}
+
+fn check_signal_orders_spot(bind: fn(&mut Value), buy: i64, last: Option<(i64, &str)>) {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
     let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
     bind(&mut request);
     let submitted = submitted_window(&request, &dataset);
@@ -18,8 +61,14 @@ fn check_positive_signals_spot(bind:fn(&mut Value)){
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
     calculation::validate_verified(metadata, &result, replay, |events| {
-        official_history::check_weighted_orders(events, true, &[(6, 7, "BUY", "59900.00")], None);
-    }).unwrap();
+        official_history::check_weighted_orders(
+            events,
+            true,
+            &[(buy, buy + 1, "BUY", "59900.00")],
+            last,
+        );
+    })
+    .unwrap();
     let account = &result["economic_result"]["final_account"];
     // 2500.25 - 59900 × 0.003，期末无挂单。
     assert_eq!(account["cash"], "2320.55000000");

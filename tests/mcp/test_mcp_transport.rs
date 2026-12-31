@@ -66,6 +66,7 @@ const OBSERVE_TOOLS: &[&str] = &[
     "backtest_details",
     "backtest_trades",
     "backtest_curve",
+    "backtest_signals",
     "compare_backtests",
     "backtest_history",
     "backtest_analysis",
@@ -396,6 +397,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
             name,
             "backtest_trades"
                 | "backtest_curve"
+                | "backtest_signals"
                 | "backtest_analysis"
                 | "backtest_comparison"
                 | "backtest_positions"
@@ -468,7 +470,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
     check_build_tools(&mut host, &read, &write).await;
     let author = Agent::connect(host.address, super::tests::STRATEGY).await;
     let tools = author.0.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 10);
     for (_, op, wire, record, reply) in super::tests::author_examples() {
         let tool = tools.iter().find(|t| t.name == op).unwrap();
         let readonly = !matches!(op, "save_strategy_draft" | "publish_strategy_revision");
