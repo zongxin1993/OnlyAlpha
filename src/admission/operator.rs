@@ -198,6 +198,25 @@ impl AdmissionOperator {
                     .await
                     .map_err(admission_error)
             }
+            "preflight_research" | "preflight_backtest" => {
+                if !self.subject.requires_source_check() {
+                    return Err(admission_error(AdmissionError::Denied));
+                }
+                diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                    .map_err(|error| admission_error(error.into()))?;
+                if operation == "preflight_research" {
+                    let request = ResearchRequest::from_record(body).map_err(admission_error)?;
+                    self.service
+                        .preflight_research(&self.subject, &request)
+                        .await
+                        .map_err(admission_error)
+                } else {
+                    self.service
+                        .preflight_backtest(&self.subject, body)
+                        .await
+                        .map_err(admission_error)
+                }
+            }
             "discover_runtime" => {
                 if !self.subject.requires_source_check() {
                     return Err(admission_error(AdmissionError::Denied));
@@ -661,6 +680,31 @@ impl AdmissionOperator {
         }
         .map_err(build_error)?;
         Ok(certificate(&ready))
+    }
+
+    pub(super) async fn product_strategy(
+        &self,
+        op: &str,
+        body: &Value,
+        write: bool,
+        manager: &crate::memory::MemoryManager,
+    ) -> Result<Value, Value> {
+        if !self.subject.requires_source_check() {
+            return Err(admission_error(AdmissionError::Denied));
+        }
+        if write {
+            self.write_ready.map_err(admission_error)?;
+            diagnostic::business(self.settings.semantic_store(), self.subject.id())
+                .map_err(|e| admission_error(e.into()))?;
+        }
+        Box::pin(super::strategy::author_strategy(
+            &self.service,
+            &self.subject,
+            op,
+            body,
+            manager,
+        ))
+        .await
     }
 
     pub(super) async fn product_build(&self, body: &Value, submit: bool) -> Result<Value, Value> {

@@ -28,12 +28,14 @@ use crate::{
 };
 
 mod history;
+mod product;
+pub(super) use product::{author_strategy, public_parameters};
+pub(crate) use product::{strategy_requirements, validate_strategy_plan};
 mod manual;
 mod minute;
 mod weighted;
 #[cfg(test)]
 pub(crate) use minute::official_signals;
-#[cfg(test)]
 pub(super) use weighted::nodes as blend_nodes;
 pub(crate) use weighted::{blend_value, blend_weights};
 pub(super) use weighted::{bound_aliases, verify_blend_instrument};
@@ -244,7 +246,7 @@ fn build_error(error: BuildError) -> Error {
     }
 }
 
-async fn verify_callback(
+pub(super) async fn verify_callback(
     tx: &Transaction<'_>,
     subject: &AuthenticatedSubject,
     callback: &Value,
@@ -790,9 +792,20 @@ impl AdmissionService {
                         pin(&outcome["result"]["revision_fingerprint"])?,
                     )
                     .await?;
-                    RuntimeGenerations::open(&semantic_root()?, authority.semantic_store())?
-                        .verify_current_image()?;
-                    verify_callback(tx, subject, &record["callback"]).await?;
+                    if subject.requires_source_check() {
+                        // 产品观察核对原命令、原修订和因子原件，宿主换代不改变历史发布结果。
+                        if record["save_command_id"] != request["save_command_id"]
+                            || record["draft_fingerprint"] != request["draft_fingerprint"]
+                        {
+                            return Err(Error::Corrupt);
+                        }
+                        crate::admission::strategy_view::load_record(authority, subject, &record)
+                            .await?;
+                    } else {
+                        RuntimeGenerations::open(&semantic_root()?, authority.semantic_store())?
+                            .verify_current_image()?;
+                        verify_callback(tx, subject, &record["callback"]).await?;
+                    }
                     Ok(publication(record, &outcome["result"]))
                 })
                 .await;

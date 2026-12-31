@@ -77,9 +77,16 @@ pub(in crate::admission) fn nodes(expr: &FactorExpr) -> Result<Value> {
     let mut nodes = Vec::new();
     for (index, instruction) in expr.instructions().iter().enumerate() {
         let node = match instruction {
-            Instruction::Input(field) if field == "close" => json!({"index":index,"field":field}),
-            Instruction::Constant(value) if value == &bigdecimal::BigDecimal::from(0) => {
-                json!({"index":index,"constant":"0"})
+            Instruction::Input(field)
+                if matches!(field.as_str(), "open" | "high" | "low" | "close") =>
+            {
+                json!({"index":index,"field":field})
+            }
+            Instruction::Constant(value) => {
+                json!({"index":index,"constant":value.normalized().to_string()})
+            }
+            Instruction::Compare { op, lhs, rhs } => {
+                json!({"index":index,"comparison":op.code(),"inputs":[lhs,rhs]})
             }
             Instruction::Op {
                 kernel,
@@ -369,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn blend_nodes_use_certified_close_graphs_only() {
+    fn blend_nodes_use_certified_graphs_only() {
         let close = nodes(&FactorExpr::compile("$close").unwrap()).unwrap();
         assert_eq!(close, json!([{"index":0,"field":"close"}]));
         let mean = nodes(&FactorExpr::compile("Mean($close, 4)").unwrap()).unwrap();

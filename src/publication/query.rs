@@ -128,7 +128,7 @@ pub(crate) async fn read_signals(
     }
     let attempt = published.attempt;
     drop((published.members, published.binding));
-    // 释放原文及传输空间，保留一份头部预算覆盖至多 8192 行的定点观测和来源清单。
+    // 释放原文及传输空间，保留一份头部预算覆盖定点观测和来源清单。
     held.resize(MemoryCharge::workspace(HEADER_BYTES))
         .map_err(|_| Error::BudgetExceeded)?;
     Ok((signals, attempt, held))

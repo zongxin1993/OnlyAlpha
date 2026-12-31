@@ -966,6 +966,40 @@
         ],
         "type": "object"
       },
+      "BacktestPreflight": {
+        "additionalProperties": false,
+        "properties": {
+          "bar_count": {
+            "type": "string"
+          },
+          "definition_fingerprint": {
+            "type": "string"
+          },
+          "entry_point": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "warmup_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "bar_count",
+          "definition_fingerprint",
+          "entry_point",
+          "instrument_id",
+          "profile",
+          "warmup_rows"
+        ],
+        "type": "object"
+      },
       "BacktestPublication": {
         "additionalProperties": false,
         "properties": {
@@ -3176,6 +3210,30 @@
         ],
         "type": "object"
       },
+      "PublishStrategy": {
+        "additionalProperties": false,
+        "properties": {
+          "command_id": {
+            "type": "string"
+          },
+          "draft_fingerprint": {
+            "type": "string"
+          },
+          "save_command_id": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_id",
+          "draft_fingerprint",
+          "save_command_id",
+          "strategy_id"
+        ],
+        "type": "object"
+      },
       "Receipt": {
         "additionalProperties": false,
         "properties": {
@@ -3851,6 +3909,64 @@
         ],
         "type": "object"
       },
+      "ResearchPreflight": {
+        "additionalProperties": false,
+        "properties": {
+          "development_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "factor_revision_fingerprint": {
+            "type": "string"
+          },
+          "forecast_bars": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "graph_fingerprint": {
+            "type": "string"
+          },
+          "input_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "observation_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "out_of_sample_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "source_count": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "warmup_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "development_rows",
+          "factor_revision_fingerprint",
+          "forecast_bars",
+          "graph_fingerprint",
+          "input_rows",
+          "observation_rows",
+          "out_of_sample_rows",
+          "source_count",
+          "warmup_rows"
+        ],
+        "type": "object"
+      },
       "ResearchPreparation": {
         "additionalProperties": false,
         "properties": {
@@ -4159,6 +4275,44 @@
           "components",
           "configuration_fingerprint",
           "expected_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "SaveStrategyDraft": {
+        "additionalProperties": false,
+        "properties": {
+          "command_id": {
+            "type": "string"
+          },
+          "expected_draft_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expected_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "plan": {
+            "$ref": "#/components/schemas/StrategyPlan"
+          },
+          "preview_fingerprint": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_id",
+          "expected_draft_fingerprint",
+          "expected_revision_fingerprint",
+          "plan",
+          "preview_fingerprint",
+          "strategy_id"
         ],
         "type": "object"
       },
@@ -4638,6 +4792,97 @@
         ],
         "type": "object"
       },
+      "StrategyDraftLookup": {
+        "additionalProperties": false,
+        "properties": {
+          "command_id": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "command_id",
+          "strategy_id"
+        ],
+        "type": "object"
+      },
+      "StrategyDraftStatus": {
+        "additionalProperties": false,
+        "properties": {
+          "blend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InspectResearchBlend"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "command_id": {
+            "type": "string"
+          },
+          "current_draft_fingerprint": {
+            "type": "string"
+          },
+          "current_revision_fingerprint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "definition_fingerprint": {
+            "type": "string"
+          },
+          "draft_fingerprint": {
+            "type": "string"
+          },
+          "entry_point": {
+            "type": "string"
+          },
+          "factor_revisions": {
+            "items": {
+              "$ref": "#/components/schemas/StrategyFactor"
+            },
+            "type": "array"
+          },
+          "is_current_draft": {
+            "type": "boolean"
+          },
+          "is_unpublished_current_draft": {
+            "type": "boolean"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Parameter"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          }
+        },
+        "required": [
+          "blend",
+          "command_id",
+          "current_draft_fingerprint",
+          "current_revision_fingerprint",
+          "definition_fingerprint",
+          "draft_fingerprint",
+          "entry_point",
+          "factor_revisions",
+          "is_current_draft",
+          "is_unpublished_current_draft",
+          "strategy_id",
+          "strategy_parameters"
+        ],
+        "type": "object"
+      },
       "StrategyFactor": {
         "additionalProperties": false,
         "properties": {
@@ -4775,6 +5020,143 @@
         ],
         "type": "object"
       },
+      "StrategyPlan": {
+        "additionalProperties": false,
+        "properties": {
+          "blend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InspectResearchBlend"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "factors": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Factor"
+            },
+            "description": "双均线给 fast 和 slow，定时策略给 close，组合传空对象。",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "strategy_parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Parameter"
+            },
+            "description": "数量与限价用 decimal，开平仓纳秒用 integer。权重从组合原版本取得。",
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "target": {
+            "$ref": "#/components/schemas/StrategyTarget"
+          }
+        },
+        "required": [
+          "blend",
+          "factors",
+          "strategy_parameters",
+          "target"
+        ],
+        "type": "object"
+      },
+      "StrategyPreview": {
+        "additionalProperties": false,
+        "properties": {
+          "definition_fingerprint": {
+            "type": "string"
+          },
+          "factors": {
+            "items": {
+              "$ref": "#/components/schemas/StrategyFactorBinding"
+            },
+            "type": "array"
+          },
+          "preview_fingerprint": {
+            "type": "string"
+          },
+          "strategy_parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Parameter"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "warmup_rows": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "definition_fingerprint",
+          "factors",
+          "preview_fingerprint",
+          "strategy_parameters",
+          "warmup_rows"
+        ],
+        "type": "object"
+      },
+      "StrategyPublished": {
+        "additionalProperties": false,
+        "properties": {
+          "definition_fingerprint": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          },
+          "strategy_revision_fingerprint": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "definition_fingerprint",
+          "strategy_id",
+          "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "StrategyRequirements": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_point": {
+            "type": "string"
+          },
+          "factor_aliases": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "required_parameters": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "requires_saved_blend": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "entry_point",
+          "factor_aliases",
+          "required_parameters",
+          "requires_saved_blend"
+        ],
+        "type": "object"
+      },
       "StrategyResearchComparison": {
         "additionalProperties": false,
         "properties": {
@@ -4799,6 +5181,42 @@
           "comparisons",
           "strategy_id",
           "strategy_revision_fingerprint"
+        ],
+        "type": "object"
+      },
+      "StrategySaved": {
+        "additionalProperties": false,
+        "properties": {
+          "draft_fingerprint": {
+            "type": "string"
+          },
+          "strategy_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "draft_fingerprint",
+          "strategy_id"
+        ],
+        "type": "object"
+      },
+      "StrategyTarget": {
+        "additionalProperties": false,
+        "properties": {
+          "entry_point": {
+            "type": "string"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          }
+        },
+        "required": [
+          "entry_point",
+          "instrument_id",
+          "market"
         ],
         "type": "object"
       },
@@ -6156,6 +6574,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/BacktestPositions"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/backtests/preflight": {
+      "post": {
+        "operationId": "preflight_backtest",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Manual"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BacktestPreflight"
                 }
               }
             }
@@ -11590,6 +12129,127 @@
         ]
       }
     },
+    "/v1/research/preflight": {
+      "post": {
+        "operationId": "preflight_research",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Research"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResearchPreflight"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/research/preparations": {
       "post": {
         "operationId": "prepare_research",
@@ -12453,6 +13113,369 @@
         ]
       }
     },
+    "/v1/strategies/describe": {
+      "post": {
+        "operationId": "describe_strategy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyTarget"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyRequirements"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/drafts": {
+      "post": {
+        "operationId": "save_strategy_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveStrategyDraft"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategySaved"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/drafts/lookup": {
+      "post": {
+        "operationId": "observe_strategy_draft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyDraftLookup"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyDraftStatus"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/strategies/inspect": {
       "post": {
         "operationId": "inspect_strategy",
@@ -12472,6 +13495,369 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StrategyInspection"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/preview": {
+      "post": {
+        "operationId": "preview_strategy",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyPlan"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyPreview"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/publications": {
+      "post": {
+        "operationId": "publish_strategy_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishStrategy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyPublished"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/publications/lookup": {
+      "post": {
+        "operationId": "observe_strategy_revision",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublishStrategy"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyPublished"
                 }
               }
             }

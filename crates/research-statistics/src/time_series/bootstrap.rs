@@ -147,7 +147,8 @@ impl Series {
         }
         let pearson = quantize(xy * n - x * y, a * b)?;
 
-        // n ≤ 4096，二倍中秩 ≤ 8192，单个中心矩上界为 2^50，乘方差前转大整数。
+        // 二倍中秩 ≤ 2n，n·Σx² ≤ 4n⁴，乘方差前转大整数。
+        const { assert!(4 * (super::MAX_ROWS as u128).pow(4) <= i64::MAX as u128) };
         let x_ranks = ranks(&self.x_groups, indices);
         let y_ranks = ranks(&self.y_groups, indices);
         let (mut xx, mut yy, mut xy) = (0i64, 0i64, 0i64);

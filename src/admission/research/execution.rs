@@ -176,7 +176,7 @@ impl AdmissionService {
         reopened.hold.require_execution()?;
         reopened.hold.verify()?;
         drop(reopened.hold);
-        let (instrument, rows) = panel_rows(&reopened.dataset)?;
+        let (instrument, rows) = panel_rows(&reopened.dataset, reopened.ohlc)?;
         let spec = &frozen["specification"];
         let original = &request.input;
         let input = json!({
@@ -204,7 +204,10 @@ impl AdmissionService {
     }
 }
 
-pub(super) fn panel_rows(dataset: &super::MaterializedDataset) -> Result<(String, Vec<Value>)> {
+pub(super) fn panel_rows(
+    dataset: &super::MaterializedDataset,
+    ohlc: bool,
+) -> Result<(String, Vec<Value>)> {
     let bars = dataset.bars();
     let instrument = bars.first().ok_or(Error::Corrupt)?.instrument_id();
     let rows = bars
@@ -215,7 +218,18 @@ pub(super) fn panel_rows(dataset: &super::MaterializedDataset) -> Result<(String
             }
             let end = i64::try_from(bar.bar_end().timestamp().total_nanoseconds())
                 .map_err(|_| Error::Corrupt)?;
-            Ok(json!([end, bar.to_record()["close"]["value"]]))
+            let prices = bar.to_record();
+            if ohlc {
+                Ok(json!([
+                    end,
+                    prices["open"]["value"],
+                    prices["high"]["value"],
+                    prices["low"]["value"],
+                    prices["close"]["value"]
+                ]))
+            } else {
+                Ok(json!([end, prices["close"]["value"]]))
+            }
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((instrument.to_string(), rows))

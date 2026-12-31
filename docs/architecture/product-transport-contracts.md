@@ -137,6 +137,32 @@ HTTP v1 与 MCP 使用相同的只读操作和结果结构。单项引用只含�
 
 研究准备、按原请求查回、签发查重和受理共用 `Research`。行情由非空的 `sources` 数组指定，每项只含原修订指纹和精确范围。禁止在顶层传旧版单段字段。访问请求、回执和 Run 时按凭据逐段核对研究授权，取消也检查全部原修订。跨日观察、参数预热和抽样限制见[连续多段研究](../research-factor-input-preparation.md#连续多段研究)。
 
+### 分钟策略编写与发布
+
+`access=strategy_author` 是独立的策略作者凭据，限本人策略。使用 MCP 时还须显式启用 `mcp`。普通读写凭据、因子所有者、提案服务和构建凭据均无此权限。组合引用的每项研究来源须在该凭据的 `research_sources` 授权内。以下路径均为 POST，前缀为 `/v1/strategies/`。
+
+| 路径 | MCP 工具 | 操作 |
+| --- | --- | --- |
+| `describe` | `describe_strategy` | 按入口、市场和标的查询参数类型、因子别名与组合要求 |
+| `preview` | `preview_strategy` | 试装 `StrategyPlan`，核对本人因子原件、READY 和预热，返回定义指纹和预检指纹 |
+| `drafts` | `save_strategy_draft` | 按原计划、预检指纹、策略 ID、命令 UUID 和双基线保存 |
+| `drafts/lookup` | `observe_strategy_draft` | 按策略 ID 和原保存命令查询原草稿摘要、当前双指纹及是否仍可发布 |
+| `publications` | `publish_strategy_revision` | 指定策略 ID、新发布命令、原保存命令和草稿指纹，发布不可变版本 |
+| `publications/lookup` | `observe_strategy_revision` | 使用原发布请求查回版本指纹和定义指纹 |
+
+`target` 包含 `entry_point`、`market` 和 `instrument_id`。现货用 `BINANCE_SPOT`，可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`weighted_spot_strategy`。永续用 `BINANCE_USDM` 和 `BTCUSDT-PERP.BINANCE`，可选 `official_minute_usdm_day_long`、`weighted_usdm_strategy`。策略数量、限价和信号时间见[分钟策略](../strategy.md)。`strategy_parameters` 中的数量和限价使用正的规范十进制字符串，如 `{"decimal":"0.003"}`，整分钟 UTC 纳秒使用 `{"integer":"1796140560000000000"}`。
+
+双均线的 `factors` 按 `fast`、`slow` 绑定，定时策略只绑定 `close`。每项均提供 `factor_confirmation_command_id`、`factor_publication_command_id` 和 `parameters`，`blend` 传 null。组合策略传 `factors: {}`，`blend` 只提供 `blend_id` 和 `revision_fingerprint`。服务复核原组合、研究发布及来源授权，沿用原请求中明确填写的参数与有符号权重。省略参数和显式填写相同默认值的构建请求保持各自身份。客户端不能覆盖成员、别名或权重。
+
+首次保存时 `expected_revision_fingerprint` 和 `expected_draft_fingerprint` 都传 null。改稿时按查询返回的当前双指纹保存。服务重做预检并核对 `preview_fingerprint`。内容、工件或基线变化后重新确认。响应丢失时先按原命令查询，禁止改用新命令盲目重发。产品接口不接收回调源码或内部工件，不返回原草稿正文。发布不会创建回测或启动交易。
+
+### 研究与回测输入预检
+
+普通 `observe` 或 `operate` 凭据可直接使用准备请求执行只读预检。不会预约、构建、冻结数据、写命令或创建作业。正式准备仍会重新核对全部证据和授权。
+
+- `POST /v1/research/preflight` 与 MCP `preflight_research` 接受 `Research`。核对来源权限、逐段封印、因子修订及 READY、分钟网格、运行代际与抽样预算。返回图指纹、来源数、含预热总行数、预热行数、观察行数、两段行数和预测跨度。分段行数包含尾部尚无标签的观察。
+- `POST /v1/backtests/preflight` 与 MCP `preflight_backtest` 接受 `Manual`。核对市场、标的、策略及构建、激活代际与签发清单、交易柱选择和永续参考数据授权。返回入口、定义指纹、模型、标的、分钟柱数量和预热行数。定时信号须严格落在窗口内部。行情正文、撮合、资金和执行结果仍需通过正式准备与回测核验。
+
 ### 策略详情与研究对照
 
 `POST /v1/strategies/inspect` 与 MCP `inspect_strategy` 按本人 `strategy_id` 和 `strategy_revision_fingerprint` 查指定发布。核对原保存、发布和父修订链，按别名重新绑定原因子。返回父修订指纹（首版为 null）、入口、定义指纹和 `factors`。每项列出别名、因子 ID 与修订、精确有效参数 JSON 文本、参数指纹、计算图指纹、表达式摘要和预热行数。相同修订在不同别名上分别计算。权重组合策略还返回 `blend`，含 `blend_id`、`blend_revision_fingerprint`、`configuration_fingerprint` 和按别名列出的十进制字符串 `weights`。

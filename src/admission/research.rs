@@ -44,6 +44,7 @@ struct Reopened {
     hold: RuntimeInputHold,
     published: PublishedFactor,
     dataset: MaterializedDataset,
+    ohlc: bool,
     expression: Value,
 }
 const CREATE: &str = "CREATE_RESEARCH_RUN";
@@ -510,6 +511,7 @@ impl AdmissionService {
         }
         Ok(Some(Reopened {
             hold,
+            ohlc: expr.inputs().len() > 1,
             expression: execution::expression_input(
                 &build,
                 &published,
@@ -551,6 +553,15 @@ pub(super) fn request_matches(request: &ResearchRequest, id: &str, document: &Va
     }
 }
 
+fn minute_observations(window: DatasetWindow, rows: usize) -> Result<usize> {
+    let observations =
+        ((window.observations_end_ns - window.observations_start_ns) / BAR_NS) as usize;
+    if rows.checked_sub(window.warmup_rows) != Some(observations) {
+        return Err(Error::Invalid);
+    }
+    Ok(observations)
+}
+
 fn prepared(
     factor: &PublishedFactor,
     ready: &ReadyFactorBinding,
@@ -560,10 +571,7 @@ fn prepared(
     work_binding: &Value,
     study: &Study,
 ) -> Result<Value> {
-    let observations = (window.observations_end_ns - window.observations_start_ns) / BAR_NS;
-    if dataset.bars().len().checked_sub(window.warmup_rows) != Some(observations as usize) {
-        return Err(Error::Invalid);
-    }
+    minute_observations(window, dataset.bars().len())?;
     let record = authoring.record();
     let execution = &record["execution_binding"];
     let graph = expression.fingerprint();
@@ -942,6 +950,14 @@ mod tests {
                         "confidence_bps":9500,"seed":"a4".repeat(32)},
             "runtime_generation_fingerprint":"cd".repeat(32),
         })
+    }
+
+    #[test]
+    fn research_checks_minute_count_against_verified_sources_and_one_warmup() {
+        let window = example_request().window(5).unwrap();
+        assert_eq!(minute_observations(window, 15), Ok(10));
+        assert_eq!(minute_observations(window, 7), Err(Error::Invalid));
+        assert_eq!(minute_observations(window, 10), Err(Error::Invalid));
     }
 
     #[test]

@@ -113,15 +113,36 @@ HTTP 使用下表的 POST 路径。启用 MCP 后，`observe` 和 `operate` 均�
 ]}
 ```
 
-2. 按样本段对照 `combination` 和每项的 `analysis`。使用通用权重策略时，调用 [save_research_blend](architecture/product-transport-contracts.md#保存与查询组合版本) 保存原请求成员和返回的配置指纹。首版另给唯一命令 UUID、组合 ID 和空父指纹。回执未知时用原 UUID 调 `observe_research_blend`。改权重先重新分析，再用新命令引用当前父版。按组合 ID 查历史并选定修订，交由本地操作员[绑定并发布策略](manual-backtest-strategy-validation.md#分钟权重组合)。
+2. 按样本段对照 `combination` 和每项的 `analysis`。使用通用权重策略时，调用 [save_research_blend](architecture/product-transport-contracts.md#保存与查询组合版本) 保存原请求成员和返回的配置指纹。首版另给唯一命令 UUID、组合 ID 和空父指纹。回执未知时用原 UUID 调 `observe_research_blend`。改权重先重新分析，再用新命令引用当前父版。按组合 ID 查历史并选定修订，用[策略作者凭据](architecture/product-transport-contracts.md#分钟策略编写与发布)生成策略草稿。部署管道的绑定方式见[分钟权重组合](manual-backtest-strategy-validation.md#分钟权重组合)。
 3. 保留原请求的 `components`，加上返回的 `configuration_fingerprint` 和本人策略的 `strategy_id`、`strategy_revision_fingerprint`，传给 `POST /v1/strategies/compare-blend` 或 MCP `compare_strategy_blend`。
 4. 查看[差异与逐项核对结果](architecture/product-transport-contracts.md#组合查询与衔接)。匹配后将 `handoff` 中的两个策略字段用于手工回测准备，另选有权限的行情、资金和执行模型，按原流程确认。回测发布后使用 `handoff.research` 作为 `backtest_research` 的 `research`，核对实际行情、信号和成交。
+
+### 从组合生成分钟策略
+
+使用单独的 `strategy_author` 凭据。先用 `describe_strategy` 查询入口所需参数，再将下列示例中的组合修订指纹换成本人保存的实际值，向 `POST /v1/strategies/preview` 或 MCP `preview_strategy` 传入计划。
+
+```json
+{
+  "target": {"entry_point":"weighted_spot_strategy","market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE"},
+  "strategy_parameters": {
+    "target_quantity":{"decimal":"0.003"},
+    "buy_limit":{"decimal":"59900"},
+    "sell_limit":{"decimal":"59600"}
+  },
+  "factors": {},
+  "blend": {"blend_id":"private.blend.trend","revision_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}
+}
+```
+
+核对预热和成员。把原计划放入 `plan`，附上返回的 `preview_fingerprint`、`strategy_id`、唯一 `command_id` 和[两项保存基线](architecture/product-transport-contracts.md#分钟策略编写与发布)，调用 `save_strategy_draft`。核对草稿后用新命令调用 `publish_strategy_revision`。保存或发布响应丢失时，分别用 `observe_strategy_draft` 和 `observe_strategy_revision` 查回。
+
+发起研究或回测前，可用普通读取凭据把准备请求原样交给 [preflight_research 或 preflight_backtest](architecture/product-transport-contracts.md#研究与回测输入预检)。预检不占用命令 ID。
 
 ### 从研究核对策略
 
 1. 从策略目录选定一条修订，向 `POST /v1/strategies/inspect` 或 MCP `inspect_strategy` 传入 `strategy_id` 和 `strategy_revision_fingerprint`。按 `factors` 中的别名查看有效参数。例如同一 SMA 修订可以分别绑定 5 周期的 `fast` 和 20 周期的 `slow`。
 2. 保留这两个策略字段，增加 `research` 数组。每项填写 `alias`、本人研究的 `run_id` 和该 Run 已发布结果的 `publication_fingerprint`。定时策略只填 `close`，双均线同时填 `fast` 与 `slow`。调用 `POST /v1/strategies/compare-research` 或 MCP `compare_strategy_research`，查看[逐项核对结果](architecture/product-transport-contracts.md#策略详情与研究对照)。
-3. 决定手工回测时，将选定的策略 ID 和修订指纹填入原回测准备请求，单独选择获准的市场、行情、执行模型和资金。对照不会发起回测或授予资格。需要改稿时由授权的本地操作员[保存和查回私有策略](strategy.md#保存和查回私有策略)。
+3. 决定手工回测时，将选定的策略 ID 和修订指纹填入原回测准备请求，单独选择获准的市场、行情、执行模型和资金。对照不会发起回测或授予资格。需要改稿时按[保存和查回私有策略](strategy.md#保存和查回私有策略)核对基线。
 
 ### 查阅和对比回测
 

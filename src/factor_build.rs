@@ -2,6 +2,47 @@
 
 mod certification;
 
+pub(crate) const BAR_ASSETS: [(&str, &str); 3] = [
+    ("bop", include_str!("../examples/tb-lib/indicator/bop.json")),
+    (
+        "trange",
+        include_str!("../examples/tb-lib/indicator/trange.json"),
+    ),
+    (
+        "midprice",
+        include_str!("../examples/tb-lib/indicator/midprice.json"),
+    ),
+];
+
+/// 依据获准的公开公式重建参考图。只按字段集合选候选，调用方还须比较完整的计算图。
+pub(crate) fn bar_reference(
+    fields: &BTreeSet<String>,
+    minimum: usize,
+) -> Option<(&'static str, BoundFactorAsset)> {
+    let mut params = BTreeMap::new();
+    let (name, source) = match fields
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["close", "high", "low", "open"] if minimum == 1 => BAR_ASSETS[0],
+        ["close", "high", "low"] if minimum == 2 => BAR_ASSETS[1],
+        ["high", "low"] if (2..=onlyalpha_operators::algebra::MAX_WINDOW).contains(&minimum) => {
+            params.insert(
+                "period".into(),
+                FactorParameter::Integer(minimum.try_into().ok()?),
+            );
+            BAR_ASSETS[2]
+        }
+        _ => return None,
+    };
+    let declared = FactorAsset::from_json(&format!("{name}.json"), source).ok()?;
+    let bound = bind_parameterized(&declared, fields, &params).ok()?;
+    (bound.expr().minimum_observations() == minimum && bound.expr().inputs() == fields)
+        .then_some((name, bound))
+}
+
 pub(crate) fn supports_certification(expr: &FactorExpr) -> bool {
     CaseSuite::supports(expr)
 }
@@ -449,7 +490,7 @@ impl PreparedBuild {
         overrides: &BTreeMap<String, FactorParameter>,
     ) -> Result<Self, BuildError> {
         let (asset, declaration) = published_asset(factor, source)?;
-        let allowed = BTreeSet::from(["close".to_owned()]);
+        let allowed = crate::factor_confirmation::publication_fields();
         let (default_expr, defaults) = bind(&asset, &declaration, &allowed, &BTreeMap::new())?;
         let (expr, effective) = if overrides.is_empty() {
             (default_expr.clone(), defaults.clone())

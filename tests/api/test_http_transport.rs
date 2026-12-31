@@ -65,8 +65,9 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 62);
+    assert_eq!(paths.len(), 70);
     for (path, item) in paths {
+        // 正式入口统一核对下方的权限、请求体和错误响应。
         assert!(path.starts_with("/v1/"));
         assert!(!path.contains("operator") && !path.contains("deploy"));
         for (method, operation) in item.as_object().unwrap() {
@@ -96,6 +97,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert!(paths.contains_key(path), "{path}");
     }
     for (path, operation, input, output) in [
+        ("/v1/strategies/describe", "describe_strategy", "StrategyTarget", "StrategyRequirements"),
+        ("/v1/strategies/preview", "preview_strategy", "StrategyPlan", "StrategyPreview"),
+        ("/v1/strategies/drafts", "save_strategy_draft", "SaveStrategyDraft", "StrategySaved"),
+        ("/v1/strategies/drafts/lookup", "observe_strategy_draft", "StrategyDraftLookup", "StrategyDraftStatus"),
+        ("/v1/strategies/publications", "publish_strategy_revision", "PublishStrategy", "StrategyPublished"),
+        ("/v1/strategies/publications/lookup", "observe_strategy_revision", "PublishStrategy", "StrategyPublished"),
         ("/v1/factors/builds", "request_factor_build", "FactorBuildRequest", "FactorBuildStatus"),
         ("/v1/factors/builds/lookup", "factor_build_status", "FactorBuildLookup", "FactorBuildStatus"),
         (
@@ -223,6 +230,12 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "compare_strategy_blend",
             "CompareStrategyBlend",
             "StrategyBlendComparison",
+        ),
+        (
+            "/v1/research/preflight","preflight_research","Research","ResearchPreflight",
+        ),
+        (
+            "/v1/backtests/preflight","preflight_backtest","Manual","BacktestPreflight",
         ),
         (
             "/v1/research/preparations",

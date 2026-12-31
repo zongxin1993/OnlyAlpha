@@ -134,7 +134,7 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if input["factors"].get("ema").is_some() {
+    if input["factors"].get("ema").is_some() || input["factors"].get("bop").is_some() {
         assert_eq!(days, 3);
         assert_eq!(fills, 1);
         assert_eq!(rows[5]["action"], "BUY");

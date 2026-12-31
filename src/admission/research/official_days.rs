@@ -3,15 +3,26 @@ use super::*;
 use crate::worker::{minute::calculation::official_history::research_days, research};
 use bigdecimal::{BigDecimal, RoundingMode};
 
-// 从官方收盘价独立运行研究 Worker，核对回测两个日界及检查点恢复前后的所有信号。
+// 从官方成交柱独立运行研究 Worker，核对回测两个日界及检查点恢复前后的所有信号。
 pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     let days = research_days(perpetual);
+    let multi = events[0]["factors"].get("bop").is_some();
     let rows = days
         .iter()
         .flatten()
         .map(|bar| {
             let time = i64::try_from(bar.bar_end().timestamp().total_nanoseconds()).unwrap();
-            json!([time, bar.close().value().to_string()])
+            if multi {
+                json!([
+                    time,
+                    bar.open().value().to_string(),
+                    bar.high().value().to_string(),
+                    bar.low().value().to_string(),
+                    bar.close().value().to_string()
+                ])
+            } else {
+                json!([time, bar.close().value().to_string()])
+            }
         })
         .collect::<Vec<_>>();
     assert_eq!(events.len(), rows.len());
@@ -23,16 +34,35 @@ pub(crate) fn check_price_rows(events: &[Value], perpetual: bool) {
     input["observations_end_ns"] = json!(rows.last().unwrap()[0].as_i64().unwrap() + BAR_NS);
     input["sampling"]["replicates"] = json!(400);
     input["rows"] = Value::Array(rows);
-    let parameters = BTreeMap::from([("period".into(), FactorParameter::Integer(5))]);
-    for (name, source, lag) in crate::factor_build::PRICE_ASSETS {
+    let mut assets = Vec::new();
+    if multi {
+        for ((name, source), warmup) in crate::factor_build::BAR_ASSETS.into_iter().zip([0, 1, 5]) {
+            assets.push((
+                name,
+                source,
+                warmup,
+                if name == "midprice" {
+                    json!({"period":6})
+                } else {
+                    json!({})
+                },
+            ));
+        }
+    } else {
+        for (name, source, lag) in crate::factor_build::PRICE_ASSETS {
+            assets.push((name, source, 4 + lag as usize, json!({"period":5})));
+        }
+    }
+    for (name, source, warmup, overrides) in assets {
         let published = PublishedFactor::test_publication(name, source);
+        let parameters = crate::admission::operator::parse_parameters(&overrides).unwrap();
         let plan = PreparedBuild::new(&"a".repeat(64), &published, source, &parameters).unwrap();
-        let warmup = 4 + lag as usize;
+        assert_eq!(plan.expression().minimum_observations(), warmup + 1);
         input["warmup"] = json!(warmup);
         input["observations_start_ns"] = input["rows"][warmup][0].clone();
         input["study"] = study_for(&input).unwrap().to_record();
         input["revision"] = json!(published.revision_fingerprint());
-        input["expression"] = execution::expression_input(&plan, &published, &json!({"period":5}));
+        input["expression"] = execution::expression_input(&plan, &published, &overrides);
         input["graph"] = json!(plan.expression().fingerprint());
         let result = research::compute(&input).unwrap().into_members();
         let values = result["CALCULATION_VALUES"].as_array().unwrap();
@@ -531,7 +561,20 @@ async fn three_official_days_keep_one_warmup_and_cross_midnight_labels() {
             let warmup = period - 1;
             let dataset =
                 crate::research_dataset::materialize_test_days(days.clone(), warmup, horizon).await;
-            let (instrument, rows) = execution::panel_rows(&dataset).unwrap();
+            let (instrument, rows) = execution::panel_rows(&dataset, false).unwrap();
+            if period == 5 && horizon == 1 {
+                let (_, ohlc) = execution::panel_rows(&dataset, true).unwrap();
+                for ((bar, single), row) in days.iter().flatten().zip(&rows).zip(ohlc) {
+                    assert_eq!(row[0], single[0]);
+                    assert_eq!(row[4], single[1]);
+                    for (index, price) in [(1, bar.open()), (2, bar.high()), (3, bar.low())] {
+                        assert_eq!(
+                            row[index].as_str().unwrap().parse::<BigDecimal>().unwrap(),
+                            *price.value().as_big_decimal()
+                        );
+                    }
+                }
+            }
             for (original, row) in days.iter().flatten().zip(&rows) {
                 assert_eq!(original.instrument_id().to_string(), instrument);
                 assert_eq!(

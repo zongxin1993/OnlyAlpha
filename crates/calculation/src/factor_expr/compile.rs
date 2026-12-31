@@ -101,7 +101,7 @@ impl CompareOp {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Instruction {
     Input(String),
     Constant(Decimal),

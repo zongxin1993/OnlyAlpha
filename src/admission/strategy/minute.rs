@@ -57,22 +57,7 @@ pub(super) fn frozen_factor(alias: &str, field: &Value) -> Result<FrozenFactor> 
     let source = text(&field["expression"])?;
     let expression = if let Some(asset) = field.get("asset") {
         exact_fields(field, &["revision", "expression", "asset"])?;
-        exact_fields(asset, &["name", "source", "parameters"])?;
-        let raw = asset["source"]
-            .as_str()
-            .filter(|raw| raw.len() <= crate::factor_build::SOURCE_LIMIT)
-            .ok_or(Error::Invalid)?;
-        let declared = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
-            &format!("{}.json", text(&asset["name"])?),
-            raw,
-        )
-        .map_err(|_| Error::Invalid)?;
-        let bound = crate::factor_build::bind_parameterized(
-            &declared,
-            &std::collections::BTreeSet::from(["close".to_owned()]),
-            &parse_parameters(&asset["parameters"])?,
-        )
-        .map_err(|_| Error::Invalid)?;
+        let bound = crate::admission::bind_frozen_asset(asset)?;
         NamedFactorExpr::from_bound_asset_as(alias, &bound)
     } else {
         exact_fields(field, &["revision", "expression"])?;

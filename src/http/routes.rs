@@ -351,6 +351,48 @@ post!(
     "list_strategies"
 );
 post!(
+    describe_strategy,
+    "/v1/strategies/describe",
+    StrategyTarget,
+    StrategyRequirements,
+    "describe_strategy"
+);
+post!(
+    preview_strategy,
+    "/v1/strategies/preview",
+    StrategyPlan,
+    StrategyPreview,
+    "preview_strategy"
+);
+post!(
+    save_strategy_draft,
+    "/v1/strategies/drafts",
+    SaveStrategyDraft,
+    StrategySaved,
+    "save_strategy_draft"
+);
+post!(
+    observe_strategy_draft,
+    "/v1/strategies/drafts/lookup",
+    StrategyDraftLookup,
+    StrategyDraftStatus,
+    "observe_strategy_draft"
+);
+post!(
+    publish_strategy_revision,
+    "/v1/strategies/publications",
+    PublishStrategy,
+    StrategyPublished,
+    "publish_strategy_revision"
+);
+post!(
+    observe_strategy_revision,
+    "/v1/strategies/publications/lookup",
+    PublishStrategy,
+    StrategyPublished,
+    "observe_strategy_revision"
+);
+post!(
     inspect_strategy,
     "/v1/strategies/inspect",
     InspectStrategy,
@@ -398,6 +440,20 @@ post!(
     Factor,
     Certificate,
     "observe_factor_ready"
+);
+post!(
+    preflight_research,
+    "/v1/research/preflight",
+    Research,
+    ResearchPreflight,
+    "preflight_research"
+);
+post!(
+    preflight_backtest,
+    "/v1/backtests/preflight",
+    Manual,
+    BacktestPreflight,
+    "preflight_backtest"
 );
 post!(
     prepare_research,
@@ -697,11 +753,19 @@ pub(super) fn router() -> (Router<Transport>, OpenApi) {
         .routes(routes!(list_factors))
         .routes(routes!(list_strategies))
         .routes(routes!(inspect_strategy))
+        .routes(routes!(describe_strategy))
+        .routes(routes!(preview_strategy))
+        .routes(routes!(save_strategy_draft))
+        .routes(routes!(observe_strategy_draft))
+        .routes(routes!(publish_strategy_revision))
+        .routes(routes!(observe_strategy_revision))
         .routes(routes!(compare_strategy_research))
         .routes(routes!(compare_strategy_blend))
         .routes(routes!(validate_factor))
         .routes(routes!(request_factor_build))
         .routes(routes!(factor_build_status))
+        .routes(routes!(preflight_research))
+        .routes(routes!(preflight_backtest))
         .routes(routes!(prepare_research))
         .routes(routes!(research_preparation))
         .routes(routes!(issue_novelty))

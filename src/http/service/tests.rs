@@ -761,6 +761,51 @@ fn blend_members(count: usize, weight: &str) -> Vec<Value> {
         .collect()
 }
 
+pub(super) fn preflight_examples() -> [(&'static str, &'static str, Value, Value, Value); 2] {
+    use onlyalpha_domain::{base::OnlyDomainModel, market::OnlyBarSemantic};
+    let (wire, record, _) = research_example();
+    let research_reply = json!({"factor_revision_fingerprint":"a".repeat(64),"graph_fingerprint":"b".repeat(64),"source_count":2,
+        "warmup_rows":4,"input_rows":1440,"observation_rows":1436,"development_rows":718,"out_of_sample_rows":718,"forecast_bars":1});
+    let profile = crate::runtime_generation::MINUTE_SPOT_PROFILE;
+    let start = 1_796_140_560_000_000_000i64;
+    let end = start + 4320 * 60_000_000_000i64;
+    let mut source = json!({"integration_id":ID,"integration_revision_fingerprint":"b".repeat(64),
+        "market_data_revision_fingerprint":"d".repeat(64),"expected_type_id":"binance.spot.market_data",
+        "source_id":"binance.spot.market_data.live","environment":"GLOBAL","instrument_id":"BTCUSDT.BINANCE",
+        "start_ns":start.to_string(),"end_ns":end.to_string()});
+    let backtest = json!({"command_id":ID,"preparation_command_id":PREP,"profile":profile,"market":"BINANCE_SPOT",
+        "strategy_id":"private.strategy.mean","strategy_revision_fingerprint":"a".repeat(64),
+        "expected_active_generation":"e".repeat(64),"release_manifest_fingerprint":"f".repeat(64),"source":source});
+    source["start_ns"] = json!(start);
+    source["end_ns"] = json!(end);
+    source["kind"] = json!("RECORDED_REVISION");
+    source["bar_semantic"] = OnlyBarSemantic::fixed_duration(1.into(), None)
+        .unwrap()
+        .to_record();
+    let expected = json!({"preparation_command_id":PREP,"input":{"backtest_command_id":ID,"profile":profile,
+        "schema_version":4,"market":"BINANCE_SPOT","initialize_fresh_runtime":false,
+        "expected_active_generation":"e".repeat(64),"release_manifest_fingerprint":"f".repeat(64),"source":source,
+        "origin":{"kind":"MANUAL_STRATEGY","strategy_id":"private.strategy.mean","strategy_revision_fingerprint":"a".repeat(64)}}});
+    let reply = json!({"profile":profile,"instrument_id":"BTCUSDT.BINANCE","entry_point":"moving_average_strategy",
+        "definition_fingerprint":"c".repeat(64),"bar_count":"4320","warmup_rows":19});
+    [
+        (
+            "research/preflight",
+            "preflight_research",
+            wire,
+            record,
+            research_reply,
+        ),
+        (
+            "backtests/preflight",
+            "preflight_backtest",
+            backtest,
+            expected,
+            reply,
+        ),
+    ]
+}
+
 pub(super) fn research_example() -> (Value, Value, Value) {
     let start = 1_796_083_200_000_000_000_i64;
     let minute = 60_000_000_000_i64;
@@ -1061,6 +1106,7 @@ fn check_report_responses() {
 
 const OWNER: &str = "factor-owner-only-protocol-test-credential";
 pub(super) const BUILD: &str = "factor-build-only-protocol-test-credential";
+pub(super) const STRATEGY: &str = "strategy-author-only-protocol-test-credential";
 const GRANT: &str = "a9620224-3fb2-4f83-9f4c-8f6f3ed2995e";
 
 fn proposer_token() -> String {
@@ -1073,6 +1119,7 @@ fn factor_config() -> Value {
         json!({"subject":"owner", "access":"factor_owner", "token_sha256":sha256_hex(OWNER.as_bytes())}),
         json!({"subject":"assistant", "access":"factor_proposer", "token_sha256":sha256_hex(proposer_token().as_bytes())}),
         json!({"subject":"reader", "access":"factor_build", "token_sha256":sha256_hex(BUILD.as_bytes())}),
+        json!({"subject":"reader", "access":"strategy_author", "token_sha256":sha256_hex(STRATEGY.as_bytes())}),
     ]);
     entries
 }
@@ -1226,6 +1273,82 @@ fn proposer_operation(op: &str) -> bool {
     )
 }
 
+pub(super) fn author_examples() -> Vec<(&'static str, &'static str, Value, Value, Value)> {
+    let target = json!({"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE","entry_point":"moving_average_strategy"});
+    let mut target_inner = target.clone();
+    target_inner["market"] = json!("SPOT");
+    let requirements = json!({"entry_point":"moving_average_strategy","requires_saved_blend":false,
+        "factor_aliases":["fast","slow"],"required_parameters":{"target_quantity":"decimal","buy_limit":"decimal","sell_limit":"decimal"}});
+    let source = |period: &str| json!({"factor_confirmation_command_id":ID,"factor_publication_command_id":PREP,"parameters":{"period":{"integer":period}}});
+    let parameters = json!({"target_quantity":{"decimal":"0.003"},"buy_limit":{"decimal":"59900"},"sell_limit":{"decimal":"59600"}});
+    let plan = json!({"target":target,"strategy_parameters":parameters,"factors":{"fast":source("5"),"slow":source("20")},"blend":null});
+    let mut inner = plan.clone();
+    inner["target"] = target_inner.clone();
+    inner["factors"]["fast"]["parameters"]["period"] = json!(5);
+    inner["factors"]["slow"]["parameters"]["period"] = json!(20);
+    let id = "private.strategy.moving_average";
+    let [(_, _, _, detail), _] = strategy_examples();
+    let preview = json!({"preview_fingerprint":"f".repeat(64),"definition_fingerprint":detail["definition_fingerprint"],"warmup_rows":19,
+        "factors":detail["factors"],"strategy_parameters":parameters});
+    let save = json!({"strategy_id":id,"command_id":ID,"expected_revision_fingerprint":null,
+        "expected_draft_fingerprint":null,"preview_fingerprint":preview["preview_fingerprint"],"plan":plan});
+    let mut saved = save.clone();
+    saved["plan"] = inner.clone();
+    let receipt = json!({"strategy_id":id,"draft_fingerprint":"d".repeat(64)});
+    let lookup = json!({"strategy_id":id,"command_id":ID});
+    let status = json!({"strategy_id":id,"command_id":ID,"draft_fingerprint":receipt["draft_fingerprint"],
+        "current_revision_fingerprint":null,"current_draft_fingerprint":receipt["draft_fingerprint"],
+        "is_current_draft":true,"is_unpublished_current_draft":true,"entry_point":target["entry_point"],
+        "definition_fingerprint":detail["definition_fingerprint"],"strategy_parameters":parameters,
+        "factor_revisions":detail["factors"].as_array().unwrap().iter().map(|v|json!({"alias":v["alias"],"factor_id":v["factor_id"],"factor_revision_fingerprint":v["factor_revision_fingerprint"]})).collect::<Vec<_>>(),"blend":null});
+    let publish = json!({"strategy_id":id,"command_id":PREP,"save_command_id":ID,"draft_fingerprint":receipt["draft_fingerprint"]});
+    let result = json!({"strategy_id":id,"strategy_revision_fingerprint":"b".repeat(64),"definition_fingerprint":detail["definition_fingerprint"]});
+    vec![
+        (
+            "strategies/describe",
+            "describe_strategy",
+            target,
+            target_inner,
+            requirements,
+        ),
+        (
+            "strategies/preview",
+            "preview_strategy",
+            plan,
+            inner,
+            preview,
+        ),
+        (
+            "strategies/drafts",
+            "save_strategy_draft",
+            save,
+            saved,
+            receipt,
+        ),
+        (
+            "strategies/drafts/lookup",
+            "observe_strategy_draft",
+            lookup.clone(),
+            lookup,
+            status,
+        ),
+        (
+            "strategies/publications",
+            "publish_strategy_revision",
+            publish.clone(),
+            publish.clone(),
+            result.clone(),
+        ),
+        (
+            "strategies/publications/lookup",
+            "observe_strategy_revision",
+            publish.clone(),
+            publish,
+            result,
+        ),
+    ]
+}
+
 fn check_factor_roles() {
     fn check<T: serde::de::DeserializeOwned + serde::Serialize>(mut reply: Value) {
         assert!(decode::<T>(&reply).is_ok());
@@ -1261,6 +1384,31 @@ fn check_factor_roles() {
     let reader = original.authorize(READ).unwrap();
     let writer = original.authorize(WRITE).unwrap();
     let requester = original.authorize(BUILD).unwrap();
+    let author = original.authorize(STRATEGY).unwrap();
+    for (_, op, _, _, reply) in author_examples() {
+        assert!(author.check(op).is_ok());
+        for other in [&reader, &writer, &agent, &owner, &requester] {
+            assert!(other.check(op).is_err());
+        }
+        match op {
+            "describe_strategy" => check::<StrategyRequirements>(reply),
+            "preview_strategy" => check::<StrategyPreview>(reply),
+            "save_strategy_draft" => check::<StrategySaved>(reply),
+            "observe_strategy_draft" => check::<StrategyDraftStatus>(reply),
+            _ => check::<StrategyPublished>(reply),
+        }
+    }
+    for op in [
+        "publish_factor",
+        "request_factor_build",
+        "admit_backtest",
+        "save_private_strategy_draft",
+    ] {
+        assert!(author.check(op).is_err());
+    }
+    let mut invalid = author_examples()[1].2.clone();
+    invalid["strategy_parameters"]["buy_limit"] = json!({"decimal":"-1"});
+    assert!(routes::input::<StrategyPlan>(&invalid).is_err());
     for (op, action) in [
         ("factor_build_status", Operation::Observe),
         ("request_factor_build", Operation::Update),
@@ -1890,6 +2038,16 @@ async fn listens_once_and_rejects_invalid_wire_requests() {
         ("research/preparations", "prepare_research", WRITE, research),
     ]
     .into_iter()
+    .chain(
+        preflight_examples()
+            .into_iter()
+            .map(|(path, op, wire, record, reply)| (path, op, READ, (wire, record, reply))),
+    )
+    .chain(
+        author_examples()
+            .into_iter()
+            .map(|(path, op, wire, record, reply)| (path, op, STRATEGY, (wire, record, reply))),
+    )
     .chain(
         strategies
             .into_iter()

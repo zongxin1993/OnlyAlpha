@@ -43,6 +43,36 @@ pub(crate) fn bind_weighted(request: &mut Value) {
 }
 
 // 明确使用已发布资产的五期参数，三日内组合保持正值，首次完整信号只开仓一次。
+pub(crate) fn bind_bar_signals(request: &mut Value) {
+    use crate::factor_build::{BAR_ASSETS, FactorParameter, PreparedBuild};
+    use crate::factor_confirmation::PublishedFactor;
+    let mut records = json!({});
+    for (name, source) in BAR_ASSETS {
+        let mut params = std::collections::BTreeMap::new();
+        let mut overrides = json!({});
+        if name == "midprice" {
+            params.insert("period".into(), FactorParameter::Integer(6));
+            overrides["period"] = json!(6);
+        }
+        let published = PublishedFactor::test_publication(name, source);
+        let plan = PreparedBuild::new(
+            request["artifact"].as_str().unwrap(),
+            &published,
+            source,
+            &params,
+        )
+        .unwrap();
+        plan.certify().unwrap();
+        records[name] = json!({"asset":{"name":name,"source":source,"parameters":overrides},
+            "revision":published.revision_fingerprint(),"expression":plan.expression().canonical()});
+    }
+    bind_components(
+        request,
+        records,
+        &[("bop", 2), ("trange", 2), ("midprice", 6)],
+    );
+}
+
 pub(crate) fn bind_price_signals(request: &mut Value) {
     use crate::factor_build::{FactorParameter, PRICE_ASSETS, PreparedBuild};
     use crate::factor_confirmation::PublishedFactor;
@@ -155,7 +185,10 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         &model["initial_cash"].as_str().unwrap().parse().unwrap(),
     )
     .unwrap();
-    if request["factors"].get("ema").is_some() {
+    if request["factors"].get("bop").is_some() {
+        assert_eq!(report["minimum_observations"], json!([1, 6, 2]));
+        assert_eq!(report["complete_rows"], 4315);
+    } else if request["factors"].get("ema").is_some() {
         assert_eq!(report["minimum_observations"], json!([5, 5, 6, 6]));
         assert_eq!(report["complete_rows"], 4315);
     } else {

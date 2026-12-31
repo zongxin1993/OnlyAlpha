@@ -6,7 +6,7 @@ use onlyalpha_runtime::research::time_series::Completion;
 
 mod panel;
 
-/// 只接收已认证的单标的 close 面板。任何执行身份均在面板之外传递。
+/// 单标的面板按冻结图输入传收盘价或完整 OHLC，收益标签始终取收盘价。
 pub(crate) fn compute(input: &Value) -> Result<Completion, Error> {
     crate::admission::exact_fields(
         input,

@@ -134,6 +134,44 @@ pub enum BacktestPreparationObservation {
 }
 
 impl AdmissionService {
+    pub(super) async fn preflight_backtest(
+        &self,
+        subject: &AuthenticatedSubject,
+        body: &Value,
+    ) -> Result<Value> {
+        exact_fields(body, &["preparation_command_id", "input"])?;
+        let input = &body["input"];
+        validate_input(input, &command(&body["preparation_command_id"])?)?;
+        if input["origin"]["kind"] != "MANUAL_STRATEGY" || input["schema_version"] == 2 {
+            return Err(Error::Invalid);
+        }
+        let source = &input["source"];
+        let (start, end) = preparation::sample_window(source)?;
+        let bars = ((end - start) / preparation::MINUTE_NS) as u64;
+        let discovered =
+            crate::runtime_generation::discover(&self.settings, Some(text(&input["profile"])?))
+                .await?;
+        if discovered["runtime_generation_fingerprint"] != input["expected_active_generation"]
+            || discovered["release_manifest_fingerprint"] != input["release_manifest_fingerprint"]
+        {
+            return Err(Error::Conflict);
+        }
+        let mut reader = AuthoritySession::connect(&self.settings).await?;
+        reader
+            .control_snapshot(async |authority| {
+                crate::market_source::select_recorded_bars(authority, subject, source).await?;
+                if input["market"] == "BINANCE_USDM" {
+                    check_backtest_source_access(authority, subject, source).await?;
+                }
+                let revision =
+                    strategy::strategy_revision(authority, subject, &input["origin"]).await?;
+                strategy::verify_callback(authority.sql(), subject, &revision["callback"]).await?;
+                let view = super::strategy_view::load_record(authority, subject, &revision).await?;
+                view.preflight(input, start, end, bars)
+            })
+            .await
+    }
+
     pub(crate) async fn prepare_backtest(
         &self,
         subject: &AuthenticatedSubject,

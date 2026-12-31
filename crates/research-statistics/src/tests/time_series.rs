@@ -695,8 +695,14 @@ fn plan_denies_bad_bindings_scopes_and_unbounded_work_before_any_sampling() {
     p.validate().unwrap();
     p.replicates += 1;
     assert_eq!(p.validate(), Err(error("RESEARCH_RESOURCE_BUDGET")));
+    plan(4097).validate().unwrap();
+    let mut largest = plan(16_384);
+    largest.replicates = 512;
+    largest.validate().unwrap();
+    largest.replicates += 1;
+    assert_eq!(largest.validate(), Err(error("RESEARCH_RESOURCE_BUDGET")));
     assert_eq!(
-        plan(4097).validate(),
+        plan(16_385).validate(),
         Err(error("RESEARCH_RESOURCE_BUDGET"))
     );
     let bad_cases: &[fn(&mut Plan)] = &[

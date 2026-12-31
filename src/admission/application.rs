@@ -34,6 +34,8 @@ impl Operation {
             | "list_factors"
             | "list_strategies"
             | "observe_run"
+            | "preflight_research"
+            | "preflight_backtest"
             | "observe_factor_ready"
             | "observe_research_preparation"
             | "observe_backtest_preparation"
@@ -159,6 +161,14 @@ impl Application {
         op: &str,
         body: &Value,
     ) -> ResultBody {
+        if let super::authoring::Actor::StrategyAuthor = actor {
+            let action = actor.check(op).map_err(admission_error)?;
+            return self
+                .operator
+                .product_strategy(op, body, action == Operation::Update, &self.reports)
+                .await
+                .map(|v| (v, None));
+        }
         if let super::authoring::Actor::BuildRequester = actor {
             let action = actor.check(op).map_err(admission_error)?;
             return self
@@ -179,6 +189,7 @@ impl Application {
         if matches!(
             op,
             "prepare_research"
+                | "preflight_research"
                 | "admit_research"
                 | "issue_research_novelty"
                 | "observe_research_novelty"
@@ -275,6 +286,8 @@ mod tests {
             "list_strategies",
             "inspect_factor",
             "inspect_strategy",
+            "preflight_research",
+            "preflight_backtest",
         ] {
             assert_eq!(Operation::parse(op, false), Ok(Operation::Observe));
             assert_eq!(Operation::parse(op, true), Ok(Operation::Observe));

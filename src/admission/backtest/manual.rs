@@ -183,6 +183,33 @@ fn blend_minimum(build: &Value, market: &Value, instrument: &Value, minima: &Val
 
 fn signal_minimum(nodes: &[Value]) -> Result<u64> {
     use onlyalpha_operators::algebra::Operator;
+    // 多列图的预热由参考图决定，再逐项核对输入、比较、常量、算子和窗口。
+    if nodes
+        .iter()
+        .any(|v| v["field"] == "high" || v["field"] == "low" || v["field"] == "open")
+    {
+        let fields = nodes
+            .iter()
+            .filter_map(|v| v["field"].as_str().map(str::to_owned))
+            .collect::<std::collections::BTreeSet<_>>();
+        let minimum = match fields.len() {
+            2 => usize::try_from(
+                nodes
+                    .iter()
+                    .find_map(|v| v["window"].as_u64())
+                    .ok_or(Error::Corrupt)?,
+            )
+            .map_err(|_| Error::Corrupt)?,
+            3 => 2,
+            4 => 1,
+            _ => return Err(Error::Corrupt),
+        };
+        let (_, reference) =
+            crate::factor_build::bar_reference(&fields, minimum).ok_or(Error::Corrupt)?;
+        let expected = strategy::blend_nodes(reference.expr()).map_err(|_| Error::Corrupt)?;
+        ensure(expected.as_array().is_some_and(|v| v.as_slice() == nodes))?;
+        return Ok(reference.expr().minimum_observations() as u64);
+    }
     let [close, rest @ ..] = nodes else {
         return Err(Error::Corrupt);
     };
@@ -974,6 +1001,30 @@ pub(crate) async fn verify_manual_decision(
 #[cfg(test)]
 mod range_tests {
     use super::*;
+    #[test]
+    fn bar_graphs_bind_fields_edges_and_minimum() {
+        for ((name, source), minimum) in crate::factor_build::BAR_ASSETS.into_iter().zip([1, 2, 14])
+        {
+            let asset = onlyalpha_calculation::factor_expr::FactorAsset::from_json(
+                &format!("{name}.json"),
+                source,
+            )
+            .unwrap();
+            let bound = crate::factor_build::bind_parameterized(
+                &asset,
+                &crate::factor_confirmation::publication_fields(),
+                &Default::default(),
+            )
+            .unwrap();
+            let mut proof = strategy::blend_nodes(bound.expr()).unwrap();
+            let nodes = proof.as_array_mut().unwrap();
+            assert_eq!(signal_minimum(nodes).unwrap(), minimum);
+            let last = nodes.last_mut().unwrap();
+            last["inputs"] = json!([]);
+            assert!(signal_minimum(nodes).is_err());
+        }
+    }
+
     #[test]
     fn price_graphs_keep_period_and_minimum_separate() {
         use crate::factor_build::{FactorParameter, PRICE_ASSETS};

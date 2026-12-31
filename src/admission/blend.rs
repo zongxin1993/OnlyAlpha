@@ -508,20 +508,9 @@ async fn list_latest(
                 let run = CommandId::parse(text(&info["run_id"])?)?;
                 let fingerprint = pin(&info["publication_fingerprint"])?;
                 // 每份引用都须有同属证据。权限不足时仍核对其余成员，不掩盖缺证。
-                allowed &= publication::research_publication_visible(
-                    authority,
-                    subject,
-                    &run,
-                    fingerprint,
-                )
-                .await
-                .map_err(|error| match error {
-                    publication::Error::Storage(error) => error.into(),
-                    publication::Error::MissingEvidence => Error::MissingEvidence,
-                    publication::Error::Denied => Error::Denied,
-                    publication::Error::BudgetExceeded => Error::InputBudgetExceeded,
-                    _ => Error::Corrupt,
-                })?;
+                allowed &= original_inputs(authority, subject, &run, fingerprint)
+                    .await?
+                    .is_some();
             }
             latest.push(page, saved, allowed)?;
         }
@@ -607,6 +596,10 @@ async fn authorize(
 ) -> std::result::Result<(), Value> {
     let refs = references(saved).map_err(|_| admission_error(Error::Corrupt))?;
     let verified = report::verified_blend(&service.settings, subject, &refs, manager).await?;
+    verify_config(saved, &verified).map_err(admission_error)
+}
+
+fn verify_config(saved: &Value, verified: &Value) -> Result<()> {
     if [
         "configuration_fingerprint",
         "market",
@@ -616,9 +609,60 @@ async fn authorize(
     .iter()
     .any(|&key| saved[key] != verified[key])
     {
-        return Err(admission_error(Error::Corrupt));
+        return Err(Error::Corrupt);
     }
     Ok(())
+}
+
+async fn original_inputs(
+    authority: &AuthorityTransaction<'_, '_>,
+    subject: &AuthenticatedSubject,
+    run: &CommandId,
+    fingerprint: &str,
+) -> Result<Option<Value>> {
+    publication::research_publication_inputs(authority, subject, run, fingerprint)
+        .await
+        .map_err(|error| match error {
+            publication::Error::Storage(error) => error.into(),
+            publication::Error::MissingEvidence => Error::MissingEvidence,
+            publication::Error::Denied => Error::Denied,
+            publication::Error::BudgetExceeded => Error::InputBudgetExceeded,
+            _ => Error::Corrupt,
+        })
+}
+
+pub(super) async fn strategy_inputs(
+    service: &AdmissionService,
+    subject: &AuthenticatedSubject,
+    reference: &Value,
+    manager: &MemoryManager,
+) -> Reply {
+    let query = parse("inspect_research_blend", reference).map_err(admission_error)?;
+    let saved = AuthoritySession::connect(&service.settings)
+        .await
+        .map_err(|e| admission_error(e.into()))?
+        .control_snapshot(async |authority| {
+            let mut saved = read(authority, subject, &query).await?;
+            let mut sources = json!({});
+            for item in saved["components"].as_array().ok_or(Error::Corrupt)? {
+                let info = &item["publication"];
+                let run = CommandId::parse(text(&info["run_id"])?)?;
+                sources[text(&item["alias"])?] = original_inputs(
+                    authority,
+                    subject,
+                    &run,
+                    pin(&info["publication_fingerprint"])?,
+                )
+                .await?
+                .ok_or(Error::Denied)?;
+            }
+            saved["sources"] = sources;
+            Ok(saved)
+        })
+        .await
+        .map_err(admission_error)?;
+    authorize(service, subject, &saved, manager).await?;
+    Ok(saved)
 }
 
 pub(super) async fn execute(

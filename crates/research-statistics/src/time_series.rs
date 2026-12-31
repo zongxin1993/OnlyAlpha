@@ -4,7 +4,7 @@ mod bootstrap;
 mod descriptive;
 
 use crate::{Decimal, Error, error, view::decimal_text};
-pub use binding::calculation_value;
+pub use binding::{MAX_ROWS, MAX_WORK, calculation_value};
 pub use descriptive::Descriptive;
 use serde_json::{Value, json};
 

@@ -91,7 +91,7 @@ selection consumes one uniform draw. Each subsequent row consumes a uniform `[0,
 only when zero, a uniform `[0,n)` draw. A fresh stream is used per replicate; both metrics share
 the exact same paired resample. Every bound and counter is independent of wall time/OS entropy.
 
-Hard resource limits are 4096 observations, 32 declared comparisons and 8,388,608 observation ×
+Hard resource limits are 16,384 observations per segment, 32 declared comparisons and 8,388,608 observation ×
 replicate operations per evaluation. Invalid/malformed plans or numbers fail before computation;
 these bounds do not authorize source/date changes or silent truncation. Resource estimates and
 the frozen plan are presented before the second Human confirmation in the later Product slice.

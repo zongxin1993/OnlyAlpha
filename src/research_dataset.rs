@@ -32,7 +32,7 @@ use record::{
 pub(crate) use store::DatasetStore;
 
 pub(crate) const LIMIT: usize = 128 * 1024 * 1024;
-pub(crate) const MAX_ROWS: usize = 8_192;
+pub(crate) const MAX_ROWS: usize = onlyalpha_runtime::research::time_series::MAX_STUDY_ROWS;
 const MINUTE_NS: i64 = 60_000_000_000;
 
 type Result<T> = std::result::Result<T, DatasetError>;

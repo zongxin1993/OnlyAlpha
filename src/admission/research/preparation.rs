@@ -69,6 +69,8 @@ impl ResearchRequest {
             crate::research_dataset::charge_source_proof(&segment, &mut remaining)?;
             verified.push(segment);
         }
+        let rows = verified.iter().map(|segment| segment.bars().len()).sum();
+        minute_observations(window, rows)?;
         Ok(verified)
     }
 
@@ -341,6 +343,44 @@ impl AdmissionService {
             }
             Ok(result)
         }).await
+    }
+
+    pub(in crate::admission) async fn preflight_research(
+        &self,
+        subject: &AuthenticatedSubject,
+        request: &ResearchRequest,
+    ) -> Result<Value> {
+        let _memory = reserve_inputs()?;
+        let mut reader = AuthoritySession::connect(&self.settings).await?;
+        let published = reader
+            .control_snapshot(async |tx| {
+                load_confirmed_publication(
+                    tx.sql(),
+                    subject,
+                    &request.confirmation,
+                    &request.publication,
+                )
+                .await
+            })
+            .await?;
+        let (ready, expression) = FactorBuildService::from_env()?
+            .ready_with_expression(subject, &published, &request.parameters)
+            .await?;
+        let window = request.window(expression.minimum_observations().saturating_sub(1))?;
+        let verified = request.sources(&mut reader, window).await?;
+        let runtime = crate::runtime_generation::discover(&self.settings, None).await?;
+        if runtime["runtime_generation_fingerprint"] != request.generation()? {
+            return Err(Error::Conflict);
+        }
+        let parts = verified.len();
+        let input_rows = verified.iter().map(|s| s.bars().len()).sum::<usize>();
+        let observations = input_rows - window.warmup_rows;
+        Ok(
+            json!({"factor_revision_fingerprint":ready.revision_fingerprint(),"graph_fingerprint":expression.fingerprint(),
+            "warmup_rows":window.warmup_rows,"source_count":parts,"input_rows":input_rows,
+            "observation_rows":observations,"development_rows":observations/2,"out_of_sample_rows":observations-observations/2,
+            "forecast_bars":window.forecast_bars}),
+        )
     }
 
     pub(crate) async fn prepare_research(

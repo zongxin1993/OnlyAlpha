@@ -681,20 +681,24 @@ mod tests {
 
     #[test]
     fn official_three_day_price_signals_usdm() {
+        check_positive_signals_usdm(calculation::official_history::bind_price_signals);
+    }
+
+    #[test]
+    fn official_three_day_bar_signals_usdm() {
+        check_positive_signals_usdm(calculation::official_history::bind_bar_signals);
+    }
+
+    fn check_positive_signals_usdm(bind: fn(&mut Value)) {
         use calculation::official_history;
-        let (result, projected) = weighted_usdm(
-            "59900",
-            "59600",
-            official_history::bind_price_signals,
-            |events| {
-                official_history::check_weighted_orders(
-                    events,
-                    false,
-                    &[(6, 7, "BUY", "59900.00")],
-                    None,
-                );
-            },
-        );
+        let (result, projected) = weighted_usdm("59900", "59600", bind, |events| {
+            official_history::check_weighted_orders(
+                events,
+                false,
+                &[(6, 7, "BUY", "59900.00")],
+                None,
+            );
+        });
         // 首次完整信号后按 59900 × 0.002 成交，持有至期末，资金费与三次成交场景相同。
         let account = &result["economic_result"]["final_account"];
         assert_eq!(account["fees"], "0.05990000");

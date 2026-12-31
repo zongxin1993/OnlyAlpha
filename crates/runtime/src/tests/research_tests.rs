@@ -21,7 +21,11 @@ fn time_series_limits_each_sample_and_preserves_resampling_budget() {
     assert!(make(4320, 4096).is_err());
     assert!(make(8192, 2048).is_ok());
     assert!(make(8192, 2049).is_err());
-    assert!(make(8193, 400).is_err());
+    assert!(make(8193, 400).is_ok());
+    assert!(make(20_160, 800).is_ok());
+    assert!(make(32_768, 512).is_ok());
+    assert!(make(32_767, 513).is_err());
+    assert!(make(32_769, 400).is_err());
 }
 
 #[test]

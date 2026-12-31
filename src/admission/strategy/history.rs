@@ -253,11 +253,21 @@ pub(super) async fn observe_draft(
     request: &Value,
 ) -> Result<Value> {
     let (id, save) = draft_query(subject, request)?;
+    read_draft(settings, subject, id, &save).await
+}
+
+// 部署管道交付完整原件。产品策略作者只能取得经过裁剪的状态和参数。
+pub(super) async fn read_draft(
+    settings: &PostgresSettings,
+    subject: &AuthenticatedSubject,
+    id: &str,
+    save: &CommandId,
+) -> Result<Value> {
     AuthoritySession::connect(settings)
         .await?
         .control_snapshot(async |authority| {
             let tx = authority.sql();
-            let original = read_outcome(tx, subject, SAVE, &save)
+            let original = read_outcome(tx, subject, SAVE, save)
                 .await?
                 .ok_or(Error::Denied)?;
             if original["input"]["strategy_id"] != id {
@@ -265,6 +275,11 @@ pub(super) async fn observe_draft(
             }
             let (draft, digest) = saved_draft(subject, id, &original)?;
             weighted::reopen(tx, subject, &draft["callback"]).await?;
+            if subject.requires_source_check()
+                && !is_blend(text(&draft["callback"]["entry_point"])?)
+            {
+                crate::admission::strategy_view::load_record(authority, subject, &draft).await?;
+            }
             let state = authoring_state(tx, subject, id)
                 .await?
                 .ok_or(Error::MissingEvidence)?;

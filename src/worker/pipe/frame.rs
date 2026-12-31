@@ -3,7 +3,8 @@ use onlyalpha_json::{Value, encode_record, json, parse_record};
 use std::io::{self, Read, Write};
 
 pub(crate) const INPUT: usize = 1024 * 1024;
-pub(super) const OUTPUT: usize = 4 * 1024 * 1024;
+// 研究末帧含全窗特征、标签、统计及证明，父子两端共用此界限。
+pub(super) const OUTPUT: usize = 8 * 1024 * 1024;
 pub(super) const VERSION: &str = "ONLYALPHA_TIME_SERIES_PIPE_V1";
 
 pub(crate) fn encode(value: &Value, limit: usize) -> io::Result<Vec<u8>> {
