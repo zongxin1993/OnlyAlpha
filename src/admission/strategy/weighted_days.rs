@@ -211,6 +211,22 @@ fn official_three_day_cross_trail_spot() {
     check_condition_spot("cross_trail")
 }
 #[test]
+fn official_three_day_ema_risk_spot() {
+    check_compound_spot("ema_risk")
+}
+#[test]
+fn official_three_day_macd_protected_spot() {
+    check_compound_spot("macd_protected")
+}
+#[test]
+fn official_three_day_reentry_atr_spot() {
+    check_compound_spot("reentry_atr")
+}
+#[test]
+fn official_three_day_breakout_risk_spot() {
+    check_compound_spot("breakout_risk")
+}
+#[test]
 fn official_three_day_ema_trend_spot() {
     check_compound_spot("ema_trend")
 }

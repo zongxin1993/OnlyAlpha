@@ -1,0 +1,376 @@
+//! 模板只描述作者可编辑的初始选择，不携带发布身份或执行权限。
+use super::*;
+use onlyalpha_calculation::factor_expr::FactorExpr;
+
+const CATALOG: [(&str, &str); 12] = [
+    ("average", "双均线"),
+    ("threshold", "单因子阈值"),
+    ("dual", "独立开平"),
+    ("blend", "多因子权重组合"),
+    ("ema_trend", "EMA 趋势"),
+    ("macd_trend", "MACD 趋势"),
+    ("reentry", "布林带回归"),
+    ("breakout", "唐奇安突破"),
+    ("ema_risk", "EMA 趋势与 ATR 风险仓位"),
+    ("macd_protected", "MACD 趋势与保本移动止损"),
+    ("reentry_atr", "布林带回归与 ATR 止损"),
+    ("breakout_risk", "唐奇安突破与 ATR 移动止损"),
+];
+
+fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
+    let pair = match id {
+        "average" => (MOVING_AVERAGE_ENTRY, USDM_MEAN_ENTRY),
+        "threshold" => (SPOT_THRESHOLD_ENTRY, USDM_THRESHOLD_ENTRY),
+        "dual" => (SPOT_DUAL_ENTRY, USDM_DUAL_ENTRY),
+        "blend" => (SPOT_BLEND_ENTRY, USDM_BLEND_ENTRY),
+        _ => (SPOT_CONDITIONAL_ENTRY, USDM_CONDITIONAL_ENTRY),
+    };
+    let (entry, internal) = match market {
+        "BINANCE_SPOT" => (pair.0, "SPOT"),
+        "BINANCE_USDM" => (pair.1, "USDM"),
+        _ => return Err(Error::Invalid),
+    };
+    market_input(entry, internal, instrument).map_err(|_| Error::Invalid)?;
+    Ok(json!({"entry_point":entry,"market":market,"instrument_id":instrument}))
+}
+
+fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Value> {
+    let variant = id;
+    let id = match variant {
+        "ema_risk" => "ema_trend",
+        "macd_protected" => "macd_trend",
+        "reentry_atr" => "reentry",
+        "breakout_risk" => "breakout",
+        other => other,
+    };
+    let target = target(market, instrument, id)?;
+    let mut params = json!({"buy_offset_bps":{"integer":"35"},"sell_offset_bps":{"integer":"-35"}});
+    let key = if market == "BINANCE_SPOT" {
+        "target_quantity"
+    } else {
+        "quantity"
+    };
+    params[key] = if matches!(id, "ema_trend" | "breakout") {
+        json!({"equity_bps":"2000"})
+    } else {
+        json!({"notional":"200"})
+    };
+    let mut factors = json!({});
+    let mut add = |alias: &str, asset: &str, period: Option<u32>| {
+        factors[alias] = json!({"asset":asset,"period":period});
+    };
+    let term = |alias: &str, op: &str, right: Value| json!({"left":{"factor":alias},"op":op,"right":right});
+    let gt = |a: &str, b: &str| term(a, "GT", json!({"factor":b}));
+    match id {
+        "average" => {
+            add("fast", "ema", Some(5));
+            add("slow", "ema", Some(20));
+        }
+        "threshold" => {
+            add("signal", "roc", Some(10));
+            params["open_threshold"] = json!({"decimal":"0.2"});
+            params["close_threshold"] = json!({"decimal":"0"});
+        }
+        "dual" => {
+            add("entry_signal", "macd_gold_cross", None);
+            add("exit_signal", "macd_dead_cross", None);
+            for name in ["open_threshold", "close_threshold"] {
+                params[name] = json!({"decimal":"0.5"});
+            }
+            for name in ["entry_direction", "exit_direction"] {
+                params[name] = json!({"integer":"1"});
+            }
+        }
+        "blend" => {}
+        _ => {
+            add("price", "$close", None);
+            if id != "reentry" {
+                add("trend", "ema", Some(60));
+            }
+            let trend = gt("price", "trend");
+            let (entry, exit) = match id {
+                "ema_trend" => {
+                    add("fast", "ema", Some(5));
+                    add("slow", "ema", Some(20));
+                    let cross = term("fast", "CROSS_ABOVE", json!({"factor":"slow"}));
+                    (
+                        json!({"mode":"ALL","items":[cross,trend,{"mode":"ANY","items":[gt("price","slow"),gt("fast","trend")]}],"confirm_bars":2}),
+                        term("fast", "CROSS_BELOW", json!({"factor":"slow"})),
+                    )
+                }
+                "macd_trend" => {
+                    for alias in ["macd_gold_cross", "macd_dead_cross"] {
+                        add(alias, alias, None);
+                    }
+                    params["trailing_stop_bps"] = json!({"integer":"25"});
+                    let cross = |name: &str| term(name, "GT", json!({"decimal":"0.5"}));
+                    (
+                        json!({"mode":"ALL","items":[trend,cross("macd_gold_cross")]}),
+                        cross("macd_dead_cross"),
+                    )
+                }
+                "reentry" => {
+                    for alias in ["bbands_lower", "bbands_middle"] {
+                        add(alias, alias, None);
+                    }
+                    params["stop_loss_bps"] = json!({"integer":"120"});
+                    let cross = term("price", "CROSS_ABOVE", json!({"factor":"bbands_lower"}));
+                    (
+                        json!({"mode":"ALL","items":[cross],"rearm_after_close":true}),
+                        term("price", "GE", json!({"factor":"bbands_middle"})),
+                    )
+                }
+                "breakout" => {
+                    for alias in ["donchian_upper", "donchian_lower"] {
+                        add(alias, alias, None);
+                    }
+                    params["trailing_stop_bps"] = json!({"integer":"30"});
+                    let above = term("price", "GT", json!({"previous":"donchian_upper"}));
+                    (
+                        json!({"mode":"ALL","items":[trend,above],"on_change":true}),
+                        term("price", "LT", json!({"previous":"donchian_lower"})),
+                    )
+                }
+                _ => return Err(Error::Invalid),
+            };
+            params["conditions"] = json!({"entry":entry,"exit":{"mode":"ANY","items":[exit]}});
+        }
+    }
+    if variant != id {
+        let integer = |n: i64| json!({"integer":n.to_string()});
+        params
+            .as_object_mut()
+            .ok_or(Error::Corrupt)?
+            .remove("stop_loss_bps");
+        if variant == "macd_protected" {
+            params[key] = json!({"equity_bps":"2000"});
+            params["stop_loss_bps"] = integer(120);
+            params["breakeven_trigger_bps"] = integer(15);
+            params["breakeven_offset_bps"] = integer(3);
+            params["trailing_trigger_bps"] = integer(40);
+        } else {
+            add("atr", "atr", Some(14));
+            params["stop_atr_milli"] = integer(3000);
+            if variant == "reentry_atr" {
+                params[key] = json!({"decimal":"0.003"});
+            } else {
+                params[key] = json!({"risk_bps":"10"});
+                params["max_position_bps"] = integer(2000);
+            }
+            if variant == "breakout_risk" {
+                params
+                    .as_object_mut()
+                    .ok_or(Error::Corrupt)?
+                    .remove("trailing_stop_bps");
+                params["trailing_atr_milli"] = integer(2000);
+                params["trailing_trigger_bps"] = integer(15);
+            }
+        }
+    }
+    Ok(
+        json!({"template_id":variant,"title":title,"target":target,"strategy_parameters":params,
+        "factors":factors,"requires_saved_blend":id=="blend"}),
+    )
+}
+
+pub(crate) fn reference_source(asset: &str) -> Result<&'static str> {
+    use crate::factor_build::{PRICE_ASSETS, VOLUME_ASSETS, bbands, donchian, macd};
+    match asset {
+        "ema" => Ok(PRICE_ASSETS[0].1),
+        "roc" => Ok(PRICE_ASSETS[1].1),
+        "atr" => Ok(VOLUME_ASSETS[0].1),
+        _ => macd::MEMBERS
+            .into_iter()
+            .chain(bbands::MEMBERS)
+            .chain(donchian::MEMBERS)
+            .find(|(file, _)| file.strip_suffix(".json") == Some(asset))
+            .map(|(_, source)| source)
+            .ok_or(Error::Corrupt),
+    }
+}
+
+fn parameters(hint: &Value) -> Value {
+    hint["period"]
+        .as_u64()
+        .map_or_else(|| json!({}), |n| json!({"period":n}))
+}
+
+/// 发布名称可以由作者选择。使用已核准的原件按模板周期复建计算图，核对精度和滚动内核。
+pub(super) fn verify_hint(
+    hint: &Value,
+    name: &str,
+    actual: &FactorExpr,
+    effective: &str,
+) -> Result<()> {
+    let asset = text(&hint["asset"])?;
+    if asset == "$close" {
+        return minute::validate_close(actual, effective);
+    }
+    if name != asset {
+        return Err(Error::Conflict);
+    }
+    let expected = crate::admission::bind_frozen_asset(
+        &json!({"name":asset,"source":reference_source(asset)?,"parameters":parameters(hint)}),
+    )?;
+    let expr = expected.expr();
+    if expr.canonical() != actual.canonical()
+        || expr.instructions() != actual.instructions()
+        || expr.minimum_observations() != actual.minimum_observations()
+    {
+        return Err(Error::Conflict);
+    }
+    Ok(())
+}
+
+/// 从模板填入参数。调用方绑定本人原始命令，不能用模板名称查找最新发布。
+pub(crate) fn plan(body: &Value) -> Result<(Value, Value)> {
+    text(&body["template_id"])?;
+    let catalog = catalog(body)?;
+    let item = &catalog["items"][0];
+    let mut target = item["target"].clone();
+    target["market"] = json!(if target["market"] == "BINANCE_SPOT" {
+        "SPOT"
+    } else {
+        "USDM"
+    });
+    let mut factors = body["factors"].clone();
+    for (alias, hint) in item["factors"].as_object().ok_or(Error::Corrupt)? {
+        let source = factors.get_mut(alias).ok_or(Error::Invalid)?;
+        exact_fields(
+            source,
+            &[
+                "factor_confirmation_command_id",
+                "factor_publication_command_id",
+            ],
+        )?;
+        source["parameters"] = parameters(hint);
+    }
+    let plan = json!({"target":target,"strategy_parameters":item["strategy_parameters"],"factors":factors,"blend":body["blend"]});
+    validate_strategy_plan(&plan)?;
+    Ok((plan, item["factors"].clone()))
+}
+
+pub(crate) fn catalog(body: &Value) -> Result<Value> {
+    let market = text(&body["market"])?;
+    let instrument = text(&body["instrument_id"])?;
+    let mut items = Vec::new();
+    for (id, title) in CATALOG {
+        if body["template_id"].is_null() || body["template_id"] == id {
+            items.push(describe(market, instrument, id, title)?);
+        }
+    }
+    if items.is_empty() {
+        return Err(Error::Invalid);
+    }
+    Ok(json!({"items":items}))
+}
+
+#[cfg(test)]
+pub(crate) fn sample(spot: bool, id: &str) -> (Value, BTreeMap<String, StrategyParameter>) {
+    let (market, instrument) = if spot {
+        ("BINANCE_SPOT", "BTCUSDT.BINANCE")
+    } else {
+        ("BINANCE_USDM", crate::integration::USDM_INSTRUMENT)
+    };
+    let mut item = catalog(&json!({"market":market,"instrument_id":instrument,"template_id":id}))
+        .unwrap()["items"][0]
+        .take();
+    item["target"]["market"] = json!(if spot { "SPOT" } else { "USDM" });
+    // 仅回测夹具延长冷却，以便逐笔核对两轮入场和退出。
+    item["strategy_parameters"]["cooldown_bars"] = json!({"integer":"2160"});
+    let rules = strategy_requirements(&item["target"]).unwrap();
+    let params =
+        super::product::parse_trade_parameters(&item, &rules, text(&rules["entry_point"]).unwrap())
+            .unwrap();
+    (item["factors"].take(), params)
+}
+
+#[cfg(test)]
+#[test]
+fn template_compares_bound_instructions_and_period_not_just_name() {
+    use crate::factor_build::preview_parameters;
+    use crate::factor_confirmation::PublishedFactor;
+    for item in catalog(
+        &json!({"market":"BINANCE_SPOT","instrument_id":"BTCUSDT.BINANCE","template_id":null}),
+    )
+    .unwrap()["items"]
+        .as_array()
+        .unwrap()
+    {
+        for hint in item["factors"].as_object().unwrap().values() {
+            let asset = hint["asset"].as_str().unwrap();
+            if asset == "$close" {
+                continue;
+            }
+            let publication =
+                PublishedFactor::test_publication(asset, reference_source(asset).unwrap());
+            let preview =
+                preview_parameters(&publication, &parse_parameters(&parameters(hint)).unwrap())
+                    .unwrap();
+            verify_hint(hint, asset, &preview.expression, &preview.effective.payload).unwrap();
+            assert!(
+                verify_hint(hint, asset, &FactorExpr::compile("$close").unwrap(), "{}").is_err()
+            );
+        }
+    }
+    let hint = json!({"asset":"ema","period":5});
+    for (asset, period) in [("roc", 5), ("ema", 6)] {
+        let publication =
+            PublishedFactor::test_publication(asset, reference_source(asset).unwrap());
+        let preview = preview_parameters(
+            &publication,
+            &parse_parameters(&json!({"period":period})).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            verify_hint(
+                &hint,
+                "ema",
+                &preview.expression,
+                &preview.effective.payload
+            )
+            .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_materializes_only_explicit_complete_bindings_for_each_market() {
+    for (market, instrument) in [
+        ("BINANCE_SPOT", "BTCUSDT.BINANCE"),
+        ("BINANCE_USDM", crate::integration::USDM_INSTRUMENT),
+    ] {
+        let query = json!({"market":market,"instrument_id":instrument});
+        let list = catalog(&query).unwrap();
+        let items = list["items"].as_array().unwrap();
+        assert_eq!(items.len(), CATALOG.len());
+        for item in items {
+            let mut body = query.clone();
+            body["template_id"] = item["template_id"].clone();
+            body["factors"] = json!({});
+            body["blend"] = Value::Null;
+            assert!(plan(&body).is_err());
+            if item["requires_saved_blend"] == true {
+                body["blend"] =
+                    json!({"blend_id":"private.blend.trend","revision_fingerprint":"b".repeat(64)});
+            }
+            for key in item["factors"].as_object().unwrap().keys() {
+                body["factors"][key] = json!({"factor_confirmation_command_id":"58396456-f91c-4f27-93a8-fe19a36c659a","factor_publication_command_id":"27571d59-290f-41c1-ad0f-f9944b553e21"});
+            }
+            let (record, _) = plan(&body).unwrap();
+            assert_eq!(
+                record["target"]["entry_point"],
+                item["target"]["entry_point"]
+            );
+            if item["template_id"] == "average" {
+                assert_eq!(record["factors"]["fast"]["parameters"]["period"], 5);
+            }
+            body["factors"]["unrelated"] = json!({});
+            assert!(plan(&body).is_err());
+        }
+        let mut bad = query;
+        bad["template_id"] = json!("unavailable");
+        assert!(catalog(&bad).is_err());
+    }
+}

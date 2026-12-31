@@ -13,7 +13,7 @@ use onlyalpha_domain::{
 use onlyalpha_json::{Value, json, record_fields};
 use std::collections::BTreeSet;
 #[path = "attribution.rs"]
-mod attribution;
+pub(super) mod attribution;
 
 pub(super) fn decimal(value: &Value) -> Result<Decimal> {
     Ok(spot::decimal(value)?.as_big_decimal().normalized())
@@ -334,7 +334,7 @@ impl Cycles {
         }
         let active = self.active.as_ref().map(|position| {
             json!({
-                "opened_ns":position.opened.unix_nanos.to_string(),
+                "detail":null,"opened_ns":position.opened.unix_nanos.to_string(),
                 "quantity":position.remaining.normalized().to_plain_string(),
                 "fees":amount(&position.fees),
             })
@@ -631,7 +631,7 @@ mod tests {
         assert_eq!(first["net_pnl"], "4.60000000");
         assert_eq!(
             first["open_position"],
-            json!({"opened_ns":"9","quantity":"1","fees":"0.00000001"})
+            json!({"detail":null,"opened_ns":"9","quantity":"1","fees":"0.00000001"})
         );
         assert_eq!(
             analyze(

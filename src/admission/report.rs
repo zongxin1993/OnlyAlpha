@@ -201,7 +201,8 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         name @ ("ALL" | "OPEN" | "CLOSE" | "UNFILLED" | "FILLED" | "NO_ORDER"
                         | "CANCELLED" | "EXPIRED" | "REJECTED" | "PENDING_TIMEOUT"
                         | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS"
-                        | "TRAILING_STOP" | "COOLDOWN" | "MAX_HOLDING" | "SIGNAL_EXIT") => name,
+                        | "TRAILING_STOP" | "BREAKEVEN_STOP" | "COOLDOWN"
+                        | "MAX_HOLDING" | "SIGNAL_EXIT") => name,
                         _ => return Err(Error::Invalid),
                     },
                 ),
@@ -598,6 +599,7 @@ fn compare(left: Detail, right: Detail) -> Result<Value> {
         json!({"left":a,"right":b,"same_inputs":same,"input_differences":inputs,
         "configuration_changes":super::strategy::configuration_changes(&a["strategy_parameters"],&b["strategy_parameters"]),
         "same_strategy_revision":revision,"changed_strategy_parameters":changed(parameters(a)?,parameters(b)?),
+        "left_risk":left.trace.as_ref().map(|t|&t.risk),"right_risk":right.trace.as_ref().map(|t|&t.risk),
         "changed_factor_bindings":changed(bindings(a)?,bindings(b)?),"differences":deltas,"first_divergence":divergence}),
     )
 }
@@ -734,6 +736,7 @@ mod tests {
             "TAKE_PROFIT",
             "STOP_LOSS",
             "TRAILING_STOP",
+            "BREAKEVEN_STOP",
             "COOLDOWN",
             "SIGNAL_EXIT",
         ] {

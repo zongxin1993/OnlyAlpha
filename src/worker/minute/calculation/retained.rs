@@ -326,6 +326,16 @@ fn blend_direction(run: &Run<'_>, row: &Value, number: usize) -> Result<(bool, b
 }
 
 // 订单复核只使用已逐项比对的账户快照和原始冻结规则，不从意图回填数量。
+fn opening_atr(
+    row: &Value,
+    policy: onlyalpha_strategy::management::Management,
+) -> Result<Option<OnlyDecimal>> {
+    if policy.uses_atr() && !row["factors"]["atr"].is_null() {
+        Ok(Some(decimal(&row["factors"], "atr")?))
+    } else {
+        Ok(None)
+    }
+}
 fn expected_quantity(run: &Run<'_>, row: &Value) -> Result<OnlyDecimal> {
     if let Some(position) = array(&row["account"], "positions")?.first() {
         return decimal(position, "quantity");
@@ -334,11 +344,16 @@ fn expected_quantity(run: &Run<'_>, row: &Value) -> Result<OnlyDecimal> {
         return decimal(run.model, "quantity");
     }
     let size = super::order_size(run.model)?;
-    checked(size.opening_size(
+    let policy = checked(onlyalpha_strategy::management::Management::validate_plan(
+        run.definition.params(),
+    ))?;
+    checked(size.managed_size(
         &decimal(&row["account"], "total_equity")?,
         &expected_limit(run, row, true)?,
         &decimal(&run.model["policy"], "quantity_step")?,
         run.instrument.specification().contract_multiplier().value(),
+        policy,
+        opening_atr(row, policy)?.as_ref(),
     ))
 }
 fn mean_target(
@@ -407,16 +422,9 @@ fn check_observations(
         };
     let mut snapshot = snapshots.next().ok_or_else(invalid)??;
     let mut book = CallbackBook::default();
-    let policy = &run.model["management"];
-    let management = onlyalpha_strategy::management::Management {
-        cooldown_bars: policy["cooldown_bars"].as_i64(),
-        trailing_stop_bps: policy["trailing_stop_bps"].as_i64(),
-        max_pending_bars: policy["max_pending_bars"].as_i64(),
-        cancel_on_reverse: policy["cancel_on_reverse"] == 1,
-        max_holding_bars: policy["max_holding_bars"].as_i64(),
-        take_profit_bps: policy["take_profit_bps"].as_i64(),
-        stop_loss_bps: policy["stop_loss_bps"].as_i64(),
-    };
+    let management = checked(onlyalpha_strategy::management::Management::validate_plan(
+        run.definition.params(),
+    ))?;
     let (mut prefix, mut point) = (0, 0);
     let instrument = text(&run.model["policy"], "instrument_id")?;
     let spot = run.policy.is_some();
@@ -433,6 +441,7 @@ fn check_observations(
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
+    let mut entry_atr = None;
     let mut peak: Option<OnlyDecimal> = None;
     let mut cooldown = 0;
     let mut previous = None;
@@ -527,7 +536,10 @@ fn check_observations(
                 use onlyalpha_strategy::callback::{
                     MissingFactor, StrategyFactor, StrategyFactors,
                 };
-                checked(exact_fields(&row["factors"], &plan.aliases()))?;
+                checked(exact_fields(
+                    &row["factors"],
+                    &checked(plan.required_aliases(management.uses_atr()))?,
+                ))?;
                 let mut map = std::collections::BTreeMap::new();
                 for (i, f) in run.factors.iter().enumerate() {
                     let v = factor_value(run, &row["factors"], i, index + 1)?;
@@ -626,7 +638,7 @@ fn check_observations(
         };
         if let Some(fill) = book.long {
             let visible = bar.bar().close().value();
-            if management.trailing_stop_bps.is_some() && peak.as_ref().is_none_or(|p| visible > p) {
+            if management.needs_peak() && peak.as_ref().is_none_or(|p| visible > p) {
                 peak = Some(visible.clone());
             }
             let held = index - *book.held_since.get_or_insert(index);
@@ -635,6 +647,7 @@ fn check_observations(
                     checked(i64::try_from(held))?,
                     Some((&decimal(&fill["price"], "value")?, visible)),
                     peak.as_ref(),
+                    entry_atr.as_ref(),
                 ))?
             {
                 reason = exit;
@@ -684,6 +697,18 @@ fn check_observations(
                 reason = cause;
                 target = None;
                 blocked = false;
+            }
+        }
+        if open && management.uses_atr() {
+            let atr = opening_atr(row, management)?;
+            if let Some(why) =
+                checked(management.entry_block(&expected_limit(run, row, true)?, atr.as_ref()))?
+            {
+                reason = why;
+                open = false;
+                target = None;
+            } else {
+                entry_atr = atr;
             }
         }
         if open && !mean {

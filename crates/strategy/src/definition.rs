@@ -63,11 +63,21 @@ impl StrategyDefinition {
                 "invalid factor or parameter binding",
             ));
         }
+        let uses_atr =
+            params.contains_key("stop_atr_milli") || params.contains_key("trailing_atr_milli");
+        if uses_atr
+            || params.contains_key("max_position_bps")
+            || params
+                .values()
+                .any(|p| matches!(p, StrategyParameter::RiskBps(_)))
+        {
+            crate::management::Management::validate_plan(&params)?;
+        }
         for (name, parameter) in &mut params {
             if let StrategyParameter::Conditions(rules) = parameter
                 && (name != "conditions"
                     || rules
-                        .aliases()
+                        .required_aliases(uses_atr)?
                         .into_iter()
                         .ne(factors.keys().map(String::as_str)))
             {
@@ -139,6 +149,7 @@ impl StrategyDefinition {
             .map(|(name, value)| {
                 let value = match value {
                     StrategyParameter::Conditions(rules) => rules.to_record(),
+                    StrategyParameter::RiskBps(bps) => json!({"risk_bps":bps}),
                     StrategyParameter::EquityBps(bps) => json!({"equity_bps":bps}),
                     StrategyParameter::Notional(n) => {
                         json!({"notional":canonical_decimal(n).expect("validated parameter")})
@@ -202,6 +213,8 @@ impl StrategyDefinition {
                     )?)
                 } else if let Some(n) = value["notional"].as_str() {
                     StrategyParameter::Notional(n.parse().map_err(|_| invalid())?)
+                } else if let Some(n) = value["risk_bps"].as_i64() {
+                    StrategyParameter::RiskBps(n)
                 } else if let Some(n) = value["equity_bps"].as_i64() {
                     StrategyParameter::EquityBps(n)
                 } else if let Some(value) = value["integer"].as_i64() {

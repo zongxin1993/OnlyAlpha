@@ -319,6 +319,21 @@ record!(InspectStrategy {
     strategy_id: String,
     strategy_revision_fingerprint: String,
 });
+record!(StrategyTemplatesQuery {market:Market,instrument_id:String,template_id:Option<String>});
+record!(TemplateFactor {asset:String, period:Option<u32>});
+record!(StrategyTemplate {
+    template_id:String,title:String,target:StrategyTarget,strategy_parameters:BTreeMap<String,TradeParameter>,
+    factors:BTreeMap<String,TemplateFactor>,requires_saved_blend:bool
+});
+record!(StrategyTemplates {items:Vec<StrategyTemplate>});
+record!(TemplateBinding {
+    factor_confirmation_command_id: String,
+    factor_publication_command_id: String
+});
+record!(StrategyFromTemplate {
+    market:Market,instrument_id:String,template_id:String,factors:BTreeMap<String,TemplateBinding>,
+    blend:Option<InspectResearchBlend>
+});
 record!(StrategyTarget {
     entry_point: String,
     market: Market,
@@ -381,7 +396,7 @@ record!(StrategyRevisionPair {
 });
 record!(RuleChange {path:String,left:Option<String>,right:Option<String>});
 record!(ConfigurationChanges {
-    conditions:Vec<RuleChange>,size_changed:bool,left_size:Option<TradeParameter>,right_size:Option<TradeParameter>,
+    conditions:Vec<RuleChange>,management:Vec<RuleChange>,size_changed:bool,left_size:Option<TradeParameter>,right_size:Option<TradeParameter>,
 });
 record!(StrategyRevisionDiff { configuration_changes:ConfigurationChanges,target_changed:bool, blend_changed:bool, changed_parameters:Vec<String>,changed_factors:Vec<String>,left:StrategyPlan,right:StrategyPlan });
 record!(StrategyDraftLookup {
@@ -554,6 +569,9 @@ pub(super) enum TradeParameter {
     },
     EquityBps {
         equity_bps: String,
+    },
+    RiskBps {
+        risk_bps: String,
     },
     Conditions {
         entry: ConditionGroup,
@@ -1179,6 +1197,8 @@ record!(PositionManagement{
     equity:String,close:String,position_quantity:String,average_cost:Option<String>,held_bars:Option<u64>,
     peak_close:Option<String>,stop_loss:Option<String>,take_profit:Option<String>,trailing_stop:Option<String>,
     cooldown_remaining:String,target_notional:Option<String>,
+    entry_atr:Option<String>,breakeven_stop:Option<String>,effective_stop:Option<String>,risk_budget:Option<String>,
+    max_position_bps:Option<String>,planned_stop:Option<String>,planned_risk:Option<String>,
 });
 record!(BacktestSignalRow {
     management:Option<PositionManagement>,
@@ -1219,6 +1239,7 @@ pub(super) enum SignalFilter {
     TakeProfit,
     StopLoss,
     TrailingStop,
+    BreakevenStop,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1283,12 +1304,22 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
+    sizing_ns:Option<String>,protection_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,
     signal_ns:Option<String>,order_ns:Option<String>,terminal_ns:Option<String>,trade_ns:Option<String>,position_ns:Option<String>,fee_ns:Option<String>,nav_ns:Option<String>,
 });
+record!(RiskOutcomes{
+    closed_count:String,loss_count:String,risk_count:String,pnl_after_funding:String,average_r:Option<String>,worst_loss:String,excess_loss:Option<String>,
+});
+record!(ExitRisk {
+    reason: String,
+    outcomes: RiskOutcomes
+});
+record!(StrategyRisk{overall:RiskOutcomes,max_consecutive_losses:String,by_exit:Vec<ExitRisk>});
 record!(BacktestComparison {
+    left_risk:Option<StrategyRisk>,right_risk:Option<StrategyRisk>,
     configuration_changes:ConfigurationChanges,
     /// 同输入时按原始事件时间分别给出首个差异。各项相同则该项为空。
     first_divergence:Option<BacktestDivergence>,
@@ -1334,7 +1365,14 @@ record!(BacktestHistory {
     next_cursor: Option<String>,
 });
 report_page_query!(BacktestAnalysisQuery);
+record!(RoundRisk{
+    entry_atr:Option<String>,risk_budget:Option<String>,planned_stop:Option<String>,planned_risk:Option<String>,
+    initial_stop:Option<String>,effective_stop:Option<String>,breakeven_stop:Option<String>,trailing_stop:Option<String>,
+    breakeven_activated_ns:Option<String>,trailing_activated_ns:Option<String>,risk_multiple:Option<String>,excess_loss:Option<String>,
+});
+record!(OpenRoundDetail{entry:TradeLeg,average_cost:String,last_close:Option<String>,floating_pnl:Option<String>,held_bars:Option<u64>,risk:RoundRisk});
 record!(BacktestOpenPosition {
+    detail:Option<OpenRoundDetail>,
     opened_ns: String,
     quantity: String,
     fees: String,
@@ -1346,6 +1384,7 @@ record!(TradeLeg {
     amount: String
 });
 record!(CycleAttribution{
+    risk:RoundRisk,
     entry:TradeLeg,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
     funding:Option<String>,pnl_after_funding:String,return_rate:String,
 });
@@ -1640,6 +1679,24 @@ impl Input for Factor {
 fn strategy_identity(id: &str, command: &str) -> Result<(), Fault> {
     crate::admission::strategy_id(&json!(id)).map_err(|_| Fault::INVALID)?;
     validate_id(command)
+}
+impl Input for StrategyTemplatesQuery {
+    fn record(self) -> Result<Value, Fault> {
+        let body = json!(self);
+        crate::admission::templates::catalog(&body).map_err(|_| Fault::INVALID)?;
+        Ok(body)
+    }
+}
+impl Input for StrategyFromTemplate {
+    fn record(self) -> Result<Value, Fault> {
+        for binding in self.factors.values() {
+            validate_id(&binding.factor_confirmation_command_id)?;
+            validate_id(&binding.factor_publication_command_id)?;
+        }
+        let body = json!(self);
+        crate::admission::templates::plan(&body).map_err(|_| Fault::INVALID)?;
+        Ok(body)
+    }
 }
 impl Input for StrategyTarget {
     fn record(self) -> Result<Value, Fault> {

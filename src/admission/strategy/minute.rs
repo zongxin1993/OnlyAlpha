@@ -163,7 +163,7 @@ pub(super) fn trade_fields(
 ) -> bool {
     let managed = onlyalpha_strategy::management::Management::count(params);
     (count != 1 || managed == 0)
-        && onlyalpha_strategy::management::Management::parse(params).is_ok()
+        && onlyalpha_strategy::management::Management::validate_plan(params).is_ok()
         && params.len() == count + managed
         && params
             .get(quantity)
@@ -171,6 +171,30 @@ pub(super) fn trade_fields(
         && (count == 1 || onlyalpha_strategy::limits::CloseOffsets::from_params(params).is_ok())
 }
 
+/// ATR(1) 与真实波幅拥有同一计算图，重建时还要查原冻结资产名。
+pub(crate) fn frozen_atr(records: &Value, factors: &[FrozenFactor]) -> bool {
+    records["atr"]["asset"]["name"] == "atr"
+        && factors.iter().any(|f| {
+            f.expression.name() == "atr" && crate::factor_build::is_atr(f.expression.expr())
+        })
+}
+
+#[cfg(test)]
+#[test]
+fn frozen_atr_requires_the_published_asset_even_for_period_one() {
+    use crate::factor_build::{BAR_ASSETS, VOLUME_ASSETS};
+    for ((name, source), parameters, valid) in [
+        (VOLUME_ASSETS[0], json!({"period":1}), true),
+        (BAR_ASSETS[1], json!({}), false),
+    ] {
+        let asset = json!({"name":name,"source":source,"parameters":parameters});
+        let bound = crate::admission::bind_frozen_asset(&asset).unwrap();
+        let records = json!({"atr":{"revision":"a".repeat(64),"asset":asset,"expression":bound.expr().canonical()}});
+        let f = frozen_factor("atr", &records["atr"]).unwrap();
+        assert!(crate::factor_build::is_atr(f.expression.expr()));
+        assert_eq!(frozen_atr(&records, &[f]), valid);
+    }
+}
 /// 准备与执行共用装载路径。实际映像由装载方核验，不能由策略定义指定。
 pub(crate) fn minute_callback(
     entry: &str,
@@ -226,7 +250,15 @@ pub(crate) fn minute_callback(
     {
         return Err(Error::Conflict);
     }
-    let factors = minute_factors(entry, factors, replay.len())?;
+    let records = factors;
+    let factors = minute_factors(entry, records, replay.len())?;
+    if onlyalpha_strategy::management::Management::validate_plan(parsed.params())
+        .map_err(|_| Error::Invalid)?
+        .uses_atr()
+        && !frozen_atr(records, &factors)
+    {
+        return Err(Error::Conflict);
+    }
     let strategy = registry_for_executable(image)?
         .load(entry, parsed)
         .map_err(|_| Error::Conflict)?;

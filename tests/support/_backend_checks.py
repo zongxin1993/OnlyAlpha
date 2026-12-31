@@ -3494,6 +3494,14 @@ THREE_DAY_BACKTESTS = frozenset({
     "runtime_generation::minute::probe::tests::official_three_day_band_return_usdm",
     "admission::strategy::minute::tests::official_three_day_channel_spot",
     "runtime_generation::minute::probe::tests::official_three_day_channel_usdm",
+    "admission::strategy::minute::tests::official_three_day_ema_risk_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_ema_risk_usdm",
+    "admission::strategy::minute::tests::official_three_day_macd_protected_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_macd_protected_usdm",
+    "admission::strategy::minute::tests::official_three_day_reentry_atr_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_reentry_atr_usdm",
+    "admission::strategy::minute::tests::official_three_day_breakout_risk_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_breakout_risk_usdm",
     "admission::strategy::minute::tests::official_three_day_ema_trend_spot",
     "runtime_generation::minute::probe::tests::official_three_day_ema_trend_usdm",
     "admission::strategy::minute::tests::official_three_day_macd_trend_spot",
@@ -3558,11 +3566,12 @@ def run_usdm_history(directory, window):
 
 
 def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_history=None, unit_suite=None):
+    three_day = unit_suite in ("three-day", "three-day-odd", "three-day-even")
     if unit_suite is not None:
-        if (unit_suite not in ("ordinary", "three-day") or functional or target is not None
+        if ((not three_day and unit_suite != "ordinary") or functional or target is not None
                 or case is not None or lib_cases is not None or usdm_history is not None):
             raise ValueError("Backend 单测分组只能单独选择")
-        if unit_suite == "three-day":
+        if three_day:
             target = "lib"
     targets = BACKEND_TESTS if functional else BACKEND_UNITS
     if target is not None and target not in targets and not (functional and target == "api"):
@@ -3601,15 +3610,20 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
             passed += len(LOCAL_PREFLIGHT_CASES)
             continue
         with backend_output():
-            optimized = ((name == "lib" and (case in THREE_DAY_BACKTESTS or unit_suite == "three-day"))
+            optimized = ((name == "lib" and (case in THREE_DAY_BACKTESTS or three_day))
                          or (usdm_history is not None and not usdm_history[1].startswith("debug-")))
             host = HostTarget(name, required.get(name), local=True, usdm_history=optimized)
             selected = local_backend_selection(name, host.found, case)
             if name == "lib" and unit_suite is not None:
-                # 两组使用同一份登记。未登记的新增用例归普通组，已登记的缺项直接拒绝。
+                # 先核对完整清单，再按稳定顺序交错分组，避免将耗时较长的永续全部放在同一组。
                 if not THREE_DAY_BACKTESTS or not THREE_DAY_BACKTESTS < selected:
                     raise ValueError("Backend 单测分组缺少三日回测或普通用例")
-                selected = THREE_DAY_BACKTESTS if unit_suite == "three-day" else selected - THREE_DAY_BACKTESTS
+                selected = THREE_DAY_BACKTESTS if three_day else selected - THREE_DAY_BACKTESTS
+                if unit_suite in ("three-day-odd", "three-day-even"):
+                    start = 0 if unit_suite == "three-day-odd" else 1
+                    selected = frozenset(sorted(selected)[start::2])
+                    if not selected:
+                        raise ValueError("三日回测分组为空")
             if lib_cases is not None:
                 if not lib_cases <= selected:
                     raise ValueError("Backend 缺少登记的库单测")

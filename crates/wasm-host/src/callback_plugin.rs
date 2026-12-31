@@ -573,6 +573,7 @@ fn encode_parameters(params: &BTreeMap<String, StrategyParameter>) -> Result<Val
         let (case, payload) = match value {
             StrategyParameter::Conditions(_)
             | StrategyParameter::Notional(_)
+            | StrategyParameter::RiskBps(_)
             | StrategyParameter::EquityBps(_) => {
                 return Err(Error::InvalidHostInput(
                     "conditions require a native callback".into(),

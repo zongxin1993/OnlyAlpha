@@ -101,6 +101,9 @@ impl LongAction {
     ) -> StrategyResult<InstrumentDecision> {
         match self {
             LongAction::Open => {
+                if let Some(reason) = ctx.opening_block()? {
+                    return InstrumentDecision::hold(reason);
+                }
                 let q = ctx.opening_quantity("target_quantity")?;
                 if let Some(reason) = crate::sizing::opening_hold_reason(&q) {
                     return InstrumentDecision::hold(reason);
@@ -118,6 +121,11 @@ impl LongAction {
         ctx: &InstrumentContext<'_>,
         [open, close, hold]: [&str; 3],
     ) -> StrategyResult<InstrumentDecision> {
+        if matches!(self, LongAction::Open)
+            && let Some(reason) = ctx.opening_block()?
+        {
+            return InstrumentDecision::hold(reason);
+        }
         let (side, effect, constraint, quantity, price, reason) = match self {
             LongAction::Open => (
                 OnlyOrderSide::Buy,

@@ -184,6 +184,7 @@ impl Totals {
             "REVERSE_ENTRY" => row["lifecycle"]["terminal_reason"] == "reverse-entry",
             "TAKE_PROFIT" => row["reason"] == "take-profit",
             "STOP_LOSS" => row["reason"] == "stop-loss",
+            "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
             "COOLDOWN" => row["reason"] == "cooldown",
             "MAX_HOLDING" => row["reason"] == "max-holding",
@@ -193,7 +194,13 @@ impl Totals {
                         && row["unfilled_reason"] == "SPOT_LIMIT_RULES"))
                     && !matches!(
                         row["reason"].as_str(),
-                        Some("take-profit" | "stop-loss" | "trailing-stop" | "max-holding")
+                        Some(
+                            "take-profit"
+                                | "stop-loss"
+                                | "breakeven-stop"
+                                | "trailing-stop"
+                                | "max-holding"
+                        )
                     )
             }
             _ => return Err(Error::Integrity),
@@ -419,6 +426,7 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
+    entry_atr: Option<OnlyDecimal>,
     peak: Option<OnlyDecimal>,
     held: Option<u64>,
     remaining: i64,
@@ -437,6 +445,7 @@ impl HoldingTrace {
         let (quantity, cost) = match positions {
             [] => {
                 if self.held.take().is_some() {
+                    self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
                 }
                 self.peak = None;
@@ -458,27 +467,73 @@ impl HoldingTrace {
             }
             _ => return Err(Error::Integrity),
         };
-        let level = |base: Option<&OnlyDecimal>, change: Option<i64>| -> Option<String> {
-            base.zip(change).map(|(v, bps)| {
-                (v.as_big_decimal()
-                    * bigdecimal::BigDecimal::new((10000_i128 + i128::from(bps)).into(), 4))
-                .normalized()
-                .to_plain_string()
-            })
-        };
+        let show = |n: &OnlyDecimal| n.as_big_decimal().normalized().to_plain_string();
         let size = definition
             .params()
             .get(if spot { "target_quantity" } else { "quantity" })
             .ok_or(Error::MissingEvidence)?;
         let intent = &row["intent"];
-        let budget = if intent["side"] == "BUY"
-            || matches!(
+        let buy = intent["side"] == "BUY";
+        if buy && rules.uses_atr() {
+            self.entry_atr = Some(decimal(&row["factors"]["atr"])?);
+        }
+        let levels = cost
+            .as_ref()
+            .map(|v| rules.protection(v, self.peak.as_ref(), self.entry_atr.as_ref()))
+            .transpose()
+            .map_err(|_| Error::Integrity)?
+            .unwrap_or_default();
+        let sizing =
+            buy || matches!(
                 row["decision"]["reason"].as_str(),
-                Some("size-below-step" | "size-out-of-range")
-            )
-            || (row["decision"]["blocked"] == "SPOT_LIMIT_RULES" && positions.is_empty())
-        {
-            match size.budget(&equity).map_err(|_| Error::Integrity)? {
+                Some(
+                    "size-below-step"
+                        | "size-out-of-range"
+                        | "atr-not-ready"
+                        | "invalid-stop-distance"
+                )
+            ) || (row["decision"]["blocked"] == "SPOT_LIMIT_RULES" && positions.is_empty());
+        let risk_budget = if sizing {
+            size.risk_budget(&equity).map_err(|_| Error::Integrity)?
+        } else {
+            None
+        };
+        let risk_cap = risk_budget
+            .as_ref()
+            .map(|_| rules.max_position_bps.unwrap_or(10000).to_string());
+        let (planned_stop, planned_risk) = if buy {
+            let price = decimal(&intent["price"])?;
+            let distance = rules
+                .distance(&price, self.entry_atr.as_ref())
+                .map_err(|_| Error::Integrity)?;
+            if let Some(gap) = distance {
+                // 分钟投影仅接受合约乘数 1，入场计划不含费用和资金费。
+                let q = decimal(&intent["quantity"])?;
+                (
+                    Some(
+                        (price.as_big_decimal() - gap.as_big_decimal())
+                            .normalized()
+                            .to_plain_string(),
+                    ),
+                    Some(
+                        (q.as_big_decimal() * gap.as_big_decimal())
+                            .normalized()
+                            .to_plain_string(),
+                    ),
+                )
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+        let budget = if sizing {
+            let requested = if risk_budget.is_some() {
+                None
+            } else {
+                size.budget(&equity).map_err(|_| Error::Integrity)?
+            };
+            match requested {
                 Some(n) => Some(n.as_big_decimal().normalized().to_plain_string()),
                 None if intent["side"] == "BUY" => Some(
                     (decimal(&intent["quantity"])?.as_big_decimal()
@@ -494,9 +549,10 @@ impl HoldingTrace {
         Ok(
             json!({"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
-        "stop_loss":level(cost.as_ref(),rules.stop_loss_bps.map(|b|-b)),
-        "take_profit":level(cost.as_ref(),rules.take_profit_bps),
-        "trailing_stop":level(self.peak.as_ref(),rules.trailing_stop_bps.map(|b|-b)),
+        "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
+        "trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
+        "effective_stop":levels.effective_stop().map(show),"entry_atr":self.entry_atr.as_ref().filter(|_|buy||cost.is_some()||row["open_orders"][0]["side"]=="BUY").map(show),
+        "risk_budget":risk_budget.as_ref().map(show),"max_position_bps":risk_cap,"planned_stop":planned_stop,"planned_risk":planned_risk,
         "cooldown_remaining":self.remaining.to_string(),"target_notional":budget}),
         )
     }
@@ -608,6 +664,8 @@ fn minute(
                     {
                         json!("INPUT_NOT_READY")
                     }
+                    Some("atr-not-ready") => json!("ATR_NOT_READY"),
+                    Some("invalid-stop-distance") => json!("INVALID_STOP_DISTANCE"),
                     Some("size-below-step") => json!("SIZE_BELOW_STEP"),
                     Some("size-out-of-range") => json!("SIZE_OUT_OF_RANGE"),
                     Some("condition-hold") if !holding && evidence["waiting_for_reset"] == true => {

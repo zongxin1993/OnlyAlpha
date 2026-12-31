@@ -473,6 +473,17 @@ impl Conditions {
             .into_iter()
             .collect()
     }
+    /// 使用 ATR 保护时固定绑定 atr，包含该别名的条件复用同一个值。
+    pub fn required_aliases(&self, uses_atr: bool) -> StrategyResult<Vec<&str>> {
+        let mut aliases = self.aliases();
+        if uses_atr && let Err(index) = aliases.binary_search(&"atr") {
+            aliases.insert(index, "atr");
+        }
+        if aliases.len() > 8 {
+            return Err(INVALID);
+        }
+        Ok(aliases)
+    }
     /// 仅需读取该别名前值的条件才增加一根预热。
     pub fn previous_for(&self, alias: &str) -> bool {
         self.items().any(|c| {
@@ -515,6 +526,9 @@ pub fn plan(params: &BTreeMap<String, StrategyParameter>) -> StrategyResult<&Con
         Some(StrategyParameter::Conditions(c)) => Ok(c),
         _ => Err(INVALID),
     }
+}
+pub fn declared_aliases(params: &BTreeMap<String, StrategyParameter>) -> StrategyResult<Vec<&str>> {
+    plan(params)?.required_aliases(crate::management::Management::validate_plan(params)?.uses_atr())
 }
 pub fn action(ctx: &InstrumentContext<'_>) -> StrategyResult<LongAction> {
     let (enter, exit) = ctx

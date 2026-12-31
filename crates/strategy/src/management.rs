@@ -9,12 +9,18 @@ use crate::{
 use onlyalpha_domain::{
     enums::{OnlyOrderSide, OnlyOrderStatus},
     identifiers::OnlyOrderRequestId,
-    numeric::{OnlyDecimal, only_multiply},
+    numeric::{OnlyDecimal, only_add, only_multiply, only_subtract},
     trading::OnlyPositionSide,
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 7] = [
+pub const PARAMETERS: [&str; 13] = [
+    "stop_atr_milli",
+    "trailing_atr_milli",
+    "breakeven_trigger_bps",
+    "breakeven_offset_bps",
+    "trailing_trigger_bps",
+    "max_position_bps",
     "cooldown_bars",
     "trailing_stop_bps",
     "max_pending_bars",
@@ -26,6 +32,12 @@ pub const PARAMETERS: [&str; 7] = [
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub stop_atr_milli: Option<i64>,
+    pub trailing_atr_milli: Option<i64>,
+    pub breakeven_trigger_bps: Option<i64>,
+    pub breakeven_offset_bps: Option<i64>,
+    pub trailing_trigger_bps: Option<i64>,
+    pub max_position_bps: Option<i64>,
     pub cooldown_bars: Option<i64>,
     pub trailing_stop_bps: Option<i64>,
     pub max_pending_bars: Option<i64>,
@@ -53,6 +65,8 @@ impl Management {
             Some(StrategyParameter::Integer(value))
                 if match name {
                     "cancel_on_reverse" => matches!(value, 0 | 1),
+                    "breakeven_offset_bps" => *value >= 0,
+                    "max_position_bps" => (1..=10000).contains(value),
                     "stop_loss_bps" | "trailing_stop_bps" => (1..10000).contains(value),
                     _ => *value > 0,
                 } =>
@@ -63,7 +77,13 @@ impl Management {
                 "invalid order management parameter",
             )),
         };
-        Ok(Self {
+        let policy = Self {
+            stop_atr_milli: read("stop_atr_milli")?,
+            trailing_atr_milli: read("trailing_atr_milli")?,
+            breakeven_trigger_bps: read("breakeven_trigger_bps")?,
+            breakeven_offset_bps: read("breakeven_offset_bps")?,
+            trailing_trigger_bps: read("trailing_trigger_bps")?,
+            max_position_bps: read("max_position_bps")?,
             cooldown_bars: read("cooldown_bars")?,
             trailing_stop_bps: read("trailing_stop_bps")?,
             max_pending_bars: read("max_pending_bars")?,
@@ -71,7 +91,53 @@ impl Management {
             take_profit_bps: read("take_profit_bps")?,
             stop_loss_bps: read("stop_loss_bps")?,
             max_holding_bars: read("max_holding_bars")?,
-        })
+        };
+        if (policy.stop_loss_bps.is_some() && policy.stop_atr_milli.is_some())
+            || (policy.trailing_stop_bps.is_some() && policy.trailing_atr_milli.is_some())
+            || (policy.trailing_trigger_bps.is_some() && !policy.trails())
+            || policy.breakeven_offset_bps.is_some_and(|v| {
+                policy
+                    .breakeven_trigger_bps
+                    .is_none_or(|trigger| v >= trigger)
+            })
+        {
+            return Err(StrategyError::InvalidDefinition(
+                "conflicting or incomplete stop parameters",
+            ));
+        }
+        Ok(policy)
+    }
+    pub fn validate_plan(params: &BTreeMap<String, StrategyParameter>) -> StrategyResult<Self> {
+        let policy = Self::parse(params)?;
+        let risk = params
+            .values()
+            .any(|p| matches!(p, StrategyParameter::RiskBps(_)));
+        if (policy.uses_atr()
+            && !matches!(
+                params.get("conditions"),
+                Some(StrategyParameter::Conditions(_))
+            ))
+            || (risk && policy.stop_loss_bps.is_none() && policy.stop_atr_milli.is_none())
+            || (!risk && policy.max_position_bps.is_some())
+        {
+            return Err(StrategyError::InvalidDefinition(
+                "missing or incompatible risk inputs",
+            ));
+        }
+        Ok(policy)
+    }
+    pub fn entry_block(
+        self,
+        price: &OnlyDecimal,
+        atr: Option<&OnlyDecimal>,
+    ) -> StrategyResult<Option<&'static str>> {
+        if self.uses_atr() && atr.is_none_or(|n| n.is_negative() || n.is_zero()) {
+            return Ok(Some("atr-not-ready"));
+        }
+        if self.stop_atr_milli.is_some() && self.distance(price, atr)?.is_none_or(|d| d >= *price) {
+            return Ok(Some("invalid-stop-distance"));
+        }
+        Ok(None)
     }
     pub fn count(params: &BTreeMap<String, StrategyParameter>) -> usize {
         PARAMETERS
@@ -79,50 +145,113 @@ impl Management {
             .filter(|k| params.contains_key(**k))
             .count()
     }
+    pub fn uses_atr(self) -> bool {
+        self.stop_atr_milli.is_some() || self.trailing_atr_milli.is_some()
+    }
+    fn trails(self) -> bool {
+        self.trailing_stop_bps.is_some() || self.trailing_atr_milli.is_some()
+    }
+    pub fn needs_peak(self) -> bool {
+        self.trails() || self.breakeven_trigger_bps.is_some()
+    }
     pub fn needs_price(self) -> bool {
         self.take_profit_bps.is_some()
             || self.stop_loss_bps.is_some()
-            || self.trailing_stop_bps.is_some()
+            || self.uses_atr()
+            || self.needs_peak()
+    }
+    /// ATR 仅使用开仓信号时已闭合的值。倍率参数 1500 表示 1.5 倍。
+    pub fn distance(
+        self,
+        price: &OnlyDecimal,
+        atr: Option<&OnlyDecimal>,
+    ) -> StrategyResult<Option<OnlyDecimal>> {
+        if price.is_zero() || price.is_negative() {
+            return Err(BAD_PRICE);
+        }
+        if let Some(n) = self.stop_atr_milli {
+            return Ok(Some(atr_gap(atr, n)?));
+        }
+        self.stop_loss_bps
+            .map(|n| scaled(price, n, "0.0001"))
+            .transpose()
+    }
+    pub fn protection(
+        self,
+        cost: &OnlyDecimal,
+        peak: Option<&OnlyDecimal>,
+        atr: Option<&OnlyDecimal>,
+    ) -> StrategyResult<Protection> {
+        let mut levels = Protection::default();
+        if let Some(gap) = self.distance(cost, atr)? {
+            levels.stop = Some(only_subtract(cost, &gap)?);
+        }
+        if let Some(n) = self.take_profit_bps {
+            levels.take = Some(only_add(cost, &scaled(cost, n, "0.0001")?)?);
+        }
+        if self.needs_peak() {
+            let peak = peak
+                .filter(|p| !p.is_zero() && !p.is_negative())
+                .ok_or(BAD_PRICE)?;
+            let reached = |trigger: i64| -> StrategyResult<bool> {
+                Ok(peak >= &only_add(cost, &scaled(cost, trigger, "0.0001")?)?)
+            };
+            if let Some(n) = self.breakeven_trigger_bps
+                && reached(n)?
+            {
+                levels.breakeven = Some(only_add(
+                    cost,
+                    &scaled(
+                        cost,
+                        self.breakeven_offset_bps.unwrap_or_default(),
+                        "0.0001",
+                    )?,
+                )?);
+            }
+            if self.trails()
+                && match self.trailing_trigger_bps {
+                    Some(n) => reached(n)?,
+                    None => true,
+                }
+            {
+                let gap = if let Some(n) = self.trailing_atr_milli {
+                    atr_gap(atr, n)?
+                } else {
+                    scaled(peak, self.trailing_stop_bps.ok_or(BAD_PRICE)?, "0.0001")?
+                };
+                levels.trailing = Some(only_subtract(peak, &gap)?);
+            }
+        }
+        Ok(levels)
     }
 
-    /// 成交可见当根为 0，后续完整的收盘回调每根加 1。
+    /// 成交可见当根为 0。保护价同时触及时，先初始止损，再保本，再移动止损。
     pub fn exit_reason(
         self,
         held: i64,
         prices: Option<(&OnlyDecimal, &OnlyDecimal)>,
         peak: Option<&OnlyDecimal>,
+        atr: Option<&OnlyDecimal>,
     ) -> StrategyResult<Option<&'static str>> {
         if self.needs_price() {
-            let (cost, close) = prices.ok_or(StrategyError::InvalidInput(
-                "missing execution cost or close",
-            ))?;
-            if cost.is_zero() || cost.is_negative() || close.is_zero() || close.is_negative() {
-                return Err(StrategyError::InvalidInput(
-                    "invalid execution cost or close",
-                ));
-            }
-            let last = only_multiply(close, &"10000".parse()?)?;
-            let level = |change: i128| -> StrategyResult<_> {
-                Ok(only_multiply(cost, &(10000 + change).to_string().parse()?)?)
-            };
-            if let Some(stop) = self.stop_loss_bps
-                && last <= level(-i128::from(stop))?
+            let (cost, close) = prices.ok_or(BAD_PRICE)?;
+            if close.is_zero()
+                || close.is_negative()
+                || (self.needs_peak() && peak.is_none_or(|p| p < close))
             {
-                return Ok(Some("stop-loss"));
+                return Err(BAD_PRICE);
             }
-            if let Some(stop) = self.trailing_stop_bps {
-                let peak = peak
-                    .filter(|p| *p >= close)
-                    .ok_or(StrategyError::InvalidInput(
-                        "missing or inconsistent peak close",
-                    ))?;
-                if last <= only_multiply(peak, &(10000 - stop).to_string().parse()?)? {
-                    return Ok(Some("trailing-stop"));
+            let levels = self.protection(cost, peak, atr)?;
+            for (line, why) in [
+                (levels.stop, "stop-loss"),
+                (levels.breakeven, "breakeven-stop"),
+                (levels.trailing, "trailing-stop"),
+            ] {
+                if line.as_ref().is_some_and(|v| close <= v) {
+                    return Ok(Some(why));
                 }
             }
-            if let Some(take) = self.take_profit_bps
-                && last >= level(i128::from(take))?
-            {
+            if levels.take.as_ref().is_some_and(|v| close >= v) {
                 return Ok(Some("take-profit"));
             }
         }
@@ -133,8 +262,42 @@ impl Management {
     }
 }
 
+const BAD_PRICE: StrategyError = StrategyError::InvalidInput("invalid protection price");
+fn scaled(value: &OnlyDecimal, n: i64, scale: &str) -> StrategyResult<OnlyDecimal> {
+    let factor = only_multiply(&n.to_string().parse()?, &scale.parse()?)?;
+    Ok(only_multiply(value, &factor)?)
+}
+fn atr_gap(atr: Option<&OnlyDecimal>, n: i64) -> StrategyResult<OnlyDecimal> {
+    scaled(
+        atr.filter(|v| !v.is_zero() && !v.is_negative())
+            .ok_or(BAD_PRICE)?,
+        n,
+        "0.001",
+    )
+}
+#[derive(Default)]
+pub struct Protection {
+    pub stop: Option<OnlyDecimal>,
+    pub take: Option<OnlyDecimal>,
+    pub breakeven: Option<OnlyDecimal>,
+    pub trailing: Option<OnlyDecimal>,
+}
+impl Protection {
+    pub fn effective_stop(&self) -> Option<&OnlyDecimal> {
+        [
+            self.stop.as_ref(),
+            self.breakeven.as_ref(),
+            self.trailing.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(|a, b| if a >= b { a } else { b })
+    }
+}
+
 #[derive(Default)]
 pub struct OrderClock {
+    entry_atr: Option<OnlyDecimal>,
     pending: Option<(OnlyOrderRequestId, i64)>,
     held: Option<i64>,
     peak: Option<OnlyDecimal>,
@@ -155,7 +318,7 @@ impl OrderClock {
                 self.cooldown = rules.cooldown_bars.unwrap_or_default();
             }
             self.peak = None;
-        } else if rules.trailing_stop_bps.is_some() {
+        } else if rules.needs_peak() {
             let close = ctx
                 .limit_basis
                 .ok_or(StrategyError::InvalidInput("missing close"))?
@@ -224,11 +387,27 @@ impl OrderClock {
             self.cooldown -= 1;
             return InstrumentDecision::hold("cooldown");
         }
+        if rules.uses_atr() && long.is_none() {
+            self.entry_atr = if decision.quantity().is_some_and(|q| !q.is_zero())
+                || decision.order_intent().is_some()
+            {
+                Some(
+                    ctx.factors
+                        .get("atr")?
+                        .filter(|v| !v.is_zero() && !v.is_negative())
+                        .ok_or(BAD_PRICE)?
+                        .clone(),
+                )
+            } else {
+                None
+            };
+        }
         if let Some(p) = long
             && let Some(reason) = rules.exit_reason(
                 self.held.unwrap_or_default(),
                 p.average_cost().zip(ctx.limit_basis.map(|b| b.close)),
                 self.peak.as_ref(),
+                self.entry_atr.as_ref(),
             )?
         {
             let action = LongAction::Close(p.quantity().clone());
@@ -370,6 +549,81 @@ mod tests {
         }
     }
     #[test]
+    fn activation_and_exit_use_closed_prices_and_frozen_volatility() {
+        let d = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let p = Management {
+            stop_atr_milli: Some(1500),
+            breakeven_trigger_bps: Some(100),
+            breakeven_offset_bps: Some(5),
+            trailing_atr_milli: Some(1000),
+            trailing_trigger_bps: Some(200),
+            ..Default::default()
+        };
+        let levels = |peak: &str| {
+            p.protection(&d("100"), Some(&d(peak)), Some(&d("2")))
+                .unwrap()
+        };
+        assert_eq!(levels("100.999").effective_stop(), Some(&d("97")));
+        assert_eq!(levels("101").effective_stop(), Some(&d("100.05")));
+        assert_eq!(levels("101.999").trailing, None);
+        assert_eq!(levels("102").trailing, Some(d("100")));
+        assert_eq!(levels("105").effective_stop(), Some(&d("103")));
+        let exit = |last: &str| {
+            p.exit_reason(
+                1,
+                Some((&d("100"), &d(last))),
+                Some(&d("105")),
+                Some(&d("2")),
+            )
+            .unwrap()
+        };
+        assert_eq!(exit("103.01"), None);
+        assert_eq!(exit("103"), Some("trailing-stop"));
+        assert_eq!(exit("100.05"), Some("breakeven-stop"));
+        assert_eq!(exit("97"), Some("stop-loss"));
+        for price in [d("0"), d("-1")] {
+            assert!(p.distance(&price, Some(&d("1"))).is_err());
+            assert!(
+                p.protection(&d("100"), Some(&price), Some(&d("1")))
+                    .is_err()
+            );
+        }
+    }
+    #[test]
+    fn incompatible_risk_parameters_are_rejected() {
+        use StrategyParameter::{Integer, RiskBps};
+        for values in [
+            vec![("quantity", RiskBps(10))],
+            vec![("max_position_bps", Integer(1000))],
+            vec![("breakeven_offset_bps", Integer(1))],
+            vec![
+                ("breakeven_trigger_bps", Integer(5)),
+                ("breakeven_offset_bps", Integer(5)),
+            ],
+            vec![("trailing_trigger_bps", Integer(1))],
+            vec![("stop_atr_milli", Integer(1))],
+            vec![
+                ("stop_loss_bps", Integer(50)),
+                ("stop_atr_milli", Integer(1000)),
+            ],
+            vec![
+                ("trailing_stop_bps", Integer(50)),
+                ("trailing_atr_milli", Integer(1000)),
+            ],
+        ] {
+            assert!(
+                Management::validate_plan(
+                    &values
+                        .into_iter()
+                        .map(|(k, v)| (k.to_string(), v))
+                        .collect()
+                )
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn trailing_stop_uses_exact_peak_and_fixed_stop_has_precedence() {
         let policy = Management {
             trailing_stop_bps: Some(250),
@@ -386,12 +640,16 @@ mod tests {
         ] {
             assert_eq!(
                 policy
-                    .exit_reason(0, Some((&cost, &close.parse().unwrap())), Some(&peak))
+                    .exit_reason(0, Some((&cost, &close.parse().unwrap())), Some(&peak), None)
                     .unwrap(),
                 Some(reason)
             );
         }
-        assert!(policy.exit_reason(1, Some((&cost, &peak)), None).is_err());
+        assert!(
+            policy
+                .exit_reason(1, Some((&cost, &peak)), None, None)
+                .is_err()
+        );
     }
     #[test]
     fn exact_cost_boundaries_and_exit_precedence() {
@@ -410,12 +668,12 @@ mod tests {
         ] {
             assert_eq!(
                 policy
-                    .exit_reason(age, Some((&cost, &close.parse().unwrap())), None)
+                    .exit_reason(age, Some((&cost, &close.parse().unwrap())), None, None)
                     .unwrap(),
                 expected
             );
         }
-        assert!(policy.exit_reason(0, None, None).is_err());
+        assert!(policy.exit_reason(0, None, None, None).is_err());
         for (key, value) in [
             ("cancel_on_reverse", 2),
             ("max_pending_bars", 0),

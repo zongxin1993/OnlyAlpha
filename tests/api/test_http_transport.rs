@@ -65,7 +65,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         }
     }
     let paths = doc["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 77);
+    assert_eq!(paths.len(), 79);
     for (path, item) in paths {
         // 正式入口统一核对下方的权限、请求体和错误响应。
         assert!(path.starts_with("/v1/"));
@@ -97,6 +97,8 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         assert!(paths.contains_key(path), "{path}");
     }
     for (path, operation, input, output) in [
+        ("/v1/strategies/templates","list_strategy_templates","StrategyTemplatesQuery","StrategyTemplates"),
+        ("/v1/strategies/from-template","strategy_from_template","StrategyFromTemplate","StrategyPlan"),
         ("/v1/strategies/describe", "describe_strategy", "StrategyTarget", "StrategyRequirements"),
         ("/v1/strategies/preview", "preview_strategy", "StrategyPlan", "StrategyPreview"),
         ("/v1/strategies/drafts", "save_strategy_draft", "SaveStrategyDraft", "StrategySaved"),
@@ -872,16 +874,16 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     expected["additionalProperties"]["$ref"] = json!("#/components/schemas/TradeParameter");
     assert_eq!(detail["strategy_parameters"], expected);
     let choices = schemas["TradeParameter"]["oneOf"].as_array().unwrap();
-    assert_eq!(choices.len(), 4);
+    assert_eq!(choices.len(), 5);
     assert_eq!(choices[0]["$ref"], "#/components/schemas/Parameter");
-    for (index, key) in [(1,"notional"),(2,"equity_bps")] {
+    for (index, key) in [(1,"notional"),(2,"equity_bps"),(3,"risk_bps")] {
         assert_eq!(choices[index]["required"],json!([key]));
         assert_eq!(choices[index]["additionalProperties"],false);
     }
-    assert_eq!(choices[3]["additionalProperties"], false);
-    assert_eq!(choices[3]["required"], json!(["entry", "exit"]));
+    assert_eq!(choices[4]["additionalProperties"], false);
+    assert_eq!(choices[4]["required"], json!(["entry", "exit"]));
     for (group, name) in [("entry","ConditionGroup"),("exit","ExitConditionGroup")] {
-        assert_eq!(choices[3]["properties"][group]["$ref"], format!("#/components/schemas/{name}"));
+        assert_eq!(choices[4]["properties"][group]["$ref"], format!("#/components/schemas/{name}"));
         fields(name, &["mode","items"]);
     }
     for side in ["left", "right"] {
@@ -918,7 +920,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert_eq!(schemas["SignalFilter"]["enum"], json!([
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
-                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT"
+                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT"
                 ]));
             fields("SignalSummary", &[
                 "bar_count", "trigger_count", "no_order_count", "open_count", "close_count",
@@ -974,7 +976,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "changed_strategy_parameters",
             "configuration_changes",
             "changed_factor_bindings",
-            "first_divergence",
+            "first_divergence","left_risk","right_risk",
             "differences",
         ],
     );
@@ -1113,7 +1115,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "attribution",
         ],
     );
-    fields("BacktestOpenPosition", &["opened_ns", "quantity", "fees"]);
+    fields("BacktestOpenPosition", &["opened_ns", "quantity", "fees","detail"]);
     assert_eq!(
         schemas["BacktestAnalysis"]["properties"]["statistics"]["$ref"],
         "#/components/schemas/Statistics"
@@ -1257,13 +1259,13 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     fields("ConditionEvidence",&["entry","exit","waiting_for_reset","no_signal_reason"]);
     fields("GroupEvidence",&["mode","matched","items","confirmed_bars","required_bars","triggered"]);
-    fields("PositionManagement",&["equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional"]);
-    fields("ConfigurationChanges",&["conditions","size_changed","left_size","right_size"]);
-    fields("CycleAttribution",&["entry","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
+    fields("PositionManagement",&["equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
+    fields("ConfigurationChanges",&["conditions","management","size_changed","left_size","right_size"]);
+    fields("CycleAttribution",&["risk","entry","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
-        "condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+        "sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
     ]);
     fields(
         "BacktestSignalRow",&["conditions","management","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);

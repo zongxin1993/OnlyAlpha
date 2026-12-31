@@ -179,8 +179,28 @@
           "left": {
             "$ref": "#/components/schemas/BacktestDetails"
           },
+          "left_risk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StrategyRisk"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "right": {
             "$ref": "#/components/schemas/BacktestDetails"
+          },
+          "right_risk": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StrategyRisk"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "same_inputs": {
             "type": "boolean"
@@ -197,7 +217,9 @@
           "first_divergence",
           "input_differences",
           "left",
+          "left_risk",
           "right",
+          "right_risk",
           "same_inputs",
           "same_strategy_revision"
         ],
@@ -699,6 +721,12 @@
               "null"
             ]
           },
+          "protection_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "signal": {
             "oneOf": [
               {
@@ -710,6 +738,12 @@
             ]
           },
           "signal_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sizing_ns": {
             "type": [
               "string",
               "null"
@@ -737,8 +771,10 @@
           "order_ns",
           "position",
           "position_ns",
+          "protection_ns",
           "signal",
           "signal_ns",
+          "sizing_ns",
           "terminal_ns",
           "trade_ns"
         ],
@@ -919,6 +955,16 @@
       "BacktestOpenPosition": {
         "additionalProperties": false,
         "properties": {
+          "detail": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/OpenRoundDetail"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "fees": {
             "type": "string"
           },
@@ -930,6 +976,7 @@
           }
         },
         "required": [
+          "detail",
           "fees",
           "opened_ns",
           "quantity"
@@ -2487,6 +2534,12 @@
               }
             ]
           },
+          "management": {
+            "items": {
+              "$ref": "#/components/schemas/RuleChange"
+            },
+            "type": "array"
+          },
           "right_size": {
             "oneOf": [
               {
@@ -2504,6 +2557,7 @@
         "required": [
           "conditions",
           "left_size",
+          "management",
           "right_size",
           "size_changed"
         ],
@@ -2590,6 +2644,9 @@
           },
           "return_rate": {
             "type": "string"
+          },
+          "risk": {
+            "$ref": "#/components/schemas/RoundRisk"
           }
         },
         "required": [
@@ -2599,7 +2656,8 @@
           "max_float_pnl",
           "min_float_pnl",
           "pnl_after_funding",
-          "return_rate"
+          "return_rate",
+          "risk"
         ],
         "type": "object"
       },
@@ -2663,6 +2721,22 @@
         "required": [
           "items",
           "mode"
+        ],
+        "type": "object"
+      },
+      "ExitRisk": {
+        "additionalProperties": false,
+        "properties": {
+          "outcomes": {
+            "$ref": "#/components/schemas/RiskOutcomes"
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "outcomes",
+          "reason"
         ],
         "type": "object"
       },
@@ -3734,6 +3808,49 @@
         ],
         "type": "object"
       },
+      "OpenRoundDetail": {
+        "additionalProperties": false,
+        "properties": {
+          "average_cost": {
+            "type": "string"
+          },
+          "entry": {
+            "$ref": "#/components/schemas/TradeLeg"
+          },
+          "floating_pnl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held_bars": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "last_close": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk": {
+            "$ref": "#/components/schemas/RoundRisk"
+          }
+        },
+        "required": [
+          "average_cost",
+          "entry",
+          "floating_pnl",
+          "held_bars",
+          "last_close",
+          "risk"
+        ],
+        "type": "object"
+      },
       "OrderLifecycle": {
         "additionalProperties": false,
         "properties": {
@@ -3976,11 +4093,29 @@
               "null"
             ]
           },
+          "breakeven_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "close": {
             "type": "string"
           },
           "cooldown_remaining": {
             "type": "string"
+          },
+          "effective_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry_atr": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "equity": {
             "type": "string"
@@ -3993,7 +4128,25 @@
               "null"
             ]
           },
+          "max_position_bps": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "peak_close": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_risk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_stop": {
             "type": [
               "string",
               "null"
@@ -4001,6 +4154,12 @@
           },
           "position_quantity": {
             "type": "string"
+          },
+          "risk_budget": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "stop_loss": {
             "type": [
@@ -4029,12 +4188,19 @@
         },
         "required": [
           "average_cost",
+          "breakeven_stop",
           "close",
           "cooldown_remaining",
+          "effective_stop",
+          "entry_atr",
           "equity",
           "held_bars",
+          "max_position_bps",
           "peak_close",
+          "planned_risk",
+          "planned_stop",
           "position_quantity",
+          "risk_budget",
           "stop_loss",
           "take_profit",
           "target_notional",
@@ -5028,6 +5194,48 @@
         ],
         "type": "object"
       },
+      "RiskOutcomes": {
+        "additionalProperties": false,
+        "properties": {
+          "average_r": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "closed_count": {
+            "type": "string"
+          },
+          "excess_loss": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loss_count": {
+            "type": "string"
+          },
+          "pnl_after_funding": {
+            "type": "string"
+          },
+          "risk_count": {
+            "type": "string"
+          },
+          "worst_loss": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "average_r",
+          "closed_count",
+          "excess_loss",
+          "loss_count",
+          "pnl_after_funding",
+          "risk_count",
+          "worst_loss"
+        ],
+        "type": "object"
+      },
       "RoundDifference": {
         "additionalProperties": false,
         "properties": {
@@ -5059,6 +5267,98 @@
           "cycle",
           "left",
           "right"
+        ],
+        "type": "object"
+      },
+      "RoundRisk": {
+        "additionalProperties": false,
+        "properties": {
+          "breakeven_activated_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "breakeven_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "effective_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "entry_atr": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "excess_loss": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "initial_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_risk": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "planned_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk_budget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "risk_multiple": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trailing_activated_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trailing_stop": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "breakeven_activated_ns",
+          "breakeven_stop",
+          "effective_stop",
+          "entry_atr",
+          "excess_loss",
+          "initial_stop",
+          "planned_risk",
+          "planned_stop",
+          "risk_budget",
+          "risk_multiple",
+          "trailing_activated_ns",
+          "trailing_stop"
         ],
         "type": "object"
       },
@@ -5489,6 +5789,7 @@
           "TAKE_PROFIT",
           "STOP_LOSS",
           "TRAILING_STOP",
+          "BREAKEVEN_STOP",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT"
@@ -6242,6 +6543,47 @@
         ],
         "type": "object"
       },
+      "StrategyFromTemplate": {
+        "additionalProperties": false,
+        "properties": {
+          "blend": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/InspectResearchBlend"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "factors": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/TemplateBinding"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "instrument_id": {
+            "type": "string"
+          },
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          },
+          "template_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blend",
+          "factors",
+          "instrument_id",
+          "market",
+          "template_id"
+        ],
+        "type": "object"
+      },
       "StrategyHistory": {
         "additionalProperties": false,
         "properties": {
@@ -6625,6 +6967,29 @@
         ],
         "type": "object"
       },
+      "StrategyRisk": {
+        "additionalProperties": false,
+        "properties": {
+          "by_exit": {
+            "items": {
+              "$ref": "#/components/schemas/ExitRisk"
+            },
+            "type": "array"
+          },
+          "max_consecutive_losses": {
+            "type": "string"
+          },
+          "overall": {
+            "$ref": "#/components/schemas/RiskOutcomes"
+          }
+        },
+        "required": [
+          "by_exit",
+          "max_consecutive_losses",
+          "overall"
+        ],
+        "type": "object"
+      },
       "StrategySaved": {
         "additionalProperties": false,
         "properties": {
@@ -6658,6 +7023,88 @@
           "entry_point",
           "instrument_id",
           "market"
+        ],
+        "type": "object"
+      },
+      "StrategyTemplate": {
+        "additionalProperties": false,
+        "properties": {
+          "factors": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/TemplateFactor"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "requires_saved_blend": {
+            "type": "boolean"
+          },
+          "strategy_parameters": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/TradeParameter"
+            },
+            "propertyNames": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "target": {
+            "$ref": "#/components/schemas/StrategyTarget"
+          },
+          "template_id": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "factors",
+          "requires_saved_blend",
+          "strategy_parameters",
+          "target",
+          "template_id",
+          "title"
+        ],
+        "type": "object"
+      },
+      "StrategyTemplates": {
+        "additionalProperties": false,
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/StrategyTemplate"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "StrategyTemplatesQuery": {
+        "additionalProperties": false,
+        "properties": {
+          "instrument_id": {
+            "type": "string"
+          },
+          "market": {
+            "$ref": "#/components/schemas/Market"
+          },
+          "template_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "instrument_id",
+          "market",
+          "template_id"
         ],
         "type": "object"
       },
@@ -6919,6 +7366,43 @@
         ],
         "type": "object"
       },
+      "TemplateBinding": {
+        "additionalProperties": false,
+        "properties": {
+          "factor_confirmation_command_id": {
+            "type": "string"
+          },
+          "factor_publication_command_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "factor_confirmation_command_id",
+          "factor_publication_command_id"
+        ],
+        "type": "object"
+      },
+      "TemplateFactor": {
+        "additionalProperties": false,
+        "properties": {
+          "asset": {
+            "type": "string"
+          },
+          "period": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "asset",
+          "period"
+        ],
+        "type": "object"
+      },
       "TradeLeg": {
         "additionalProperties": false,
         "properties": {
@@ -6965,6 +7449,18 @@
             },
             "required": [
               "equity_bps"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "risk_bps": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "risk_bps"
             ],
             "type": "object"
           },
@@ -15521,6 +16017,127 @@
         ]
       }
     },
+    "/v1/strategies/from-template": {
+      "post": {
+        "operationId": "strategy_from_template",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyFromTemplate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyPlan"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
     "/v1/strategies/inspect": {
       "post": {
         "operationId": "inspect_strategy",
@@ -16266,6 +16883,127 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/StrategyPublished"
+                }
+              }
+            }
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Invalid request or non-empty GET body"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Missing or invalid Bearer credential"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Access denied or ownership not established"
+          },
+          "408": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body read timed out"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Command conflict, damaged record or mismatched publication"
+          },
+          "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Body exceeds 1 MiB"
+          },
+          "415": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Expected uncompressed UTF-8 application/json"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Capability unavailable for this request"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Failure"
+                }
+              }
+            },
+            "description": "Unavailable or outcome unknown. Observe the original command."
+          }
+        },
+        "security": [
+          {
+            "bearer": []
+          }
+        ]
+      }
+    },
+    "/v1/strategies/templates": {
+      "post": {
+        "operationId": "list_strategy_templates",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/StrategyTemplatesQuery"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StrategyTemplates"
                 }
               }
             }

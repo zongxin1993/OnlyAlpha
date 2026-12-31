@@ -1,5 +1,6 @@
 //! 单标的开仓预算。金额按最终委托价换算整手数，资金、保证金和交易规则仍由执行端校验。
 use crate::callback::{InstrumentContext, StrategyError, StrategyParameter, StrategyResult};
+use crate::management::Management;
 use onlyalpha_domain::{
     enums::OnlyOrderSide,
     numeric::{OnlyDecimal, only_divide, only_multiply, only_remainder, only_subtract},
@@ -24,13 +25,16 @@ impl StrategyParameter {
     pub fn valid_size(&self) -> bool {
         match self {
             Self::Notional(n) | Self::Decimal(n) => positive(n),
-            Self::EquityBps(bps) => (1..=10000).contains(bps),
+            Self::EquityBps(bps) | Self::RiskBps(bps) => (1..=10000).contains(bps),
             _ => false,
         }
     }
 
     pub fn dynamic_size(&self) -> bool {
-        matches!(self, Self::Notional(_) | Self::EquityBps(_))
+        matches!(
+            self,
+            Self::Notional(_) | Self::EquityBps(_) | Self::RiskBps(_)
+        )
     }
 
     pub fn budget(&self, equity: &OnlyDecimal) -> StrategyResult<Option<OnlyDecimal>> {
@@ -51,6 +55,37 @@ impl StrategyParameter {
         }
     }
 
+    pub fn risk_budget(&self, equity: &OnlyDecimal) -> StrategyResult<Option<OnlyDecimal>> {
+        match self {
+            Self::RiskBps(n) => Self::EquityBps(*n).budget(equity),
+            _ => Ok(None),
+        }
+    }
+    /// 风险手数和名义金额上限分别向下取整。两者取小，不能因反算价格多下单。
+    pub fn managed_size(
+        &self,
+        equity: &OnlyDecimal,
+        price: &OnlyDecimal,
+        step: &OnlyDecimal,
+        multiplier: &OnlyDecimal,
+        policy: Management,
+        atr: Option<&OnlyDecimal>,
+    ) -> StrategyResult<OnlyDecimal> {
+        let Some(budget) = self.risk_budget(equity)? else {
+            return self.opening_size(equity, price, step, multiplier);
+        };
+        let distance = policy
+            .distance(price, atr)?
+            .filter(|v| positive(v) && v < price)
+            .ok_or(INVALID)?;
+        let cap = Self::EquityBps(policy.max_position_bps.unwrap_or(10000))
+            .opening_size(equity, price, step, multiplier)?;
+        if budget.is_zero() {
+            return Ok(budget);
+        }
+        let quantity = Self::Notional(budget).opening_size(equity, &distance, step, multiplier)?;
+        Ok(if quantity < cap { quantity } else { cap })
+    }
     /// 先取余数再除，避免临界值四舍五入成多一手。零表示不足一个数量步长。
     pub fn opening_size(
         &self,
@@ -75,6 +110,16 @@ impl StrategyParameter {
     }
 }
 impl InstrumentContext<'_> {
+    pub fn opening_block(&self) -> StrategyResult<Option<&'static str>> {
+        let policy = Management::parse(self.params)?;
+        if !policy.uses_atr() {
+            return Ok(None);
+        }
+        policy.entry_block(
+            &self.limit_price(OnlyOrderSide::Buy)?,
+            self.factors.get("atr")?,
+        )
+    }
     pub fn opening_quantity(&self, key: &str) -> StrategyResult<OnlyDecimal> {
         let size = self.params.get(key).ok_or(INVALID)?;
         if let StrategyParameter::Decimal(q) = size
@@ -89,17 +134,80 @@ impl InstrumentContext<'_> {
         if rules.instrument_id() != self.instrument {
             return Err(StrategyError::InvalidInput("unrelated lot rules"));
         }
-        size.opening_size(
+        let policy = Management::parse(self.params)?;
+        size.managed_size(
             self.account.total_equity,
             &self.limit_price(OnlyOrderSide::Buy)?,
             rules.quantity_step(),
             rules.multiplier(),
+            policy,
+            if policy.uses_atr() {
+                self.factors.get("atr")?
+            } else {
+                None
+            },
         )
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn risk_distance_multiplier_and_cap_are_independent_limits() {
+        let d = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let risk = StrategyParameter::RiskBps(100);
+        let fixed = Management {
+            stop_loss_bps: Some(250),
+            ..Default::default()
+        };
+        let atr = Management {
+            stop_atr_milli: Some(1500),
+            ..Default::default()
+        };
+        let size = |rules, vol| {
+            risk.managed_size(&d("1000"), &d("100"), &d("0.3"), &d("2"), rules, vol)
+                .unwrap()
+        };
+        assert_eq!(size(fixed, None), d("1.8"));
+        let vol = d("2");
+        assert_eq!(size(atr, Some(&vol)), d("1.5"));
+        assert_eq!(
+            size(
+                Management {
+                    max_position_bps: Some(1000),
+                    ..fixed
+                },
+                None
+            ),
+            d("0.3")
+        );
+        assert_eq!(
+            size(
+                Management {
+                    stop_loss_bps: Some(1),
+                    ..fixed
+                },
+                None
+            ),
+            d("4.8")
+        );
+        assert_eq!(
+            atr.entry_block(&d("100"), None).unwrap(),
+            Some("atr-not-ready")
+        );
+        assert_eq!(
+            atr.entry_block(&d("100"), Some(&d("0"))).unwrap(),
+            Some("atr-not-ready")
+        );
+        assert_eq!(
+            atr.entry_block(&d("100"), Some(&d("70"))).unwrap(),
+            Some("invalid-stop-distance")
+        );
+        assert!(
+            risk.managed_size(&d("10"), &d("100"), &d("1"), &d("1"), atr, None)
+                .is_err()
+        );
+    }
     #[test]
     fn budget_and_target_have_separate_precision_limits() {
         let n = |s: &str| s.parse::<OnlyDecimal>().unwrap();

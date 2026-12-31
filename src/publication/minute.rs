@@ -173,23 +173,33 @@ pub(crate) fn check_signal_page(
             );
             assert_eq!(r["lifecycle"]["cycle"], (1 + i / 2).to_string());
             crate::http::assert_signal_row(r);
-            if input["definition"]["params"]["conditions"]["exit"]["items"][0]["op"]
-                == "CROSS_BELOW"
-                && i % 2 == 1
-            {
-                let clause = &r["conditions"]["exit"]["items"][0];
-                assert_eq!(clause["matched"], true);
-                let read = |field: &str| {
-                    clause[field]
-                        .as_str()
-                        .unwrap()
-                        .parse::<BigDecimal>()
-                        .unwrap()
+            let params = &input["definition"]["params"];
+            if i % 2 == 1 && params["conditions"]["exit"]["items"][0]["op"] == "CROSS_BELOW" {
+                // 原版 EMA 只能因下穿退出。变体仅在收盘确实触及冻结 ATR 止损时例外。
+                let stopped = params.get("stop_atr_milli").is_some() && {
+                    let buy = executed[i - 1].1;
+                    let stop = amount(&buy["trades"][0]["price"]).unwrap()
+                        - analysis::decimal(&buy["factors"]["atr"]).unwrap() * BigDecimal::from(3);
+                    analysis::decimal(&r["management"]["close"]).unwrap() <= stop
                 };
-                assert!(
-                    read("previous_left") >= read("previous_right")
-                        && read("left_value") < read("right_value")
-                );
+                if stopped {
+                    assert_eq!(r["reason"], "stop-loss");
+                } else {
+                    assert_eq!(r["reason"], "condition-close");
+                    let clause = &r["conditions"]["exit"]["items"][0];
+                    assert_eq!(clause["matched"], true);
+                    let read = |field: &str| {
+                        clause[field]
+                            .as_str()
+                            .unwrap()
+                            .parse::<BigDecimal>()
+                            .unwrap()
+                    };
+                    assert!(
+                        read("previous_left") >= read("previous_right")
+                            && read("left_value") < read("right_value")
+                    );
+                }
             }
             if i % 2 == 0 {
                 assert_eq!(r["conditions"]["entry"]["triggered"], true);
@@ -206,16 +216,58 @@ pub(crate) fn check_signal_page(
                 let budget = if size.get("notional").is_some() {
                     decimal("200")
                 } else {
-                    equity * decimal("0.2")
+                    &equity * decimal("0.2")
                 };
                 let price = amount(&r["limit_price"]).unwrap();
                 let qty = amount(&trade["quantity"]).unwrap();
-                assert!(&qty * &price <= budget && (qty + decimal(step)) * price > budget);
+                let management = &r["management"];
+                if let Some(n) = size["risk_bps"].as_i64() {
+                    let risk = &equity * BigDecimal::from(n) * decimal("0.0001");
+                    let gap =
+                        analysis::decimal(&r["factors"]["atr"]).unwrap() * BigDecimal::from(3);
+                    let next = &qty + decimal(step);
+                    assert_eq!(analysis::decimal(&management["risk_budget"]).unwrap(), risk);
+                    assert_eq!(
+                        analysis::decimal(&management["planned_risk"]).unwrap(),
+                        &qty * &gap
+                    );
+                    assert!(&qty * &gap <= risk && &qty * &price <= budget);
+                    assert!(&next * &gap > risk || &next * &price > budget);
+                } else if size.get("decimal").is_some() {
+                    assert_eq!(qty, decimal("0.003"));
+                } else {
+                    assert!(&qty * &price <= budget && (qty + decimal(step)) * &price > budget);
+                }
+                if input["definition"]["params"]
+                    .get("stop_atr_milli")
+                    .is_some()
+                {
+                    let atr = analysis::decimal(&r["factors"]["atr"]).unwrap();
+                    assert_eq!(analysis::decimal(&management["entry_atr"]).unwrap(), atr);
+                    let stop = price - atr * BigDecimal::from(3);
+                    assert_eq!(
+                        analysis::decimal(&management["planned_stop"]).unwrap(),
+                        stop
+                    );
+                    assert_eq!(
+                        analysis::decimal(&rows[index + 1]["management"]["stop_loss"]).unwrap(),
+                        stop
+                    );
+                }
             } else {
-                assert!(matches!(
-                    r["reason"].as_str(),
-                    Some("condition-close" | "trailing-stop" | "stop-loss")
-                ));
+                match r["reason"].as_str().unwrap() {
+                    "condition-close" => assert_eq!(r["conditions"]["exit"]["matched"], true),
+                    "trailing-stop" => assert!(
+                        params.get("trailing_stop_bps").is_some()
+                            || params.get("trailing_atr_milli").is_some()
+                    ),
+                    "stop-loss" => assert!(
+                        params.get("stop_loss_bps").is_some()
+                            || params.get("stop_atr_milli").is_some()
+                    ),
+                    "breakeven-stop" => assert!(params.get("breakeven_trigger_bps").is_some()),
+                    why => panic!("unexpected exit {why}"),
+                }
                 assert_eq!(
                     trade["quantity"],
                     executed[i - 1].1["trades"][0]["quantity"]
@@ -241,12 +293,67 @@ pub(crate) fn check_signal_page(
         );
         verified["end_ns"] = rows.last().unwrap()["timestamp_ns"].clone();
         let page = analysis::analyze(test_projection(), &members, &verified, 0, 2).unwrap();
+        if input["definition"]["params"]
+            .get("stop_atr_milli")
+            .is_some()
+            || input["definition"]["params"]
+                .get("breakeven_trigger_bps")
+                .is_some()
+        {
+            let trace = Trace::read(&members, &verified, &report_manager()).unwrap();
+            let total = &trace.risk["overall"];
+            assert_eq!(total["risk_count"], "2");
+            assert_eq!(total["closed_count"], "2");
+            assert_eq!(
+                amount(&total["pnl_after_funding"]).unwrap(),
+                array(&page["items"])
+                    .unwrap()
+                    .iter()
+                    .map(|i| amount(&i["attribution"]["pnl_after_funding"]).unwrap())
+                    .sum::<BigDecimal>()
+            );
+            assert!(trace.compare(&trace).unwrap()["protection_ns"].is_null());
+        }
         let changes =
             analysis::position_report(test_projection(), &members, &verified, 1, 2).unwrap();
         let mut funding = BigDecimal::from(0);
         for (i, pair) in executed.as_chunks::<2>().0.iter().enumerate() {
             let cycle = &page["items"][i];
             let detail = &cycle["attribution"];
+            let risk = &detail["risk"];
+            let opening = &pair[0].1["management"];
+            assert_eq!(risk["planned_risk"], opening["planned_risk"]);
+            assert_eq!(risk["entry_atr"], opening["entry_atr"]);
+            if let Some(s) = opening["planned_risk"].as_str() {
+                let planned = decimal(s);
+                let actual = amount(&detail["pnl_after_funding"]).unwrap();
+                let multiple = (&actual / &planned).with_scale_round(12, RoundingMode::HalfEven);
+                assert_eq!(risk["risk_multiple"], multiple.to_plain_string());
+                assert_eq!(
+                    analysis::decimal(&risk["excess_loss"]).unwrap(),
+                    (-actual - planned).max(BigDecimal::from(0))
+                );
+                assert_eq!(risk["initial_stop"], opening["planned_stop"]);
+            } else {
+                assert!(risk["risk_multiple"].is_null());
+            }
+            let holding = &rows[pair[0].0 + 1..=pair[1].0];
+            for (level, at) in [
+                ("breakeven_stop", "breakeven_activated_ns"),
+                ("trailing_stop", "trailing_activated_ns"),
+            ] {
+                let activation = holding
+                    .iter()
+                    .find(|row| !row["management"][level].is_null());
+                assert_eq!(
+                    risk[at],
+                    activation.map_or(Value::Null, |r| r["timestamp_ns"].clone())
+                );
+            }
+            assert_eq!(
+                risk["effective_stop"],
+                pair[1].1["management"]["effective_stop"]
+            );
             for (leg, (_, signal)) in ["entry", "exit"].iter().zip(pair) {
                 assert_eq!(detail[*leg]["signal"]["conditions"], signal["conditions"]);
                 assert_eq!(detail[*leg]["trade"], signal["trades"][0]);

@@ -439,6 +439,7 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
                 | "publish_strategy_revision"
                 | "list_strategy_drafts"
                 | "strategy_from_research"
+                | "strategy_from_template"
                 | "strategy_revision_history"
                 | "current_strategy_draft"
                 | "copy_strategy_revision"
@@ -561,7 +562,10 @@ async fn execute(app: &Application, call: &Call) -> ResultBody {
         "current_strategy_draft" => {
             json!(decode::<StrategyEdit>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
-        "strategy_from_research" => {
+        "list_strategy_templates" => {
+            json!(decode::<StrategyTemplates>(&v).map_err(|_| Fault::INTEGRITY)?)
+        }
+        "strategy_from_template" | "strategy_from_research" => {
             json!(decode::<StrategyPlan>(&v).map_err(|_| Fault::INTEGRITY)?)
         }
         "strategy_revision_history" => {

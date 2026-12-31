@@ -31,7 +31,8 @@ pub(crate) use backtest::{backtest_receipt, verify_backtest_candidate, verify_ma
 pub(crate) use backtest::{execution_axis_rule, result_plan as backtest_result_plan};
 mod strategy;
 pub(crate) use strategy::{
-    strategy_id, strategy_requirements, validate_research_strategy, validate_strategy_plan,
+    strategy_id, strategy_requirements, templates, validate_research_strategy,
+    validate_strategy_plan,
 };
 mod strategy_view;
 use onlyalpha_json::Value;
@@ -40,7 +41,7 @@ pub(crate) use strategy::{
     MOVING_AVERAGE_ENTRY, SPOT_BLEND_ENTRY, SPOT_CONDITIONAL_ENTRY, SPOT_DUAL_ENTRY,
     SPOT_MINUTE_ENTRY, SPOT_THRESHOLD_ENTRY, USDM_BLEND_ENTRY, USDM_CONDITIONAL_ENTRY,
     USDM_DUAL_ENTRY, USDM_MEAN_ENTRY, USDM_MINUTE_ENTRY, USDM_THRESHOLD_ENTRY, blend_value,
-    blend_weights, is_average, is_conditional, is_dual, is_threshold, minute_callback,
+    blend_weights, frozen_atr, is_average, is_conditional, is_dual, is_threshold, minute_callback,
     minute_factors, registry_for_executable,
 };
 pub(crate) use strategy_view::validate_strategy_query;

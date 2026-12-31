@@ -80,13 +80,16 @@ pub(crate) struct Trace {
     positions: Vec<(i64, Box<str>)>,
     cycles: Vec<Box<str>>,
     conditions: Vec<Point>,
+    sizing: Vec<Point>,
+    protection: Vec<Point>,
+    pub(crate) risk: Value,
     fees: Vec<Point>,
     nav: Vec<Point>,
 }
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(5)
+            .checked_mul(7)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -111,6 +114,9 @@ impl Trace {
             positions: Vec::with_capacity(fills),
             cycles: Vec::with_capacity(fills / 2),
             conditions: Vec::with_capacity(bars),
+            sizing: Vec::with_capacity(bars),
+            protection: Vec::with_capacity(bars),
+            risk: Value::Null,
             fees: Vec::with_capacity(fills),
         })
     }
@@ -127,6 +133,38 @@ impl Trace {
         } else {
             row["target_quantity"].clone()
         };
+        let state = &row["management"];
+        let opening = if row["action"] == "BUY" {
+            row["order_quantity"].clone()
+        } else if !perpetual
+            && row["unfilled_reason"] == "SPOT_LIMIT_RULES"
+            && state["position_quantity"] == "0"
+            && row["target_quantity"] != "0"
+        {
+            // 现货在目标量换算之后才核对市场规则。被拦截的目标参与比较，但没有受理订单。
+            row["target_quantity"].clone()
+        } else {
+            Value::Null
+        };
+        self.sizing.push(point(
+            at,
+            &json!([
+                opening,
+                state["target_notional"],
+                state["risk_budget"],
+                state["max_position_bps"]
+            ]),
+        ));
+        self.protection.push(point(
+            at,
+            &json!([
+                state["planned_stop"],
+                state["stop_loss"],
+                state["take_profit"],
+                state["breakeven_stop"],
+                state["trailing_stop"]
+            ]),
+        ));
         self.conditions
             .push(point(at, &judgement(&row["conditions"])));
         self.signals
@@ -180,9 +218,21 @@ impl Trace {
         let fills = count("trade_count")?;
         let mut trace = Self::reserve(manager, bars, fills)?;
         let perpetual = stats["profile"] == crate::runtime_generation::MINUTE_USDM_PROFILE;
+        let rows = analysis::positions(members, stats, 0, fills, true)?;
+        let items = array(&rows["items"])?;
+        let mut summary = stats
+            .get("profile")
+            .map(|_| analysis::attribution::RiskSummary::new(members, stats))
+            .transpose()?;
         signals::visit(members, stats, 0..bars, |row| {
+            if let Some(summary) = summary.as_mut() {
+                summary.observe(&row, items)?;
+            }
             trace.decision(row, perpetual)
         })?;
+        if let Some(summary) = summary {
+            trace.risk = summary.finish(fills)?;
+        }
         pages::visit_closes(
             content(members, "close_curve")?,
             stats.get("profile").is_some(),
@@ -193,8 +243,7 @@ impl Trace {
                 Ok(())
             },
         )?;
-        let rows = analysis::positions(members, stats, 0, fills, true)?;
-        for row in array(&rows["items"])? {
+        for row in items {
             let fill = &row["trade"];
             let at = time(&fill["applied_ns"])?;
             trace.trades.push(point(
@@ -270,12 +319,67 @@ impl Trace {
         };
         let position = position_difference(&self.positions, &other.positions);
         Ok(
-            json!({"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
+            json!({"sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
         "position_ns":position["applied_ns"],"fee_ns":first(&self.fees,&other.fees),"nav_ns":first(&self.nav,&other.nav)}),
         )
     }
+}
+#[cfg(test)]
+#[test]
+fn planned_loss_does_not_conflate_quantity_and_stop_changes() {
+    let trace = |qty: &str, stop: &str, loss: &str| {
+        let mut trace = Trace::sample();
+        trace
+            .decision(
+                json!({"timestamp_ns":"5","action":"BUY","order_quantity":qty,"limit_price":"100",
+        "management":{"planned_stop":stop,"planned_risk":loss}}),
+                false,
+            )
+            .unwrap();
+        trace
+    };
+    let left = trace("2", "90", "20");
+    let stop = left.compare(&trace("2", "95", "10")).unwrap();
+    assert!(stop["sizing_ns"].is_null());
+    assert_eq!(stop["protection_ns"], "5");
+    let size = left.compare(&trace("1", "90", "10")).unwrap();
+    assert_eq!(size["sizing_ns"], "5");
+    assert!(size["protection_ns"].is_null());
+}
+#[cfg(test)]
+#[test]
+fn sizing_keeps_spot_targets_rejected_before_the_order() {
+    let (mut a, mut b) = (Trace::sample(), Trace::sample());
+    for (trace, qty) in [(&mut a, "0.003"), (&mut b, "0.004")] {
+        trace.decision(json!({"timestamp_ns":"7","reason":"condition-open","target_quantity":qty,"unfilled_reason":"SPOT_LIMIT_RULES","management":{"position_quantity":"0"}}),false).unwrap();
+    }
+    let d = a.compare(&b).unwrap();
+    assert_eq!(d["sizing_ns"], "7");
+    assert!(d["order_ns"].is_null());
+}
+#[cfg(test)]
+#[test]
+fn sizing_and_protection_diverge_before_order_and_exit() {
+    let (mut a, mut b) = (Trace::sample(), Trace::sample());
+    for (at, left, right) in [
+        (1, json!({"risk_budget":"1"}), json!({"risk_budget":"2"})),
+        (2, json!({"stop_loss":"80"}), json!({"stop_loss":"82"})),
+    ] {
+        for (trace, state) in [(&mut a, left), (&mut b, right)] {
+            trace
+                .decision(
+                    json!({"timestamp_ns":at.to_string(),"reason":"hold","management":state}),
+                    false,
+                )
+                .unwrap();
+        }
+    }
+    let difference = a.compare(&b).unwrap();
+    assert_eq!(difference["sizing_ns"], "1");
+    assert_eq!(difference["protection_ns"], "2");
+    assert!(difference["order_ns"].is_null() && difference["signal_ns"].is_null());
 }
 #[cfg(test)]
 #[test]
