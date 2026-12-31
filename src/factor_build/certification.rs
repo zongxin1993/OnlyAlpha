@@ -52,6 +52,7 @@ enum CasePlan {
     Price(PriceSignal),
     Bar(&'static str),
     Macd(super::macd::Reference),
+    Bands(Decimal),
 }
 
 #[derive(Clone, Copy)]
@@ -316,6 +317,9 @@ impl CaseSuite {
                     <= onlyalpha_operators::algebra::MAX_WINDOW_WORK)
                 .then_some(CasePlan::Bar(name));
         }
+        if let Some(scale) = super::bbands::reference(expr) {
+            return Some(CasePlan::Bands(scale));
+        }
         if let Some(reference) = super::macd::reference(expr) {
             return Some(CasePlan::Macd(reference));
         }
@@ -357,6 +361,45 @@ impl CaseSuite {
 
     pub(super) fn for_expression(expr: &FactorExpr) -> Result<Self, BuildError> {
         let plan = Self::plan(expr).ok_or(BuildError::UnsupportedCertification)?;
+        if let CasePlan::Bands(scale) = plan {
+            use bigdecimal::RoundingMode::HalfEven;
+            let n = expr.minimum_observations();
+            // 首窗恒定，随后一个样本偏移 ±n，均值变化 ±1，总体方差恰为 n-1。
+            let round = |x: Decimal| {
+                x.with_precision_round(std::num::NonZeroU64::new(28).unwrap(), HalfEven)
+            };
+            let sigma = round(
+                Decimal::from((n - 1) as u64)
+                    .sqrt()
+                    .ok_or(BuildError::Corrupt)?,
+            );
+            let spread = round(sigma * scale);
+            let sample = |sign: i64| {
+                let base = (3 + sign) * n as i64;
+                let value =
+                    round(Decimal::from(base + sign) + &spread).with_scale_round(12, HalfEven);
+                close_sample((
+                    format!(
+                        "{}{} _ _",
+                        format!("{base} ").repeat(n),
+                        base + sign * n as i64
+                    ),
+                    format!(
+                        "{}{base} {} _ _",
+                        "_ ".repeat(n - 1),
+                        value.to_plain_string()
+                    ),
+                ))
+            };
+            return Ok(Self {
+                formula: expr.canonical().to_string(),
+                minimum: n,
+                primary: sample(1),
+                alternate: sample(-1),
+                prefixes: [1, n, n + 1],
+                checkpoints: [n, n + 1],
+            });
+        }
         if let CasePlan::Macd(reference) = plan {
             let n = expr.minimum_observations();
             // 先以常数预热到柱值为零。阶跃幅度消去三个 EMA 分母，独立算出首拍变化。
@@ -580,6 +623,57 @@ fn macd_cross_carries_the_long_seed_and_previous_bar_over_pages() {
                 0.into()
             })
         );
+    }
+}
+
+#[test]
+fn bands_certify_distinct_members_periods_and_multipliers() {
+    use super::{
+        FactorParameter::{Decimal as Param, Integer},
+        PreparedBuild, bbands,
+    };
+    use crate::factor_confirmation::PublishedFactor;
+    for (file, source) in bbands::MEMBERS {
+        let name = file.strip_suffix(".json").unwrap();
+        let published = PublishedFactor::test_publication(name, source);
+        for params in [
+            BTreeMap::new(),
+            BTreeMap::from([
+                ("period".into(), Integer(3)),
+                ("ma_type".into(), Integer(0)),
+                ("upper_multiplier".into(), Param("1.25".parse().unwrap())),
+                ("lower_multiplier".into(), Param("2.5".parse().unwrap())),
+            ]),
+        ] {
+            let build = PreparedBuild::new(&"a".repeat(64), &published, source, &params).unwrap();
+            build.certify().unwrap_or_else(|e| panic!("{name} {e:?}"));
+            let expr = build.expression();
+            let mut pages = expr.vector_pages().unwrap();
+            let suite = CaseSuite::for_expression(expr).unwrap();
+            let (columns, expected) = verified_vector(expr, &suite.primary).unwrap();
+            let mut values = Vec::new();
+            for v in &columns["close"] {
+                values.extend(
+                    pages
+                        .evaluate(&BTreeMap::from([("close".into(), vec![v.clone()])]))
+                        .unwrap(),
+                );
+            }
+            assert_eq!(values, expected);
+        }
+        assert!(
+            PreparedBuild::new(
+                &"a".repeat(64),
+                &published,
+                source,
+                &BTreeMap::from([("ma_type".into(), Integer(1))])
+            )
+            .is_err()
+        );
+        let mut bad: Value =
+            onlyalpha_json::parse_record(source.as_bytes(), super::SOURCE_LIMIT).unwrap();
+        bad["expression"] = json!("$close");
+        assert!(super::DeclaredAsset::read(name, &onlyalpha_json::compact_text(&bad)).is_err());
     }
 }
 
@@ -858,7 +952,7 @@ fn certificate_vector(
     use onlyalpha_operators::algebra::Operator;
     let recursive = expr.instructions().iter().any(|step| {
         matches!(step,Instruction::Op{kernel,..}
-        if matches!(kernel.operator(), Operator::WilderFilter|Operator::ExponentialFilter))
+        if matches!(kernel.operator(), Operator::WilderFilter|Operator::ExponentialFilter|Operator::ExactRollingStd))
     });
     if len <= PAGE || !recursive {
         return calculate(expr.evaluate_vector(columns));

@@ -414,7 +414,23 @@ async fn negotiates_and_filters_the_actual_catalog() {
         if name == "backtest_signals" {
             assert_eq!(
                 properties["filter"]["enum"],
-                json!(["ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER"])
+                json!([
+                    "ALL",
+                    "OPEN",
+                    "CLOSE",
+                    "FILLED",
+                    "UNFILLED",
+                    "NO_ORDER",
+                    "CANCELLED",
+                    "EXPIRED",
+                    "REJECTED",
+                    "PENDING_TIMEOUT",
+                    "REVERSE_ENTRY",
+                    "TAKE_PROFIT",
+                    "STOP_LOSS",
+                    "MAX_HOLDING",
+                    "SIGNAL_EXIT"
+                ])
             );
         }
         if matches!(name, "compare_backtests" | "compare_research") {

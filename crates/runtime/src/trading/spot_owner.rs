@@ -307,6 +307,28 @@ where
         .map(Some)
     }
 
+    fn cancel_open(
+        &mut self,
+        order: &onlyalpha_strategy::callback::OpenOrder,
+        reason: &'static str,
+        at: &OnlyTimestamp,
+    ) -> Result<BrokerCommand> {
+        let request = self.session.strategy_cancel_request(order, reason, at)?;
+        let payload = json!({"schema_version":1,"order":request.order_id().value(),
+            "request_id":request.request_id().value(),"reason":request.reason()});
+        self.session.apply(&TradingInput::from_record(
+            self.input(at, "CANCEL", payload)?,
+        )?)?;
+        let command = self
+            .session
+            .cash_cancel_command(&self.scope, request.request_id())
+            .map_err(boundary)?;
+        if command.cancel_request().as_ref() != Some(&request) {
+            return Err(error("MEMORY_SPOT_CANCEL_CONFLICT"));
+        }
+        Ok(command)
+    }
+
     fn admit(&mut self, intent: &OrderIntent, at: &OnlyTimestamp) -> Result<Admission> {
         if self.session.reconciling_venue_facts().next().is_some()
             && intent.side().as_str() == "BUY"

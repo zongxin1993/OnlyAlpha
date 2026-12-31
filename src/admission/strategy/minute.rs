@@ -84,7 +84,7 @@ pub(crate) fn minute_factors(
         let field = &record[name];
         let factor = frozen_factor(name, field)?;
         let expr = factor.expression.expr();
-        if is_blend(entry) || is_threshold(entry) {
+        if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
             weighted::nodes(expr)?;
             if expr.minimum_observations() > count {
                 return Err(Error::Conflict);
@@ -110,11 +110,18 @@ pub(crate) fn minute_factors(
 
 pub(super) fn threshold_parameters(definition: &StrategyDefinition, entry: &str) -> Result<()> {
     let quantity = match entry {
-        SPOT_THRESHOLD_ENTRY => "target_quantity",
-        USDM_THRESHOLD_ENTRY => "quantity",
+        SPOT_THRESHOLD_ENTRY | SPOT_DUAL_ENTRY => "target_quantity",
+        USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY => "quantity",
         _ => return Err(Error::Invalid),
     };
     let params = definition.params();
+    if is_dual(entry) {
+        if !trade_fields(params, quantity, 7) {
+            return Err(Error::Invalid);
+        }
+        onlyalpha_strategy::weighted::DualSignals::new(params).map_err(|_| Error::Invalid)?;
+        return Ok(());
+    }
     if !trade_fields(
         params,
         quantity,
@@ -147,7 +154,10 @@ pub(super) fn trade_fields(
     quantity: &str,
     count: usize,
 ) -> bool {
-    params.len() == count
+    let managed = onlyalpha_strategy::management::Management::count(params);
+    (count != 1 || managed == 0)
+        && onlyalpha_strategy::management::Management::parse(params).is_ok()
+        && params.len() == count + managed
         && matches!(params.get(quantity),Some(StrategyParameter::Decimal(q)) if !q.is_zero()&&!q.is_negative())
         && (count == 1 || onlyalpha_strategy::limits::CloseOffsets::from_params(params).is_ok())
 }
@@ -162,19 +172,17 @@ pub(crate) fn minute_callback(
     calendar: &OnlyTradingCalendar,
 ) -> Result<(NativeInstrumentStrategy, Vec<FrozenFactor>)> {
     let valid = |id: &str| match entry {
-        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY => {
-            crate::market_source::spot_pair(id)
-        }
-        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_MEAN_ENTRY => {
-            id == crate::integration::USDM_INSTRUMENT
-        }
+        SPOT_MINUTE_ENTRY | MOVING_AVERAGE_ENTRY | SPOT_BLEND_ENTRY | SPOT_THRESHOLD_ENTRY
+        | SPOT_DUAL_ENTRY => crate::market_source::spot_pair(id),
+        USDM_MINUTE_ENTRY | USDM_BLEND_ENTRY | USDM_THRESHOLD_ENTRY | USDM_DUAL_ENTRY
+        | USDM_MEAN_ENTRY => id == crate::integration::USDM_INSTRUMENT,
         _ => false,
     };
     let parsed = StrategyDefinition::from_record(definition).map_err(|_| Error::Invalid)?;
     let times = if is_blend(entry) {
         blend_weights(&parsed, entry)?;
         None
-    } else if is_threshold(entry) {
+    } else if is_threshold(entry) || is_dual(entry) {
         threshold_parameters(&parsed, entry)?;
         None
     } else if entry == USDM_MEAN_ENTRY {
@@ -581,7 +589,7 @@ mod tests {
             crate::runtime_generation::minute_rule_binding(&installation, model, start, end)
                 .unwrap();
         let mut submitted = json!({
-            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY,SPOT_THRESHOLD_ENTRY]},"model":sample,"model_sha256":digest(&sample),
+            "release":{"profile":MINUTE_SPOT_PROFILE,"market":"BINANCE_SPOT","simulation":{"strategy_entries":[SPOT_MINUTE_ENTRY,MOVING_AVERAGE_ENTRY,SPOT_BLEND_ENTRY,SPOT_THRESHOLD_ENTRY,SPOT_DUAL_ENTRY]},"model":sample,"model_sha256":digest(&sample),
                 "market_rule":installation,"runtime_generation_fingerprint":request["generation"],"release_manifest_fingerprint":pin,"artifact_sha256":image},
             "start_ns":start,"end_ns":end,"source":request["source"],"strategy_revision":pin,"definition":definition,
             "runtime_work_id":request["run_id"],"generation":request["generation"],"factors":request["factors"],
@@ -1043,7 +1051,7 @@ mod tests {
 
             let mut submitted = submitted_window(&request, &dataset);
             submitted["strategy_revision"] = parent.clone();
-            let risk =
+            let (risk, trace) =
                 crate::publication::check_minute_report(&result, &submitted, false, 3, quantity);
             let (metadata, _) = retained(&submitted).unwrap();
             let manifest = submitted["release"]["release_manifest_fingerprint"].clone();
@@ -1068,7 +1076,7 @@ mod tests {
                 "strategy_fingerprint":definition.fingerprint(),"runtime_generation_fingerprint":metadata["generation"]});
             let mut detail = view.backtest_detail(&origin, &spec).unwrap();
             detail["statistics"] = stats;
-            (detail, dataset_id, risk)
+            (detail, dataset_id, risk, trace)
         };
         let left = execute(
             "f68216f3-2ef6-4dfd-b6ec-a2c29c82dc68",

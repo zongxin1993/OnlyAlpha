@@ -157,6 +157,21 @@ impl Totals {
             "UNFILLED" => unfilled,
             "FILLED" => filled,
             "NO_ORDER" => !triggered,
+            "CANCELLED" | "EXPIRED" | "REJECTED" => row["order_status"] == filter,
+            "PENDING_TIMEOUT" => row["lifecycle"]["terminal_reason"] == "pending-timeout",
+            "REVERSE_ENTRY" => row["lifecycle"]["terminal_reason"] == "reverse-entry",
+            "TAKE_PROFIT" => row["reason"] == "take-profit",
+            "STOP_LOSS" => row["reason"] == "stop-loss",
+            "MAX_HOLDING" => row["reason"] == "max-holding",
+            "SIGNAL_EXIT" => {
+                (row["action"] == "SELL"
+                    || (row["target_quantity"] == "0"
+                        && row["unfilled_reason"] == "SPOT_LIMIT_RULES"))
+                    && !matches!(
+                        row["reason"].as_str(),
+                        Some("take-profit" | "stop-loss" | "max-holding")
+                    )
+            }
             _ => return Err(Error::Integrity),
         })
     }
@@ -234,7 +249,7 @@ impl Signal {
             "timestamp_ns": at.to_string(), "factors": factors,
             "reason": text(&decision["reason"])?, "target_quantity": target,
             "action": null, "order_id": null, "order_status": null, "trades": [],
-            "order_quantity":null,"limit_price":null,"wait_ns":null,
+            "order_quantity":null,"limit_price":null,"wait_ns":null,"lifecycle":null,
         });
         Ok(Self {
             row,
@@ -284,6 +299,73 @@ impl Signal {
     }
 }
 
+// 单标的整单模型最多一张挂单。订单按原始受理时刻排序，跨页保留同一持仓周期编号。
+fn lifecycle(
+    snapshot: &Value,
+    observations: &[Value],
+    bars: usize,
+    cycle: &mut u64,
+) -> Result<Value> {
+    const MINUTE: i64 = 60_000_000_000;
+    let at = |key: &str| {
+        snapshot[key]["unix_nanos"]
+            .as_i64()
+            .ok_or(Error::MissingEvidence)
+    };
+    let created = at("created_at")?;
+    let terminal = at("updated_at")?;
+    let accepted = at("accepted_at")?;
+    let submitted = at("submitted_at")?;
+    ensure(created <= submitted && submitted <= accepted && accepted <= terminal)?;
+    let status = text(&snapshot["status"])?;
+    let side = text(&snapshot["side"])?;
+    let (requested, cause) = if status == "CANCELLED" {
+        let cancel = at("cancel_requested_at")?;
+        ensure((accepted..=terminal).contains(&cancel))?;
+        let first = crate::worker::minute::pages::range(observations, bars, 0..1)
+            .map_err(|_| Error::Integrity)?
+            .next()
+            .ok_or(Error::MissingEvidence)?
+            .map_err(|_| Error::Integrity)?;
+        let start = first["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+        let delta = cancel
+            .checked_sub(start)
+            .filter(|d| *d >= 0 && d % MINUTE == 0)
+            .ok_or(Error::Integrity)?;
+        let index = usize::try_from(delta / MINUTE).map_err(|_| Error::Integrity)?;
+        let row = crate::worker::minute::pages::range(observations, bars, index..index + 1)
+            .map_err(|_| Error::Integrity)?
+            .next()
+            .ok_or(Error::MissingEvidence)?
+            .map_err(|_| Error::Integrity)?;
+        let reason = text(&row["decision"]["reason"])?;
+        ensure(
+            row["timestamp_ns"] == cancel
+                && matches!(reason, "pending-timeout" | "reverse-entry")
+                && row["open_orders"][0]["request_id"] == snapshot["request_id"]["value"],
+        )?;
+        (Some(cancel), reason.to_owned())
+    } else {
+        (None, status.to_owned())
+    };
+    if side == "BUY" && status == "FILLED" {
+        *cycle += 1;
+    }
+    let holding = (side == "SELL" || status == "FILLED").then(|| cycle.to_string());
+    ensure(holding.is_none() || *cycle > 0)?;
+    // 撤单确认可能在下一根才可见。申请后不再给原委托一次撮合机会。
+    let end = requested.unwrap_or(terminal);
+    let waited = end.checked_sub(submitted).ok_or(Error::Integrity)? / MINUTE;
+    ensure(waited <= bars as i64)?;
+    let eligible = submitted.checked_add(MINUTE).filter(|t| *t <= end);
+    Ok(
+        json!({"submitted_ns":submitted.to_string(),"accepted_ns":accepted.to_string(),
+        "first_eligible_close_ns":eligible.map(|v|v.to_string()),"terminal_ns":terminal.to_string(),
+        "waiting_bars":waited.to_string(),"cancel_requested_ns":requested.map(|v| v.to_string()),"terminal_reason":cause,"cycle":holding,
+        "exit_reason":null}),
+    )
+}
+
 fn minute(
     members: &[Member],
     bars: usize,
@@ -311,6 +393,14 @@ fn minute(
             .as_i64()
             .ok_or(Error::Integrity)?;
         ensure(by_time.insert(time, snapshot).is_none())?;
+    }
+    let mut cycle = 0;
+    let mut timelines = BTreeMap::new();
+    for (at, order) in &by_time {
+        timelines.insert(
+            *at,
+            lifecycle(order, array(&observations)?, bars, &mut cycle)?,
+        );
     }
     crate::worker::minute::pages::range(array(&observations)?, bars, range)
         .map_err(|_| Error::Integrity)?
@@ -390,6 +480,11 @@ fn minute(
                     && decimal(&intent["price"])? == decimal(&order["price"]["value"])?,
             )?;
             signal.action(&intent["side"], &order["status"])?;
+            let mut life = timelines.remove(&at).ok_or(Error::MissingEvidence)?;
+            if intent["side"] == "SELL" {
+                life["exit_reason"] = row["decision"]["reason"].clone();
+            }
+            signal.row["lifecycle"] = life;
             signal.row["order_quantity"] = intent["quantity"].clone();
             signal.row["limit_price"] = intent["price"].clone();
             let id = &order["order_id"]["value"];
@@ -527,7 +622,7 @@ mod tests {
         }));
         let cause = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","input":{"factors":{"fast":{},"slow":{}}},"evidence":{"observations":observations["pages"]}});
         let envelope = json!({"body":cause,"v":1,"a":2,"b":3,"c":4});
-        let mut order = json!({"created_at":{"unix_nanos":129},"request_id":{"value":"a"},"order_id":{"value":"o"},
+        let mut order = json!({"created_at":{"unix_nanos":129},"submitted_at":{"unix_nanos":129},"accepted_at":{"unix_nanos":129},"updated_at":{"unix_nanos":130},"request_id":{"value":"a"},"order_id":{"value":"o"},
             "status":"EXPIRED","last_trade_id":null,"side":"BUY","quantity":{"value":"1.000"},"price":{"value":"18.00"}});
         let curve = json!({"rows":EconomicPages::encode((1..=129).map(|i| json!({
             "timestamp_ns":i,"nav":"10","high_water_mark":"10","drawdown":"0","account_sequence":i,"execution_prefix":i
@@ -554,6 +649,7 @@ mod tests {
         assert_eq!(
             page[2],
             json!({"timestamp_ns":"129","factors":{"fast":"19","slow":"18"},
+            "lifecycle":{"submitted_ns":"129","accepted_ns":"129","first_eligible_close_ns":null,"terminal_ns":"130","waiting_bars":"0","cancel_requested_ns":null,"cycle":null,"exit_reason":null,"terminal_reason":"EXPIRED"},
             "reason":"快线高于慢线","target_quantity":"1","action":"BUY","order_status":"EXPIRED","order_id":"o","trades":[],"unfilled_reason":"LIMIT_EXPIRED","limit_price":"18","order_quantity":"1","wait_ns":null})
         );
         let members = [
@@ -588,6 +684,48 @@ mod tests {
         assert!(read(&order).is_err());
     }
 
+    #[test]
+    fn cancellation_is_bound_to_the_original_request_and_bar() {
+        let observations = EconomicPages::encode([
+            json!({"timestamp_ns":1}),
+            json!({"timestamp_ns":60_000_000_001_i64,"decision":{"reason":"pending-timeout"},"open_orders":[{"request_id":"A"}]}),
+        ]);
+        let pages = array(&observations["pages"]).unwrap();
+        let mut order = json!({"side":"BUY","request_id":{"value":"A"},"status":"CANCELLED",
+            "created_at":{"unix_nanos":1},"submitted_at":{"unix_nanos":1},"accepted_at":{"unix_nanos":60_000_000_001_i64},"updated_at":{"unix_nanos":120_000_000_001_i64},
+            "cancel_requested_at":{"unix_nanos":60_000_000_001_i64}});
+        let mut cycle = 0;
+        let life = lifecycle(&order, pages, 2, &mut cycle).unwrap();
+        assert_eq!(life["waiting_bars"], "1");
+        assert_eq!(life["terminal_reason"], "pending-timeout");
+        assert_eq!(life["submitted_ns"], "1");
+        assert_eq!(life["accepted_ns"], "60000000001");
+        assert_eq!(life["terminal_ns"], "120000000001");
+        order["submitted_at"]["unix_nanos"] = json!(60_000_000_002_i64);
+        assert!(lifecycle(&order, pages, 2, &mut cycle).is_err());
+        order["submitted_at"]["unix_nanos"] = json!(1);
+        assert_eq!(cycle, 0);
+        order["request_id"]["value"] = json!("B");
+        assert!(lifecycle(&order, pages, 2, &mut cycle).is_err());
+        order["request_id"]["value"] = json!("A");
+        order["cancel_requested_at"] = Value::Null;
+        assert!(lifecycle(&order, pages, 2, &mut cycle).is_err());
+    }
+
+    #[test]
+    fn rejected_exit_keeps_its_decision_reason_without_an_order() {
+        let row = json!({"order_id":null,"action":null,"order_status":null,"reason":"stop-loss","unfilled_reason":"SPOT_LIMIT_RULES"});
+        let mut totals = Totals::default();
+        assert!(totals.observe(&row, "STOP_LOSS").unwrap());
+        let mut blocked = row;
+        blocked["target_quantity"] = json!("0");
+        assert!(!totals.observe(&blocked, "SIGNAL_EXIT").unwrap());
+        blocked["reason"] = json!("exit");
+        assert!(totals.observe(&blocked, "SIGNAL_EXIT").unwrap());
+        blocked["unfilled_reason"] = json!("NO_ORDER");
+        assert!(!totals.observe(&blocked, "SIGNAL_EXIT").unwrap());
+        assert_eq!(totals.summary().unwrap()["order_count"], "0");
+    }
     #[test]
     fn empty_rates_and_order_denominator_distinguish_no_signal_and_rejections() {
         let mut totals = Totals::default();
@@ -630,7 +768,7 @@ mod tests {
             "decision":{"reason":"open","target_quantity":null},
             "intent":{"reason":"open","side":"BUY","quantity":"1","price":"21"}})]);
         let cause = json!({"input":{"factors":{"close":{}}},"contract":"ONLYALPHA_MINUTE_CAUSAL_V2","evidence":{"observations":observations["pages"]}});
-        let order = json!({"created_at":{"unix_nanos":1},"order_id":{"value":"o"},"side":"BUY","status":"FILLED",
+        let order = json!({"created_at":{"unix_nanos":1},"submitted_at":{"unix_nanos":1},"accepted_at":{"unix_nanos":1},"updated_at":{"unix_nanos":60000000001_i64},"order_id":{"value":"o"},"side":"BUY","status":"FILLED",
             "quantity":{"value":"1.0"},"price":{"value":"21.00"},"metadata":{"reason_code":"open"},"last_trade_id":{"value":"t"}});
         let members = [
             member(
@@ -649,7 +787,7 @@ mod tests {
             out.unwrap()
         };
         assert!(read().finish().is_err());
-        let mut fill = json!({"order_id":"o","trade_id":"wrong","side":"BUY","quantity":"1.000","applied_ns":"40"});
+        let mut fill = json!({"order_id":"o","trade_id":"wrong","side":"BUY","quantity":"1.000","applied_ns":"60000000001"});
         assert!(read().attach(fill.clone()).is_err());
         fill["trade_id"] = json!("t");
         let mut signal = read();
@@ -657,7 +795,9 @@ mod tests {
         assert_eq!(
             signal.finish().unwrap(),
             json!({"timestamp_ns":"1","factors":{"close":"20"},
-            "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill],"limit_price":"21","order_quantity":"1","wait_ns":"39"})
+            "reason":"open","target_quantity":null,"action":"BUY","order_id":"o","order_status":"FILLED","trades":[fill],"limit_price":"21","order_quantity":"1","wait_ns":"60000000000",
+                "lifecycle":{"submitted_ns":"1","accepted_ns":"1","first_eligible_close_ns":"60000000001","terminal_ns":"60000000001",
+                "cancel_requested_ns":null,"waiting_bars":"1","cycle":"1","terminal_reason":"FILLED","exit_reason":null}})
         );
     }
 

@@ -40,9 +40,17 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 分钟策略可以使用成对的固定十进制限价 `buy_limit`、`sell_limit`，或成对的整数基点 `buy_offset_bps`、`sell_offset_bps`。每个偏移须大于 −10000。信号触发时，以刚闭合的成交柱收盘价乘以（10000 + 对应偏移）再除以 10000。按该市场冻结的价格网格，买入向下取整，卖出向上取整。两市均检查价格、数量和名义金额等规则。委托价格一经确定就保持不变，最早从下一根柱开始撮合。
 
-[双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。反向目标遇到已有在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
+[双均线作者示例](../examples/strategy/moving_average_strategy.rs)也可绑定到现货分钟模型。按[冻结步骤](manual-backtest-strategy-validation.md#现货分钟双均线)选定快慢均线、目标数量和限价。任一信号预热未完成或两线持平时维持。快线较高时目标为指定总量，较低时目标为零。持续同向信号只补缺口。默认遇到反向在途委托时记录阻塞。最后一根收盘时仍可决策，模拟规则的右开终点按微秒精度包含该收盘时刻，行情窗口不延长。该分钟双均线模型在窗口终点后 1 纳秒的最终排空阶段明确到期剩余 GTC 限价单，返回 `EXPIRED` 并释放预留。保留实际持仓，最后一根发出的委托没有后续行情可供成交。
 
 两市场均支持快、慢线各自选择 SMA 或 EMA，周期至少为 2，快线周期小于慢线周期。[永续双均线](../examples/strategy/moving_average_usdm_strategy.rs)在空仓且快线较高时按 `quantity` 开多，快线较低时按实际持仓只减仓。缺值、相等或在途时维持。
+
+[现货独立开平](../examples/strategy/dual_spot_strategy.rs)和[永续独立开平](../examples/strategy/dual_usdm_strategy.rs)各绑定两项信号。空仓时等两项均就绪，再按 `entry_direction` 比较 `entry_signal` 与 `open_threshold`。持有多仓后只按 `exit_direction` 比较 `exit_signal` 与 `close_threshold`。方向 1 表示严格大于，−1 表示严格小于。阈值各用本信号的单位。MACD 金叉开仓、死叉平仓时，两项方向都设 1，两项阈值都设 0.5。
+
+分钟限价策略可分别启用下列整数参数，省略时不启用。它们随策略一起冻结，修改后须重新发布。
+
+- `max_pending_bars` 为正整数。下单当根不计，下一根是第一次撮合机会。第 N 根撮合完成后仍有余单才申请撤单。缺省按 GTC 保留至期末。
+- `cancel_on_reverse` 取 0 或 1。设为 1 时，平仓信号可以撤回尚未成交的买单。同一根优先处理到期撤单。撤单期间不补发，确认后按实际仓位重新决策。订单状态未知时等待核对。
+- `stop_loss_bps` 取 1 至 9999，`take_profit_bps` 为正整数。按已成交仓位平均成本和已闭合成交柱的收盘价比较，达到阈值即触发。费用和资金费单独入账。持仓成交可见当根计为 0，之后每根加 1，达到正整数 `max_holding_bars` 时退出。没有挂单时依次检查止损、止盈、最长持仓和原平仓信号。退出仍发限价单，最早下一根撮合，不从高低价推断柱内触发顺序。
 
 [单因子现货](../examples/strategy/threshold_spot_strategy.rs)和[单因子永续](../examples/strategy/threshold_usdm_strategy.rs)绑定一个已认证的 `signal`。默认高于 `open_threshold` 时空仓开多，低于 `close_threshold` 时平多。两个阈值使用因子本身的单位，可为负数。默认方向或显式指定 `signal_direction=1` 时开仓阈值不得小于平仓阈值。指定 `signal_direction=-1` 时开仓阈值不得大于平仓阈值，严格低于开仓阈值开多，严格高于平仓阈值平多。等于边界、预热缺值、区间内或有未完成委托时维持。阈值变化须重新发布。
 

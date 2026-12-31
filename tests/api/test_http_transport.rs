@@ -897,6 +897,11 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
         if page == "BacktestSignals" {
             keys.push("summary");
             assert_eq!(props["filter"]["$ref"], "#/components/schemas/SignalFilter");
+            assert_eq!(schemas["SignalFilter"]["enum"], json!([
+                    "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
+                    "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
+                    "TAKE_PROFIT", "STOP_LOSS", "MAX_HOLDING", "SIGNAL_EXIT"
+                ]));
             fields("SignalSummary", &[
                 "bar_count", "trigger_count", "no_order_count", "open_count", "close_count",
                 "order_count", "filled_count", "expired_count", "fill_rate", "expiry_rate",
@@ -950,6 +955,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "same_strategy_revision",
             "changed_strategy_parameters",
             "changed_factor_bindings",
+            "first_divergence",
             "differences",
         ],
     );
@@ -1219,8 +1225,15 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             "spearman",
         ],
     );
+    fields("OrderLifecycle", &[
+        "submitted_ns", "accepted_ns", "first_eligible_close_ns", "waiting_bars",
+        "cancel_requested_ns", "terminal_ns", "terminal_reason", "cycle", "exit_reason",
+    ]);
+    fields("BacktestDivergence", &[
+        "signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+    ]);
     fields(
-        "BacktestSignalRow",&["timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
+        "BacktestSignalRow",&["lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
     fields(
         "BacktestSignal",
         &[

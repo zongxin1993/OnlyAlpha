@@ -22,7 +22,8 @@ impl VerifiedFactor {
         let plan = &self.plan;
         let expr = plan.expression();
         // 分钟入口的原始输入在核对发布时已经校验，不得伪造额外的算子节点。
-        let nodes = if is_blend(entry) || is_threshold(entry) || is_average(entry) {
+        let nodes = if is_blend(entry) || is_threshold(entry) || is_dual(entry) || is_average(entry)
+        {
             weighted::nodes(expr)?
         } else {
             json!([{"index":0,"field":"close"}])
@@ -51,7 +52,7 @@ impl VerifiedFactor {
             "bound_program":certificate["bound_program"],
             "nodes":nodes,
         });
-        if is_blend(entry) || is_threshold(entry) {
+        if is_blend(entry) || is_threshold(entry) || is_dual(entry) {
             evidence["minimum_observations"] = json!(expr.minimum_observations());
         }
         Ok(evidence)

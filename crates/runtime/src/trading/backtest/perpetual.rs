@@ -9,7 +9,7 @@ use crate::{
     CompletedSession, EventOutcome, OnlyAlphaRuntime, RunBinding, RunConfiguration, Session,
     StrategyPort, TradingEvent, TradingRunError, TradingRunState, TradingTask,
     trading::{
-        VirtualEvents,
+        InstrumentProposal, VirtualEvents,
         callback::{FrozenFactor, InstrumentCallback},
         execution::VirtualExecution,
         perpetual_owner::PerpetualSessionOwner,
@@ -252,13 +252,13 @@ impl StrategyPort for PerpetualStrategy<'_> {
         Err(err("PERPETUAL_ORDER_VIEW_REQUIRED"))
     }
 
-    fn decide_with_orders(
+    fn propose(
         &self,
         instrument: &OnlyInstrumentId,
         factors: &[NamedFactor],
         account: &ReadonlyAccountState,
         open_orders: &dyn Fn() -> Result<Vec<OpenOrder>, Error>,
-    ) -> Result<Vec<OrderIntent>, Error> {
+    ) -> Result<InstrumentProposal, Error> {
         let at = account.timestamp();
         let observed = self
             .replay
@@ -303,7 +303,12 @@ impl StrategyPort for PerpetualStrategy<'_> {
             };
             observe(&factors, account, &orders, &decision, &identity)?;
         }
-        Ok(decision.order_intent().cloned().into_iter().collect())
+        if let Some(reason) = decision.cancel_reason() {
+            return Ok(InstrumentProposal::Cancel(reason));
+        }
+        Ok(InstrumentProposal::Intents(
+            decision.order_intent().cloned().into_iter().collect(),
+        ))
     }
 }
 
@@ -375,7 +380,8 @@ impl OnlyAlphaRuntime {
             "account":config["account"], "gateway":config["gateway"],
             "generation":config["generation"], "runtime_kind":"BACKTEST"
         })))?;
-        let callback = InstrumentCallback::new(request.strategy, request.factors)?;
+        let callback =
+            InstrumentCallback::new(request.strategy, request.factors)?.with_order_management()?;
         let factors = callback.bound_factors();
         let venue_pin = view.venue_pin(request.terminal_at);
         let kernel = run["kernel_artifact"]
@@ -448,7 +454,10 @@ impl OnlyAlphaRuntime {
             request.configuration,
             factors,
             PerpetualStrategy {
-                tick: if definition.params().contains_key("buy_offset_bps") {
+                tick: if ["buy_offset_bps", "take_profit_bps", "stop_loss_bps"]
+                    .iter()
+                    .any(|k| definition.params().contains_key(*k))
+                {
                     Some(
                         super::boundary(
                             onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(

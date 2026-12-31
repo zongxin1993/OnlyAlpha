@@ -1195,6 +1195,51 @@ impl Session {
             .collect::<Result<Vec<_>, Error>>()?;
         crate::trading::portfolio::PortfolioBook::new(account, orders, eligible)
     }
+    pub(crate) fn strategy_cancel_request(
+        &self,
+        open: &onlyalpha_strategy::callback::OpenOrder,
+        reason: &str,
+        at: &OnlyTimestamp,
+    ) -> Result<onlyalpha_domain::execution::OnlyCancelOrderRequest, Error> {
+        use onlyalpha_domain::{
+            enums::OnlyOrderStatus,
+            execution::{OnlyCancelOrderRequest, OnlyOrderSnapshot},
+        };
+        let (cluster, book) = self.portfolio_context(at)?;
+        let Some([id]) = book["active_order_ids"].as_array().map(Vec::as_slice) else {
+            return Err(error("TRADING_CANCEL_OPEN_ORDER"));
+        };
+        let id = id
+            .as_str()
+            .ok_or_else(|| error("TRADING_CANCEL_OPEN_ORDER"))?;
+        let order = OnlyOrderSnapshot::from_record(&self.order(cluster, id)?)
+            .map_err(|e| Error(e.to_string()))?;
+        if order.request_id() != &open.request_id
+            || order.instrument_id() != &open.instrument
+            || !matches!(
+                order.status(),
+                OnlyOrderStatus::Accepted | OnlyOrderStatus::PartiallyFilled
+            )
+            || matches!(
+                self.state.order_submission(cluster, id)?.as_str(),
+                "UNKNOWN" | "RECONCILING"
+            )
+        {
+            return Err(error("TRADING_CANCEL_OPEN_ORDER"));
+        }
+        let digest = fingerprint(&json!([
+            open.request_id.value(),
+            reason,
+            at.unix_nanos().to_string()
+        ]));
+        OnlyCancelOrderRequest::from_record(&json!({
+            "schema_version":1,"order_id":order.order_id().to_record(),
+            "request_id":{"schema_version":1,"value":format!("CANCEL-{digest}")},
+            "reason":reason,"metadata":{}
+        }))
+        .map_err(|e| Error(e.to_string()))
+    }
+
     pub fn order(&self, cluster: &str, order: &str) -> Result<Value, Error> {
         self.ready()?;
         self.state.order(cluster, order)

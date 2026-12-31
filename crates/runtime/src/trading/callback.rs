@@ -52,6 +52,10 @@ impl FrozenFactor {
 
 /// 在统一事件因子引擎与冻结的单标的策略端口之间装配同一份输入契约。
 pub struct InstrumentCallback<'a> {
+    management: Option<(
+        onlyalpha_strategy::management::Management,
+        std::cell::RefCell<onlyalpha_strategy::management::OrderClock>,
+    )>,
     strategy: &'a dyn CallbackStrategy,
     factors: BTreeMap<&'a str, &'a FrozenFactor>,
 }
@@ -90,7 +94,17 @@ impl<'a> InstrumentCallback<'a> {
         Ok(Self {
             strategy,
             factors: bound,
+            management: None,
         })
+    }
+
+    pub(super) fn with_order_management(mut self) -> Result<Self> {
+        let rules = onlyalpha_strategy::management::Management::parse(self.definition().params())
+            .map_err(boundary)?;
+        if rules != Default::default() {
+            self.management = Some((rules, Default::default()));
+        }
+        Ok(self)
     }
 
     pub(super) fn strategy(&self) -> &dyn CallbackStrategy {
@@ -194,7 +208,17 @@ impl<'a> InstrumentCallback<'a> {
             account: account.into(),
             params: definition.params(),
         };
-        self.strategy.on_bar(&context).map_err(boundary)
+        let decision = self.strategy.on_bar(&context).map_err(boundary)?;
+        if let Some((rules, clock)) = &self.management {
+            return clock
+                .borrow_mut()
+                .apply(*rules, &context, decision)
+                .map_err(boundary);
+        }
+        if decision.cancel_reason().is_some() {
+            return Err(error("TRADING_CANCEL_UNAVAILABLE"));
+        }
+        Ok(decision)
     }
 }
 

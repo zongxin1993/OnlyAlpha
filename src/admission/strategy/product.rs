@@ -24,7 +24,11 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         parameters["open_at_ns"] = json!("integer");
         parameters["close_at_ns"] = json!("integer");
     }
-    if is_threshold(entry) {
+    if is_dual(entry) {
+        parameters["entry_direction"] = json!("integer");
+        parameters["exit_direction"] = json!("integer");
+    }
+    if is_threshold(entry) || is_dual(entry) {
         parameters["open_threshold"] = json!("decimal");
         parameters["close_threshold"] = json!("decimal");
     }
@@ -40,6 +44,9 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         result["optional_parameters"] = json!({"signal_direction":"integer"});
     } else if is_blend(entry) {
         result["optional_parameters"] = json!({"open_threshold":"decimal","close_threshold":"decimal","signal_direction":"integer"});
+    }
+    for name in onlyalpha_strategy::management::PARAMETERS {
+        result["optional_parameters"][name] = json!("integer");
     }
     Ok(result)
 }
@@ -90,12 +97,19 @@ fn parse_trade_parameters(
         .as_object()
         .ok_or(Error::Corrupt)?
         .clone();
+    for name in onlyalpha_strategy::management::PARAMETERS {
+        if values.contains_key(name) {
+            required.insert(name.to_string(), json!("integer"));
+        }
+    }
     if (is_blend(entry) || is_threshold(entry)) && values.len() != required.len() {
         required.extend(
             rules["optional_parameters"]
                 .as_object()
                 .ok_or(Error::Corrupt)?
-                .clone(),
+                .iter()
+                .filter(|(k, _)| !onlyalpha_strategy::management::PARAMETERS.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone())),
         );
     }
     if values.contains_key("buy_offset_bps") || values.contains_key("sell_offset_bps") {
@@ -123,8 +137,13 @@ fn parse_trade_parameters(
         let parameter = if tag == "integer" {
             let n = raw.parse::<i64>().map_err(|_| Error::Invalid)?;
             if n.to_string() != raw
-                || (if name == "signal_direction" {
+                || (if matches!(
+                    name.as_str(),
+                    "signal_direction" | "entry_direction" | "exit_direction"
+                ) {
                     !matches!(n, -1 | 1)
+                } else if onlyalpha_strategy::management::PARAMETERS.contains(&name.as_str()) {
+                    false
                 } else if name.ends_with("_offset_bps") {
                     n <= -10000
                 } else {
@@ -148,13 +167,16 @@ fn parse_trade_parameters(
         };
         params.insert(name.to_owned(), parameter);
     }
+    onlyalpha_strategy::management::Management::parse(&params).map_err(|_| Error::Invalid)?;
     if let (Some(StrategyParameter::Integer(open)), Some(StrategyParameter::Integer(close))) =
         (params.get("open_at_ns"), params.get("close_at_ns"))
         && open >= close
     {
         return Err(Error::Invalid);
     }
-    if is_threshold(entry) {
+    if is_dual(entry) {
+        onlyalpha_strategy::weighted::DualSignals::new(&params).map_err(|_| Error::Invalid)?;
+    } else if is_threshold(entry) {
         onlyalpha_strategy::weighted::thresholds(&params).map_err(|_| Error::Invalid)?;
     } else if is_blend(entry) {
         onlyalpha_strategy::weighted::blend_thresholds(&params).map_err(|_| Error::Invalid)?;
@@ -403,7 +425,7 @@ pub(crate) fn validate_research_strategy(body: &Value) -> Result<()> {
     let entry = text(&body["target"]["entry_point"])?;
     parse_trade_parameters(body, &rules, entry)?;
     let refs = crate::admission::strategy_view::references(body)?;
-    if !(is_average(entry) || is_threshold(entry))
+    if !(is_average(entry) || is_threshold(entry) || is_dual(entry))
         || !refs
             .keys()
             .copied()
@@ -453,10 +475,13 @@ async fn from_research(
         }
         studies.insert(alias, (study, attempt, hold));
     }
-    if let (Some((fast, _, _)), Some((slow, _, _))) = (studies.get("fast"), studies.get("slow"))
-        && (fast.revisions != slow.revisions
-            || fast.info["start_ns"] != slow.info["start_ns"]
-            || fast.info["end_ns"] != slow.info["end_ns"])
+    // 两种双信号策略均固定两份有序行情来源，不能只校验别名或窗口长度。
+    if let Some((first, _, _)) = studies.values().next()
+        && studies.values().skip(1).any(|(other, _, _)| {
+            first.revisions != other.revisions
+                || first.info["start_ns"] != other.info["start_ns"]
+                || first.info["end_ns"] != other.info["end_ns"]
+        })
     {
         return Err(admission_error(Error::Conflict));
     }
@@ -619,6 +644,61 @@ pub(super) mod tests {
     }
     fn descriptor(entry: &str) -> Value {
         json!({"entry_point":entry,"artifact_sha256":"a".repeat(64)})
+    }
+
+    #[test]
+    fn dual_research_opens_exact_sources_and_freezes_independent_conditions() {
+        use crate::admission::strategy_view::tests::{FAST, SLOW};
+        for (entry, market, id, qty) in [
+            (
+                SPOT_DUAL_ENTRY,
+                "SPOT",
+                "BTCUSDT.BINANCE",
+                "target_quantity",
+            ),
+            (
+                USDM_DUAL_ENTRY,
+                "USDM",
+                crate::integration::USDM_INSTRUMENT,
+                "quantity",
+            ),
+        ] {
+            let (base, mut sources) = inputs();
+            let mut plan = json!({"target":{"entry_point":entry,"market":market,"instrument_id":id},
+                "strategy_parameters":{"entry_direction":{"integer":"-1"},"exit_direction":{"integer":"1"},
+                    "open_threshold":{"decimal":"-5"},"close_threshold":{"decimal":"3"},
+                    "buy_offset_bps":{"integer":"10"},"sell_offset_bps":{"integer":"-15"}},
+                "factors":{"entry_signal":base["factors"]["fast"],"exit_signal":base["factors"]["slow"]},"blend":null});
+            plan["strategy_parameters"][qty] = json!({"decimal":"0.002"});
+            let mut request = json!({"target":plan["target"],"strategy_parameters":plan["strategy_parameters"],
+                "research":[{"alias":"exit_signal","run_id":SLOW,"publication_fingerprint":"1".repeat(64)},
+                            {"alias":"entry_signal","run_id":FAST,"publication_fingerprint":"2".repeat(64)}]});
+            validate_research_strategy(&request).unwrap();
+            request["research"][0]["run_id"] = json!(FAST);
+            request["research"][0]["publication_fingerprint"] = json!("2".repeat(64));
+            validate_research_strategy(&request).unwrap();
+            request["research"][0]["alias"] = json!("slow");
+            assert!(validate_research_strategy(&request).is_err());
+            let factors = BTreeMap::from([
+                ("entry_signal".into(), sources.remove("fast").unwrap()),
+                ("exit_signal".into(), sources.remove("slow").unwrap()),
+            ]);
+            let callback =
+                assemble(&plan, descriptor(entry), &plan["factors"], None, &factors).unwrap();
+            let restored = editor::editable(&callback).unwrap();
+            assert_eq!(restored["target"]["market"], format!("BINANCE_{market}"));
+            assert_eq!(restored["strategy_parameters"], plan["strategy_parameters"]);
+            assert_eq!(
+                restored["factors"]["entry_signal"]["parameters"]["period"],
+                json!({"integer":"5"})
+            );
+            assert_eq!(
+                restored["factors"]["exit_signal"]["parameters"]["period"],
+                json!({"integer":"20"})
+            );
+            plan["strategy_parameters"]["entry_direction"] = json!({"integer":"0"});
+            assert!(validate_strategy_plan(&plan).is_err());
+        }
     }
 
     #[test]
@@ -859,6 +939,28 @@ pub(super) mod tests {
             assert_eq!(build(&plan, &saved), Err(Error::Conflict));
         }
     }
+    #[test]
+    fn optional_order_parameters_keep_the_full_frozen_plan() {
+        let (mut plan, _) = inputs();
+        let rules = strategy_requirements(&plan["target"]).unwrap();
+        for (k, n) in [
+            ("max_pending_bars", "2"),
+            ("cancel_on_reverse", "1"),
+            ("take_profit_bps", "80"),
+            ("stop_loss_bps", "30"),
+            ("max_holding_bars", "60"),
+        ] {
+            assert_eq!(rules["optional_parameters"][k], "integer");
+            plan["strategy_parameters"][k] = json!({"integer":n});
+            validate_strategy_plan(&plan).unwrap();
+            let mut bad = plan.clone();
+            bad["strategy_parameters"][k] = json!({"integer":"-1"});
+            assert!(validate_strategy_plan(&bad).is_err());
+        }
+        plan["strategy_parameters"]["hold_bars"] = json!({"integer":"1"});
+        assert!(validate_strategy_plan(&plan).is_err());
+    }
+
     #[test]
     fn reject_wrong_market_noncanonical_prices_and_invalid_signal_times() {
         let (mut plan, _) = inputs();

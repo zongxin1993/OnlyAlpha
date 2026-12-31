@@ -30,17 +30,29 @@ V4 原准备在 V3 已封存输入上增加必填的 `market`，并将 `profile`
 {"request_id":"spot_input_1","op":"describe_private_strategy_callback","body":{"entry_point":"weighted_spot_strategy","market":"SPOT","instrument_id":"BTCUSDT.BINANCE"}}
 ```
 
-现货可选 `moving_average_strategy`、`official_minute_spot_round_trip`、`threshold_spot_strategy` 和 `weighted_spot_strategy`，标的为受支持的币安 USDT 现货交易对。USD-M 永续使用 `USDM` 和 `BTCUSDT-PERP.BINANCE`，入口为 `official_minute_usdm_day_long`、`threshold_usdm_strategy` 或 `weighted_usdm_strategy`。字段缺失、市场与入口或标的不符、夹带自填指纹均拒绝。
+现货使用 `SPOT` 和受支持的币安 USDT 现货交易对。USD-M 永续使用 `USDM` 和 `BTCUSDT-PERP.BINANCE`。按下表选取回调入口。字段缺失、市场与入口或标的不符、夹带自填指纹均拒绝。
+
+| 策略 | 现货 | USD-M 永续 |
+|---|---|---|
+| 定时开平 | `official_minute_spot_round_trip` | `official_minute_usdm_day_long` |
+| 双均线 | `moving_average_strategy` | `moving_average_usdm_strategy` |
+| 单因子阈值 | `threshold_spot_strategy` | `threshold_usdm_strategy` |
+| 独立开平 | `dual_spot_strategy` | `dual_usdm_strategy` |
+| 权重组合 | `weighted_spot_strategy` | `weighted_usdm_strategy` |
 
 回复在原工件信息外增加 `input_binding`。组装草稿时，把其中的 `universe_sha256`、`bar_semantic_sha256`、`calendar_version`、`visibility_policy_sha256` 和回复中的 `artifact_sha256` 分别填入 `callback.definition` 同名字段，勿把 `input_binding` 或 `artifact_sha256` 留在 `callback` 顶层。这些输入只适用于分钟回放。查询不证明行情存在或已获授权，也不保存草稿、发布策略或取得回测资格。
 
 #### 现货分钟双均线
 
-现货与永续分钟签发清单的 `simulation.strategy_entries` 分别列出对应市场的定时、双均线、单因子阈值和组合策略。双均线使用[现货入口](../examples/strategy/moving_average_strategy.rs)或[永续入口](../examples/strategy/moving_average_usdm_strategy.rs)。签发清单与当前映像、实际回调工件及市场必须匹配，旧清单不能授权新增入口。
+现货与永续分钟签发清单的 `simulation.strategy_entries` 分别列出对应市场的定时、双均线、单因子阈值、独立开平和组合策略。双均线使用[现货入口](../examples/strategy/moving_average_strategy.rs)或[永续入口](../examples/strategy/moving_average_usdm_strategy.rs)。签发清单与当前映像、实际回调工件及市场必须匹配，旧清单不能授权新增入口。
 
 1. 确认并发布收盘均线因子，按[因子构建](factor-program.md)分别认证快慢周期。例如将 [SMA](../examples/tb-lib/indicator/sma.json) 的 `period` 分别绑定为整数 5 和 20。即使两者同属一个因子修订，也须核对各自的 READY 证书、规范表达式和参数。 两条线可分别使用 SMA 或 [EMA](../examples/tb-lib/indicator/ema.json)，两个周期均须至少为 2。
 2. 通过 `describe_private_strategy_callback` 按市场选择 `moving_average_strategy` 或 `moving_average_usdm_strategy`。在 `save_private_strategy_draft` 的 `callback.factor_publications` 中按 `fast`、`slow` 各填入 `factor_id`、`confirmation_command_id`、`publication_command_id` 和 `parameters`。定义中按别名绑定修订及 `expression_sha256`，两项均取各自参数对应的 `build_factor` 或 `observe_factor_ready` 回执。参数化资产取 [FrozenFactor::expression_sha256](../crates/runtime/src/trading/callback.rs) 的绑定摘要，普通公式取规范文本的 SHA-256。现货数量 `target_quantity` 或永续数量 `quantity` 为正十进制参数。按[分钟策略规则](strategy.md#分钟回测策略)填写固定或相对限价，不带开平仓时刻。使用 `publish_private_strategy_revision` 发布策略。
 3. 经 [HTTP 或 MCP](architecture/product-transport-contracts.md) 的 `prepare_backtest` 选择该策略 ID 和修订指纹、对应市场的分钟 profile、授权行情和初始资金。原准备逐项重开因子和策略，要求快线周期严格小于慢线周期，窗口至少覆盖慢线预热。变更周期或限价须重新发布策略。确认后由统一 Runtime 按已闭合柱推进。仅在真实窗口结束后，按[期末处理](strategy.md#分钟回测策略)结清挂单。
+
+#### 独立开平信号
+
+按市场选择 `dual_spot_strategy` 或 `dual_usdm_strategy`。从研究生成策略时，用 `entry_signal` 和 `exit_signal` 指向本人同市场、同标的、同窗口且来源分段有序一致的固定发布。两个别名也可引用同一份发布，分别设置方向和阈值。预览确认各项参数和图身份后再保存、冻结。可在同一计划内填写[挂单及持仓退出条件](strategy.md#分钟回测策略)。验证时分别检查原挂单、撤单请求、终态、买卖成交数量和费用。
 
 #### 单因子阈值
 

@@ -198,9 +198,10 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                 "backtest_trades" => Kind::Trades,
                 "backtest_signals" => Kind::Signals(
                     match body.get("filter").map(text).transpose()?.unwrap_or("ALL") {
-                        name @ ("ALL" | "OPEN" | "CLOSE" | "UNFILLED" | "FILLED" | "NO_ORDER") => {
-                            name
-                        }
+                        name @ ("ALL" | "OPEN" | "CLOSE" | "UNFILLED" | "FILLED" | "NO_ORDER"
+                        | "CANCELLED" | "EXPIRED" | "REJECTED" | "PENDING_TIMEOUT"
+                        | "REVERSE_ENTRY" | "TAKE_PROFIT" | "STOP_LOSS" | "MAX_HOLDING"
+                        | "SIGNAL_EXIT") => name,
                         _ => return Err(Error::Invalid),
                     },
                 ),
@@ -332,6 +333,7 @@ impl Page<'_> {
 }
 
 struct Detail {
+    trace: Option<publication::Trace>,
     value: Value,
     risk: Option<publication::CurveRisk>,
     // 分钟行情的辅助来源、规则等也必须相同。内部身份不带入公开响应。
@@ -344,8 +346,9 @@ async fn details(
     r: &Reference<'_>,
     manager: &MemoryManager,
     curve: Option<(usize, usize)>,
+    trace: bool,
 ) -> std::result::Result<Detail, Value> {
-    let (stats, binding, dataset, risk) = {
+    let (stats, binding, dataset, risk, trace) = {
         let original = publication::read_backtest(subject, &r.run, r.fingerprint, manager)
             .await
             .map_err(read_error)?;
@@ -354,13 +357,18 @@ async fn details(
             .map(|(after, limit)| original.curve_risk(after, limit))
             .transpose()
             .map_err(read_error)?;
-        (original.statistics, original.binding, dataset, risk)
+        let trace = trace
+            .then(|| original.trace(manager))
+            .transpose()
+            .map_err(read_error)?;
+        (original.statistics, original.binding, dataset, risk, trace)
     };
     let (mut value, _, _) = backtest::report_strategy(settings, subject, &r.run, &binding, &stats)
         .await
         .map_err(admission_error)?;
     value["statistics"] = stats;
     Ok(Detail {
+        trace,
         value,
         dataset,
         risk,
@@ -408,7 +416,7 @@ pub(super) async fn read(
             .map_err(|e| read_error(e.into())),
         Query::Comparison(group) => group.read(settings, subject, manager).await,
         Query::Details(r) => {
-            let detail = details(settings, subject, &r, manager, None).await?;
+            let detail = details(settings, subject, &r, manager, None, false).await?;
             recheck(subject, &r, &detail.value).await?;
             Ok(detail.value)
         }
@@ -440,8 +448,8 @@ pub(super) async fn read(
         }
         Query::Compare(a, b) => {
             // 顺序冷读，右侧复核时不保留左侧四份原件。返回前再核对两边仍可读。
-            let left = details(settings, subject, &a, manager, None).await?;
-            let right = details(settings, subject, &b, manager, None).await?;
+            let left = details(settings, subject, &a, manager, None, true).await?;
+            let right = details(settings, subject, &b, manager, None, true).await?;
             recheck(subject, &a, &left.value).await?;
             recheck(subject, &b, &right.value).await?;
             compare(left, right).map_err(admission_error)
@@ -574,21 +582,30 @@ fn compare(left: Detail, right: Detail) -> Result<Value> {
     let deltas = same
         .then(|| differences(&a["statistics"], &b["statistics"]))
         .transpose()?;
+    let divergence = if same {
+        left.trace
+            .as_ref()
+            .ok_or(Error::MissingEvidence)?
+            .compare(right.trace.as_ref().ok_or(Error::MissingEvidence)?)
+            .map_err(|_| Error::Corrupt)?
+    } else {
+        Value::Null
+    };
     let revision = a["strategy"]["strategy_id"] == b["strategy"]["strategy_id"]
         && a["strategy"]["strategy_revision_fingerprint"]
             == b["strategy"]["strategy_revision_fingerprint"];
     Ok(
         json!({"left":a,"right":b,"same_inputs":same,"input_differences":inputs,
         "same_strategy_revision":revision,"changed_strategy_parameters":changed(parameters(a)?,parameters(b)?),
-        "changed_factor_bindings":changed(bindings(a)?,bindings(b)?),"differences":deltas}),
+        "changed_factor_bindings":changed(bindings(a)?,bindings(b)?),"differences":deltas,"first_divergence":divergence}),
     )
 }
 
 // 使用三日策略样本的冻结输入和独立复核后取得的统计。离线测试不签发数据库发布身份。
 #[cfg(test)]
 pub(crate) fn check_strategy_comparison(
-    left: (Value, String, publication::CurveRisk),
-    right: (Value, String, publication::CurveRisk),
+    left: (Value, String, publication::CurveRisk, publication::Trace),
+    right: (Value, String, publication::CurveRisk, publication::Trace),
 ) {
     assert_ne!(
         left.0["statistics"]["run_id"],
@@ -608,7 +625,8 @@ pub(crate) fn check_strategy_comparison(
         json!({"run_id":stats["run_id"],"publication_fingerprint":stats["publication_fingerprint"]})
     });
     let body = json!({"runs":runs,"cursor":null,"limit":128});
-    let mut pair = [left, right].map(|(value, dataset, risk)| Detail {
+    let mut pair = [left, right].map(|(value, dataset, risk, trace)| Detail {
+        trace: Some(trace),
         value,
         dataset,
         risk: Some(risk),
@@ -619,6 +637,7 @@ pub(crate) fn check_strategy_comparison(
             value: d.value.clone(),
             dataset: d.dataset.clone(),
             risk: d.risk.take(),
+            trace: None,
         })
         .collect();
     let matrix = comparison::Request::parse(&body)
@@ -643,6 +662,15 @@ pub(crate) fn check_strategy_comparison(
     let report = compare(left, right).unwrap();
     assert_eq!(report["same_inputs"], true);
     assert_eq!(report["same_strategy_revision"], false);
+    let d = &report["first_divergence"];
+    assert_eq!(d["signal_ns"], d["order_ns"]);
+    assert_eq!(d["trade_ns"], d["position_ns"]);
+    assert_eq!(d["trade_ns"], d["terminal_ns"]);
+    assert_eq!(
+        d["order_ns"].as_str().unwrap().parse::<i64>().unwrap() + 60_000_000_000,
+        d["trade_ns"].as_str().unwrap().parse::<i64>().unwrap()
+    );
+    assert!(d["nav_ns"].is_string() && d["fee_ns"].is_null());
     assert_eq!(report["changed_factor_bindings"], json!([]));
     assert_eq!(
         report["changed_strategy_parameters"],
@@ -690,7 +718,22 @@ mod tests {
                 .unwrap()["next_cursor"]
                 .is_null()
         );
-        for filter in ["OPEN", "CLOSE", "UNFILLED", "FILLED", "NO_ORDER"] {
+        for filter in [
+            "OPEN",
+            "CLOSE",
+            "UNFILLED",
+            "FILLED",
+            "NO_ORDER",
+            "CANCELLED",
+            "REJECTED",
+            "EXPIRED",
+            "REVERSE_ENTRY",
+            "PENDING_TIMEOUT",
+            "MAX_HOLDING",
+            "TAKE_PROFIT",
+            "STOP_LOSS",
+            "SIGNAL_EXIT",
+        ] {
             body["filter"] = json!(filter);
             assert_eq!(page(op, &body).validate_cursor(), Err(Error::Conflict));
             body["cursor"] = json!(page(op, &body).token(2).unwrap());
@@ -815,6 +858,7 @@ mod tests {
     pub(super) fn sample() -> Detail {
         Detail {
             risk: None,
+            trace: Some(publication::Trace::sample()),
             dataset: "a".repeat(64),
             value: json!({
                 "profile":"BTC_USDM_MINUTE_BACKTEST_V1","runtime_generation_fingerprint":"b".repeat(64),

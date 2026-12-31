@@ -98,6 +98,7 @@ fn join(
         row["factors"] = Value::Array(points);
         let fields = row.as_object_mut().ok_or(Error::Corrupt)?;
         for key in [
+            "lifecycle",
             "unfilled_reason",
             "order_quantity",
             "limit_price",

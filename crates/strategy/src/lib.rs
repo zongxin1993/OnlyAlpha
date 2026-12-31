@@ -3,6 +3,7 @@ pub mod callback;
 pub mod definition;
 pub mod freeze;
 pub mod limits;
+pub mod management;
 mod record;
 pub mod weekly_momentum_top10;
 pub mod weighted;

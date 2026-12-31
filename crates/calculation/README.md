@@ -52,7 +52,7 @@ pub use implementation_artifact::ImplementationArtifact;
 
 ### 声明式因子表达式与双模式执行器
 
-[`FactorExpr::vector_pages`](src/factor_expr/mod.rs) 创建单序列 `VectorPages`。`evaluate` 逐页接收与 `evaluate_vector` 相同的输入列，成功后保留所有节点的未截断状态。支持无状态计算及 Delay、EMA 对应的 ExponentialFilter、WilderFilter、SignedAccumulation 和 CumSum。截面或不支持的有状态节点在创建时拒绝，任一页失败均不推进状态。
+[`FactorExpr::vector_pages`](src/factor_expr/mod.rs) 创建单序列 `VectorPages`。`evaluate` 逐页接收与 `evaluate_vector` 相同的输入列，成功后保留所有节点的未截断状态。支持无状态计算及 ExactRollingMean、ExactRollingStd、Delay、EMA 对应的 ExponentialFilter、WilderFilter、SignedAccumulation 和 CumSum。截面或不支持的有状态节点在创建时拒绝，任一页失败均不推进状态。
 
 [`factor_expr`](src/factor_expr/mod.rs) 实现 ADR 0152 规定的声明式因子表达式解析、静态因果校验与双模式 DAG／指令流执行器，全部算子语义直接复用 [`onlyalpha-operators`](../operators/README.md) 已认证双内核。
 

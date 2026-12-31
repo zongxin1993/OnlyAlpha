@@ -37,6 +37,15 @@ fn official_three_day_reverse_spot() {
 }
 
 #[test]
+fn official_three_day_bands_spot() {
+    check_signal_orders_spot(
+        crate::worker::minute::calculation::official_history::bind_bands,
+        50,
+        Some((51, "SELL")),
+    );
+}
+
+#[test]
 fn official_three_day_cross_spot() {
     check_signal_orders_spot(
         crate::worker::minute::calculation::official_history::bind_cross,
@@ -74,6 +83,55 @@ fn official_three_day_insufficient_spot() {
         "120.00000000"
     );
     crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
+fn official_three_day_timeout_spot() {
+    check_managed_spot("max_pending_bars");
+}
+#[test]
+fn official_three_day_cancel_entry_spot() {
+    check_managed_spot("cancel_on_reverse");
+}
+#[test]
+fn official_three_day_holding_spot() {
+    check_managed_spot("max_holding_bars");
+}
+#[test]
+fn official_three_day_stop_spot() {
+    check_managed_spot("stop_loss_bps");
+}
+#[test]
+fn official_three_day_profit_spot() {
+    check_managed_spot("take_profit_bps");
+}
+
+fn check_managed_spot(condition: &str) {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_managed(&mut request, condition);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_managed(events, true, condition)
+    })
+    .unwrap();
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+    let account = &result["economic_result"]["final_account"];
+    assert_eq!(account["reserved"], "0.00000000");
+    assert_eq!(
+        account["cash"],
+        if matches!(condition, "max_holding_bars" | "stop_loss_bps") {
+            "2497.55000000"
+        } else {
+            "2500.25000000"
+        }
+    );
 }
 
 #[test]
@@ -133,6 +191,29 @@ fn official_three_day_rule_block_spot() {
         );
     })
     .unwrap();
+    crate::publication::check_signal_page(&result, &submitted, false, 3);
+}
+
+#[test]
+fn official_three_day_dual_spot() {
+    use crate::worker::minute::{
+        calculation::{self, official_history},
+        retained,
+    };
+    let (mut request, dataset) = window_request(4320, SpotSample::OfficialThreeDays);
+    official_history::bind_dual(&mut request);
+    let submitted = submitted_window(&request, &dataset);
+    let (metadata, replay) = retained(&submitted).unwrap();
+    official_history::check_weighted_window(&metadata, replay.as_ref());
+    let result = calculation::compute(&request).unwrap();
+    calculation::validate_verified(metadata, &result, replay, |events| {
+        official_history::check_dual(events, true)
+    })
+    .unwrap();
+    let account = &result["economic_result"]["final_account"];
+    assert_eq!(account["cash"], "2319.75500000");
+    assert_eq!(account["reserved"], "0.00000000");
+    assert_eq!(account["asset_balances"]["BTC"]["available"], "0.00300000");
     crate::publication::check_signal_page(&result, &submitted, false, 3);
 }
 

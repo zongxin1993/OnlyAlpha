@@ -211,6 +211,8 @@ fn continuous_vector_pages_keep_seeded_state_and_reject_bad_columns() {
     assert!(VectorKernelPages::new(kernel(Operator::RollingMean, 2)).is_err());
     for (operator, n, cols) in [
         (Operator::Delay, 2, 1),
+        (Operator::ExactRollingMean, 3, 1),
+        (Operator::ExactRollingStd, 3, 1),
         (Operator::WilderFilter, 3, 2),
         (Operator::SignedAccumulation, 0, 3),
         (Operator::CumSum, 0, 1),

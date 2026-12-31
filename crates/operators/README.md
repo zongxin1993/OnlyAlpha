@@ -18,7 +18,7 @@
 
 ## 公开接口
 
-[`algebra::VectorKernelPages`](src/algebra.rs) 对 `ExponentialFilter`、`WilderFilter`、`SignedAccumulation`、`CumSum` 和 `Delay` 按页求值。`new` 接收 `Kernel`，其他算子返回 `InvalidParameters`。`evaluate` 按算子输入顺序接收等长列，连续调用保留原始递推状态和窗口。空页不推进，输入、预算或计算错误保留前一页状态。每条独立序列单独创建实例。
+[`algebra::VectorKernelPages`](src/algebra.rs) 对 `ExactRollingMean`、`ExactRollingStd`、`ExponentialFilter`、`WilderFilter`、`SignedAccumulation`、`CumSum` 和 `Delay` 按页求值。`new` 接收 `Kernel`，其他算子返回 `InvalidParameters`。`evaluate` 按算子输入顺序接收等长列，连续调用保留原始递推状态和窗口。空页不推进，输入、预算或计算错误保留前一页状态。每条独立序列单独创建实例。
 
 `algebra` 提供十进制代数、滚动窗口、递推与截面数值内核（精度 28、半偶数舍入、q12 输出、规范正零）。滚动回归的决定系数与末点残差以窗口内的位置为自变量，少于两个点均为空，常量窗口的决定系数为空、残差为零。`RollingQuantile` 接收 `period` 与精确十进制 `quantile`（含端点的 `[0,1]`），以 `(period−1)×quantile` 精确定位。位置含小数时，先取相邻次序统计量之差，再乘位置的小数部分，最后加回较小的次序统计量；三个运算各按 28 位有效数字半偶舍入，输出取 12 位小数。`RollingArgMax`、`RollingArgMin` 返回从窗口最旧观测起、以 1 为基的首次极值位置。五项都要求完整非缺值窗口。
 

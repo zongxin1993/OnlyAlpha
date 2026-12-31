@@ -27,25 +27,7 @@ pub(crate) const MEMBERS: [(&str, &str); 5] = [
 ];
 
 pub(super) fn declaration(name: &str, raw: &str) -> Result<Option<Value>, BuildError> {
-    let Some((_, source)) = MEMBERS
-        .iter()
-        .find(|(file, _)| file.strip_suffix(".json") == Some(name))
-    else {
-        return Ok(None);
-    };
-    let read = |s: &str| parse_record(s.as_bytes(), SOURCE_LIMIT).map_err(|_| BuildError::Corrupt);
-    let mut input = read(raw)?;
-    if input.get("group").is_none() {
-        return Ok(None);
-    }
-    if input != read(source)? {
-        return Err(BuildError::Corrupt);
-    }
-    let meta = read(GROUP)?;
-    for k in ["parameters", "precision"] {
-        input[k] = meta[k].clone();
-    }
-    Ok(Some(input))
+    group_declaration(name, raw, GROUP, &MEMBERS)
 }
 
 pub(crate) fn group(

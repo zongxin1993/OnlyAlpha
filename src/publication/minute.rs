@@ -134,7 +134,85 @@ pub(crate) fn check_signal_page(
         .flat_map(|r| array(&r["trades"]).unwrap())
         .count();
     assert_eq!(stats["trade_count"], fills.to_string());
-    if matches!(
+    if input["factors"].get("bbands_upper").is_some() {
+        assert_eq!(fills, 1);
+        assert!(
+            rows[..19]
+                .iter()
+                .all(|r| r["factors"]["bbands_lower"].is_null())
+        );
+        let expected = if perpetual {
+            ["59241.228218608223", "59206.895", "59172.561781391777"]
+        } else {
+            ["59266.50009709004", "59231.79", "59197.07990290996"]
+        };
+        for (key, value) in ["bbands_upper", "bbands_middle", "bbands_lower"]
+            .into_iter()
+            .zip(expected)
+        {
+            assert_eq!(
+                spot::decimal(&rows[49]["factors"][key]).unwrap(),
+                spot::decimal(&json!(value)).unwrap(),
+                "{key}"
+            );
+        }
+        assert_eq!(rows[49]["action"], "BUY");
+        assert_eq!(rows[50]["order_status"], "EXPIRED");
+        assert_eq!(rows[50]["lifecycle"]["waiting_bars"], "4269");
+    } else if input["definition"]["params"]
+        .get("take_profit_bps")
+        .is_some()
+        && input["definition"]["params"]
+            .get("max_holding_bars")
+            .is_none()
+    {
+        let (filter, idx) = if input["definition"]["params"]["take_profit_bps"]["integer"] == 5 {
+            ("TAKE_PROFIT", 3)
+        } else {
+            ("STOP_LOSS", 1)
+        };
+        let page = signals::report(&members, &stats, filter, 0, 1).unwrap();
+        assert_eq!(page["items"][0], rows[idx]);
+        assert_eq!(page["summary"]["filled_count"], "2");
+        assert_eq!(page["total"], "1");
+    } else if input["definition"]["params"]
+        .get("max_holding_bars")
+        .is_some()
+    {
+        let page = signals::report(&members, &stats, "MAX_HOLDING", 0, 1).unwrap();
+        assert_eq!(page["total"], "1");
+        assert_eq!(page["items"][0], rows[3]);
+        assert_eq!(rows[3]["lifecycle"]["cycle"], "1");
+        assert_eq!(rows[3]["lifecycle"]["exit_reason"], "max-holding");
+        assert_eq!(
+            rows[3]["lifecycle"]["first_eligible_close_ns"],
+            rows[4]["timestamp_ns"]
+        );
+    } else if input["definition"]["params"]
+        .get("cancel_on_reverse")
+        .is_some()
+        || input["definition"]["params"]
+            .get("max_pending_bars")
+            .is_some()
+    {
+        let (filter, n) = if input["definition"]["params"]
+            .get("cancel_on_reverse")
+            .is_some()
+        {
+            ("REVERSE_ENTRY", 7)
+        } else {
+            ("PENDING_TIMEOUT", 2)
+        };
+        let page = signals::report(&members, &stats, filter, 0, 1).unwrap();
+        assert_eq!(page["items"][0], rows[0]);
+        assert_eq!(page["summary"]["expired_count"], "0");
+        assert_eq!(
+            rows[0]["lifecycle"]["cancel_requested_ns"],
+            rows[n]["timestamp_ns"]
+        );
+        assert_eq!(rows[0]["lifecycle"]["waiting_bars"], n.to_string());
+        assert!(rows[0]["lifecycle"]["cycle"].is_null());
+    } else if matches!(
         input["definition"]["params"]["buy_offset_bps"]["integer"].as_i64(),
         Some(1000 | 1_087_000)
     ) {
@@ -224,6 +302,27 @@ pub(crate) fn check_signal_page(
                 "fill_rate":"1","expiry_rate":"0","unfilled_reasons":{}})
             );
         }
+    } else if input["factors"].get("entry_signal").is_some() {
+        assert_eq!(fills, 3);
+        assert!(
+            rows[..34]
+                .iter()
+                .all(|row| row["factors"]["entry_signal"].is_null()
+                    && row["factors"]["exit_signal"].is_null())
+        );
+        for (bar, alias, action) in [
+            (63, "entry_signal", "BUY"),
+            (70, "exit_signal", "SELL"),
+            (124, "entry_signal", "BUY"),
+            (if perpetual { 126 } else { 127 }, "exit_signal", "SELL"),
+        ] {
+            assert_eq!(rows[bar - 1]["factors"][alias], "1");
+            assert_eq!(rows[bar - 1]["action"], action);
+        }
+        let page = signals::report(&members, &stats, "UNFILLED", 0, 1).unwrap();
+        assert_eq!(page["total"], "1");
+        assert_eq!(page["items"][0]["order_status"], "EXPIRED");
+        assert_eq!(page["summary"]["fill_rate"], "0.75");
     } else if input["factors"].get("macd_bar").is_some() {
         assert_eq!(fills, 1);
         assert!(
@@ -460,7 +559,7 @@ pub(crate) fn check_minute_report(
     perpetual: bool,
     days: usize,
     size: &str,
-) -> CurveRisk {
+) -> (CurveRisk, Trace) {
     // 期初分别为 1000 和 2500.25。手算 (期末权益 - 期初权益) / 期初权益，半偶至八位。
     let (equity, quantity, change) = match (perpetual, size) {
         (true, "0.002") => ("999.70851423", "0.002", "-0.00029149"),
@@ -589,7 +688,10 @@ pub(crate) fn check_minute_report(
         amount(&tail.points.last().unwrap().1["nav"]).unwrap(),
         amount(&stats["final_equity"]).unwrap()
     );
-    first
+    (
+        first,
+        Trace::read(&members, &stats, &report_manager()).unwrap(),
+    )
 }
 
 fn axis_digest(rows: impl Iterator<Item = Result<Value>>) -> Result<String> {
