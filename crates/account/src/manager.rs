@@ -435,7 +435,7 @@ impl Manager {
             row(&r["payload"], &[source, "intent"])?;
         } else {
             let payload = normalize_payload(&op, &r["payload"], self.precision)?;
-            command.to_mut()["payload"] = payload;
+            command = Cow::Owned(crate::recovery::with_payload(&command, payload)?);
         }
         if self.checkpoint_version == 6
             && op == "TRADE"
@@ -920,18 +920,24 @@ impl Manager {
         }
         let capacity = usize::try_from(uint(&proof["capacity"])?)
             .map_err(|_| err("ACCOUNT_MARGIN_CAPACITY"))?;
-        let initial = onlyalpha_margin::Manager::new(proof["config"].clone(), capacity)
-            .map_err(|e| err(&e.to_string()))?;
         // 只从本账户的已验证状态继续。冷恢复仍从空账户按原命令重建，
         // 不能直接采用提交方提供的保证金快照或计算结果。
-        let previous = self.state.margin_owner.as_deref().unwrap_or(&initial);
-        if !previous.matches_context(&proof["config"], capacity) {
-            return Err(err("MARGIN_CHECKPOINT_CONTEXT"));
-        }
-        if proof["before_hash"] != previous.checkpoint_digest() {
+        let mut owner = match self.state.margin_owner.as_deref() {
+            Some(previous) if previous.matches_context(&proof["config"], capacity) => {
+                previous.clone()
+            }
+            previous => {
+                let initial = onlyalpha_margin::Manager::new(proof["config"].clone(), capacity)
+                    .map_err(|e| err(&e.to_string()))?;
+                if previous.is_some() {
+                    return Err(err("MARGIN_CHECKPOINT_CONTEXT"));
+                }
+                initial
+            }
+        };
+        if proof["before_hash"] != owner.checkpoint_digest() {
             return Err(err("ACCOUNT_MARGIN_PRODUCER_BEFORE"));
         }
-        let mut owner = previous.clone();
         let effect = owner
             .apply(&proof["command"])
             .map_err(|e| err(&e.to_string()))?;

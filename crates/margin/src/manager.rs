@@ -7,7 +7,10 @@ use onlyalpha_domain::{
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 #[derive(Clone, Debug)]
 pub struct Effect {
@@ -38,6 +41,8 @@ pub struct Manager {
     maintenance_count: usize,
     // 只由本实例已接受的记录派生，恢复时从空历史重建。
     prefix: Sha256,
+    // 同一历史头在派生回执和账户复核时会反复读取。只缓存本实例从原件算出的摘要。
+    checkpoint_hash: OnceLock<String>,
     record_bytes: usize,
     record_nodes: usize,
 }
@@ -121,6 +126,7 @@ impl Manager {
             lifecycle_count: 0,
             maintenance_count: 0,
             prefix,
+            checkpoint_hash: OnceLock::new(),
             record_bytes: 0,
             record_nodes: 0,
         })
@@ -216,6 +222,11 @@ impl Manager {
     }
     /// 返回与 digest(&self.checkpoint()) 一致的完整检查点摘要。
     pub fn checkpoint_digest(&self) -> String {
+        self.checkpoint_hash
+            .get_or_init(|| self.compute_checkpoint_digest())
+            .clone()
+    }
+    fn compute_checkpoint_digest(&self) -> String {
         let mut hash = self.prefix.clone();
         let tail = onlyalpha_json::compact_bytes(
             &json!({"schema_version":self.checkpoint_version(),"states":self.states}),
@@ -699,14 +710,22 @@ impl Manager {
         bounded(&state, 8192)?;
         let before_projection = projection(&old);
         let after_projection = projection(&state);
-        let mut result = json!({"schema_version":1,"instruction":command["id"],"before_hash":command["before_hash"],"after":state,"projection_before":before_projection,"projection_after":after_projection,"source_ref":command["source_ref"],"source_fingerprint":command["source_fingerprint"]});
+        let mut result = json!({"schema_version":1,"instruction":command["id"],"before_hash":command["before_hash"],"source_ref":command["source_ref"],"source_fingerprint":command["source_fingerprint"]});
+        result["after"] = state.clone();
+        result["projection_before"] = before_projection;
+        result["projection_after"] = after_projection;
         result["id"] = json!(format!("MAPL-{}", digest(&result)));
-        let record = json!({"command":command,"result":result});
-        bounded(&record, 32768)?;
         let mut candidate = self.clone();
+        candidate.checkpoint_hash = OnceLock::new();
         candidate.states.insert(key.into(), state);
+        let mut record = json!({});
+        record["command"] = command;
+        record["result"] = result.clone();
+        bounded(&record, 32768)?;
         candidate.append_record(record)?;
-        let replay = json!({"schema_version":1,"config":self.config,"capacity":self.capacity,"before_hash":self.checkpoint_digest(),"command":replay_command,"after_hash":candidate.checkpoint_digest()});
+        let mut replay = json!({"schema_version":1,"capacity":self.capacity,"before_hash":self.checkpoint_digest(),"after_hash":candidate.checkpoint_digest()});
+        replay["config"] = self.config.clone();
+        replay["command"] = replay_command;
         *self = candidate;
         Ok(Effect {
             value: result,

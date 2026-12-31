@@ -483,7 +483,13 @@ impl ExecutionHistory {
         let rows = block
             .entries
             .iter()
-            .map(|entry| json!([entry.runtime, entry.version, entry.record.as_ref()]))
+            .map(|entry| {
+                Value::Array(vec![
+                    json!(entry.runtime),
+                    Value::from(entry.version),
+                    entry.record.as_ref().clone(),
+                ])
+            })
             .collect::<Vec<_>>();
         let mut record = json!({
             "schema_version":1, "component":self.component,

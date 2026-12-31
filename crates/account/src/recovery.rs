@@ -34,7 +34,7 @@ pub(crate) fn check_expanded_size(
         .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
     Ok(())
 }
-fn with_payload(command: &Value, payload: Value) -> Result<Value, Error> {
+pub(crate) fn with_payload(command: &Value, payload: Value) -> Result<Value, Error> {
     let mut encoded = Map::new();
     for (key, value) in command
         .as_object()
