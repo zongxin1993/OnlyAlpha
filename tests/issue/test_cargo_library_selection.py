@@ -347,6 +347,9 @@ def check_rust_entries(workspace, records):
         invoke(unit, ("--libraries-only", "--linux"), 2)
         invoke(unit, ("--libraries-only", *root), 2)
         invoke(func, ("--libraries-only",), 2)
+        invoke(func, ("--backend-suite", "ordinary"), 2)
+        invoke(unit, ("--backend-suite", "three-day", "--linux"), 2)
+        invoke(unit, ("--backend-suite", "ordinary", *root), 2)
         invoke(func, (), crates=("onlyalpha-a.lifecycle", "onlyalpha-b.lifecycle", "doc"), backend_targets=ordinary)
         invoke(unit, root, backend_targets=roots)
         invoke(func, root, backend_targets=ordinary)
@@ -404,11 +407,12 @@ def check_three_day_dispatch(unit, invoke, builds, host_type):
         clock += 90  # 工件核对耗时不计入单项回测。
 
     def build(name, required, *, local, **profile):
-        if name != "lib" or required is not None or not local:
-            raise ValueError("三日回测必须单独构建本机根库")
+        if name not in ("lib", "bin") or required is not None or not local:
+            raise ValueError("单测组必须构建本机根包")
         trace.append(("build", tuple(profile.values())))
         target = host_type.__new__(host_type)
-        target.name, target.path, target.found, target.verify = name, Path("root-lib"), found.copy(), verify
+        target.name, target.path, target.verify = name, Path(f"root-{name}"), verify
+        target.found = found.copy() if name == "lib" else {"bin-only"}
         return target
 
     def run(command, *, timeout, **kwargs):
@@ -421,10 +425,11 @@ def check_three_day_dispatch(unit, invoke, builds, host_type):
             raise subprocess.TimeoutExpired(command, timeout)
         clock += 61 if timeout is None or failure == "late" else 60
         count = len(names)
+        total = 1 if names == ("bin-only",) else len(found)
         output = (f"running {count} test{'s' if count != 1 else ''}\n"
                   + "".join(f"test {name} ... ok\n" for name in names)
                   + f"test result: ok. {count} passed; 0 failed; 0 ignored; 0 measured; "
-                    f"{len(found) - count} filtered out; finished in 0.01s\n")
+                    f"{total - count} filtered out; finished in 0.01s\n")
         return subprocess.CompletedProcess(command, 0, output)
 
     def batch(names, limit):
@@ -435,10 +440,25 @@ def check_three_day_dispatch(unit, invoke, builds, host_type):
     single = ("--case", timed[0])
     first = [optimized, *batch((timed[0],), 60)]
     complete = [*regular, optimized]
-    for name in timed:
+    for name in sorted(timed):
         complete.extend(batch((name,), 60))
     builds.side_effect = build
     with (patch.object(subprocess, "run", run), patch.object(backend, "time", SimpleNamespace(monotonic=lambda: clock))):
+        failure = None
+        invoke(unit, ("--backend-suite", "three-day"))
+        if trace != complete[len(regular):]:
+            raise ValueError("三日组必须逐项限时且仅运行登记用例")
+        trace.clear()
+        invoke(unit, ("--backend-suite", "ordinary"))
+        if trace != [*regular, ("build", (False,)), *batch(("bin-only",), None)]:
+            raise ValueError("普通组必须包含其余根库用例和二进制单测")
+        found.remove(timed[-1])
+        for group in ("ordinary", "three-day"):
+            trace.clear()
+            invoke(unit, ("--backend-suite", group), 1)
+            if any(item[0] == "run" for item in trace):
+                raise ValueError("缺少登记回测时不能执行不完整的分组")
+        found.add(timed[-1])
         for flags, failure, expected in (
             (single, None, first),
             (single, "expired", first),

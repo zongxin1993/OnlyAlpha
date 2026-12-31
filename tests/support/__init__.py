@@ -23,13 +23,15 @@ def run_rust_tests(description, *, functional):
         target.add_argument("--lib", action="store_true", help="只运行指定包的库单元测试")
         target.add_argument("--bin", choices=("OnlyAlpha",), help="只运行根包的可执行程序单测")
         selection.add_argument("--libraries-only", action="store_true", help="只运行 crates/ 下所有库的单元测试")
+        selection.add_argument("--backend-suite", choices=("ordinary", "three-day"),
+                               help="仅运行根包普通单测（含二进制）或逐例限时的三日回测")
         selection.add_argument("--backtest-input", action="store_true", help="运行回测输入的 Runtime 具名单测")
         selection.add_argument("--completion-diagnostic", action="store_true", help="验证完成记录的精确编码长度")
         selection.add_argument("--usdm-history", nargs=2, metavar=("DIRECTORY", "DAYS"),
                                help="永续五日回归及可选连续回测（5 至 730 天，常规构建对照用 debug-5/30）或核对两年输入（inputs），分片持有基准单独用 slices-5/30/183/365/730")
         selection.add_argument("--trading-golden", choices=(*libraries.TRADING_GOLDEN, "all"),
                                help="只运行指定交易黄金单测，all 合并全部组")
-    parser.set_defaults(lib=False, bin=None, test=None, doc=False, backtest_input=False,
+    parser.set_defaults(lib=False, bin=None, test=None, doc=False, backtest_input=False, backend_suite=None,
                         completion_diagnostic=False, trading_golden=None, usdm_history=None)
     flags = [arg.partition("=")[0] for arg in sys.argv[1:] if arg.startswith("--")]
     if len(set(flags)) != len(flags):
@@ -39,7 +41,9 @@ def run_rust_tests(description, *, functional):
         parser.error("--libraries-only 只能单独使用")
     if args.usdm_history and flags != ["--usdm-history"]:
         parser.error("--usdm-history 只能单独使用")
-    root = args.package == "onlyalpha" or args.usdm_history is not None
+    if args.backend_suite and flags != ["--backend-suite"]:
+        parser.error("--backend-suite 只能单独使用")
+    root = args.package == "onlyalpha" or args.usdm_history is not None or args.backend_suite is not None
     run_backend = root or not flags
     if args.linux or args.list or run_backend:
         if sys.version_info < (3, 10):
@@ -88,7 +92,7 @@ def run_rust_tests(description, *, functional):
                 timing.report()
             if status or not run_backend:
                 return status
-        return backend.run_backend_tests(name, args.case, functional=functional)
+        return backend.run_backend_tests(name, args.case, functional=functional, unit_suite=args.backend_suite)
     except subprocess.CalledProcessError as error:
         return error.returncode
     except (OSError, ValueError) as error:

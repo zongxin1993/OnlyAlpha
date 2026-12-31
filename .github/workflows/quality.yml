@@ -93,7 +93,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                suite: [libraries, backend]
+                suite: [libraries, backend, backend-three-day]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -110,7 +110,11 @@ jobs:
                   import subprocess
                   import sys
 
-                  suites = {"libraries": ["--libraries-only"], "backend": ["--package", "onlyalpha"]}
+                  suites = {
+                      "libraries": ["--libraries-only"],
+                      "backend": ["--backend-suite", "ordinary"],
+                      "backend-three-day": ["--backend-suite", "three-day"],
+                  }
                   command = [sys.executable, "scripts/unit_tests.py", *suites[os.environ["SUITE"]]]
                   status = subprocess.call(command, close_fds=True)
                   sys.exit(status if status >= 0 else 128 - status)
@@ -124,7 +128,7 @@ jobs:
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         steps:
-            - name: 核对静态检查和两组单元测试
+            - name: 核对静态检查和三组单元测试
               env:
                   SCOPE: ${{ needs.scope.result }}
                   STATIC: ${{ needs.rust-checks.result }}
