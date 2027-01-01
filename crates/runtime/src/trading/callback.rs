@@ -1,5 +1,6 @@
 use super::{NamedFactorExpr, Result, TradingEngine, boundary, error};
 use onlyalpha_domain::{
+    base::OnlyDomainModel,
     enums::{OnlyOrderSide, OnlyOrderStatus, OnlyOrderType, OnlyTimeInForce},
     identifiers::OnlyInstrumentId,
     numeric::{OnlyDecimal, only_subtract},
@@ -56,8 +57,23 @@ struct PreviousMinute {
     factors: Option<StrategyFactors>,
 }
 
+// 两个分钟模型按整单撮合。单标的每次回调至多提出一张委托，下一次决策前处理受理回报。
+// 原生策略可继续提出新的减仓。提案被拒时，已受理的其他订单仍需按原订单号跟踪。
+struct Reduction {
+    reason: &'static str,
+    quantity: OnlyDecimal,
+}
+
+#[derive(Default)]
+struct Reductions {
+    proposed: Option<Reduction>,
+    accepted: BTreeMap<String, Reduction>,
+    last_fill: Option<onlyalpha_strategy::reentry::ClosingFill>,
+}
+
 /// 在统一事件因子引擎与冻结的单标的策略端口之间装配同一份输入契约。
 pub struct InstrumentCallback<'a> {
+    closing: std::cell::RefCell<Reductions>,
     previous: std::cell::RefCell<Option<PreviousMinute>>,
     condition_clock: std::cell::RefCell<onlyalpha_strategy::conditions::ConditionClock>,
     management: Option<(
@@ -101,6 +117,7 @@ impl<'a> InstrumentCallback<'a> {
         }
         Ok(Self {
             strategy,
+            closing: Default::default(),
             factors: bound,
             previous: Default::default(),
             condition_clock: Default::default(),
@@ -125,6 +142,73 @@ impl<'a> InstrumentCallback<'a> {
 
     pub(super) fn strategy(&self) -> &dyn CallbackStrategy {
         self.strategy
+    }
+
+    pub(super) fn track_exit(
+        &self,
+        intent: Option<&OrderIntent>,
+        position: Option<&ReadonlyPosition>,
+    ) {
+        let Some((_, clock)) = self
+            .management
+            .as_ref()
+            .filter(|(r, _)| r.reentry.enabled())
+        else {
+            return;
+        };
+        let mut pending = self.closing.borrow_mut();
+        pending.proposed = intent.zip(position).and_then(|(order, p)| {
+            let reduces = if let Some(execution) = order.execution_intent() {
+                execution.reduces_exposure()
+            } else {
+                order.side() == OnlyOrderSide::Sell
+            };
+            if !reduces || p.instrument() != order.instrument() {
+                return None;
+            }
+            Some(Reduction {
+                reason: clock.borrow().managed_exit().unwrap_or("signal-exit"),
+                quantity: order.quantity().or(order.contract_quantity())?.clone(),
+            })
+        });
+    }
+
+    pub(super) fn observe_applied_venue(&self, fact: &onlyalpha_broker::Fact) -> Result<()> {
+        let mut pending = self.closing.borrow_mut();
+        if pending.proposed.is_none() && pending.accepted.is_empty() {
+            return Ok(());
+        }
+        let raw = fact.record();
+        let payload = &raw["payload"];
+        let Some(id) = payload["order"].as_str() else {
+            return Ok(());
+        };
+        match raw["kind"].as_str() {
+            Some("ACCEPTED") => {
+                if let Some(sell) = pending.proposed.take() {
+                    pending.accepted.insert(id.to_owned(), sell);
+                }
+            }
+            Some("TRADE") => {
+                if let Some(sell) = pending.accepted.remove(id) {
+                    let fill =
+                        onlyalpha_domain::execution::OnlyOrderFill::from_record(&payload["fill"])
+                            .map_err(boundary)?;
+                    if fill.quantity().value() != &sell.quantity {
+                        return Err(error("CALLBACK_CLOSING_QUANTITY"));
+                    }
+                    pending.last_fill = Some(onlyalpha_strategy::reentry::ClosingFill {
+                        price: fill.price().value().clone(),
+                        reason: sell.reason.to_owned(),
+                    });
+                }
+            }
+            Some("REJECTED" | "CANCELLED" | "EXPIRED") => {
+                pending.accepted.remove(id);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     pub(super) fn bound_factors(&self) -> Vec<NamedFactorExpr> {
@@ -225,6 +309,41 @@ impl<'a> InstrumentCallback<'a> {
             .positions()
             .iter()
             .find(|p| p.instrument() == instrument);
+        let mut management = self
+            .management
+            .as_ref()
+            .map(|(rules, clock)| (*rules, clock.borrow_mut()));
+        let reentry = if let Some((rules, clock)) = &mut management
+            && rules.reentry.enabled()
+        {
+            // 仍有余仓的减仓成交不跨柱保留。同柱多笔减仓以实际归零的最后一笔为准。
+            let exit = self
+                .closing
+                .borrow_mut()
+                .last_fill
+                .take()
+                .filter(|_| position.is_none());
+            let cost = position
+                .map(|p| {
+                    p.average_cost()
+                        .ok_or_else(|| error("CALLBACK_POSITION_COST"))
+                })
+                .transpose()?;
+            clock
+                .prepare_reentry(
+                    *rules,
+                    i64::try_from(time.as_of.unix_nanos()).map_err(boundary)?,
+                    limit_basis
+                        .as_ref()
+                        .ok_or_else(|| error("CALLBACK_REENTRY_CLOSE"))?
+                        .close,
+                    cost,
+                    exit,
+                )
+                .map_err(boundary)?
+        } else {
+            None
+        };
         let condition_triggers = if let Some(rules) = plan {
             let mut clock = self.condition_clock.borrow_mut();
             if adjacent.is_none() {
@@ -239,7 +358,14 @@ impl<'a> InstrumentCallback<'a> {
             }
             Some(
                 clock
-                    .advance(rules, factors, previous_factors, position.is_some(), false)
+                    .advance_for_entry(
+                        rules,
+                        factors,
+                        previous_factors,
+                        position.is_some(),
+                        false,
+                        reentry,
+                    )
                     .map_err(boundary)?
                     .triggers,
             )
@@ -259,11 +385,8 @@ impl<'a> InstrumentCallback<'a> {
             params: definition.params(),
         };
         let decision = self.strategy.on_bar(&context).map_err(boundary)?;
-        let decision = if let Some((rules, clock)) = &self.management {
-            clock
-                .borrow_mut()
-                .apply(*rules, &context, decision)
-                .map_err(boundary)?
+        let decision = if let Some((rules, mut clock)) = management {
+            clock.apply(rules, &context, decision).map_err(boundary)?
         } else if decision.cancel_reason().is_some() {
             return Err(error("TRADING_CANCEL_UNAVAILABLE"));
         } else {

@@ -410,6 +410,18 @@ impl ConditionClock {
         holding: bool,
         explain: bool,
     ) -> StrategyResult<Evaluation> {
+        self.advance_for_entry(rules, now, prev, holding, explain, None)
+    }
+
+    pub fn advance_for_entry(
+        &mut self,
+        rules: &Conditions,
+        now: &StrategyFactors,
+        prev: Option<&StrategyFactors>,
+        holding: bool,
+        explain: bool,
+        reentry: Option<&crate::reentry::ReentryState>,
+    ) -> StrategyResult<Evaluation> {
         if holding != self.holding {
             if holding {
                 self.exit.count = 0;
@@ -417,14 +429,26 @@ impl ConditionClock {
             } else {
                 self.entry.count = 0;
                 self.entry.spans.held.clear();
-                self.waiting = rules.entry.rearm.unwrap_or_default();
+                self.waiting =
+                    rules.entry.rearm.unwrap_or_default() || reentry.is_some_and(|s| s.rearm);
             }
             self.holding = holding;
         }
-        let (entry, a) = self.entry.step(&rules.entry, now, prev, explain)?;
+        let (mut entry, mut a) = self.entry.step(&rules.entry, now, prev, explain)?;
         let (exit, b) = self.exit.step(&rules.exit, now, prev, explain)?;
         if self.entry.previous == Some(false) {
             self.waiting = false
+        }
+        // 受限期间仍观察明确失效，但不能积攒待补发的确认或交叉。
+        if reentry.is_some_and(|s| s.fresh_confirm && s.block().is_some()) {
+            self.entry.count = 0;
+            self.entry.armed = false;
+            self.entry.spans.held.clear();
+            entry = entry.map(|_| false);
+            if let Some(detail) = a.as_mut() {
+                detail["confirmed_bars"] = json!(0);
+                detail["triggered"] = json!(entry);
+            }
         }
         let triggers = (
             !self.waiting && entry == Some(true) && exit.is_some(),
@@ -568,6 +592,46 @@ mod tests {
     fn rule(op: &str) -> Value {
         json!({"entry":{"mode":"ALL","items":[clause(op,json!({"factor":"b"}))]},
         "exit":{"mode":"ANY","items":[clause("GT",json!({"decimal":"0"})),clause("LT",json!({"decimal":"-5"}))]}})
+    }
+    #[test]
+    fn time_exit_rearm_needs_false_and_confirms_only_after_cooldown() {
+        use crate::{
+            management::Management,
+            reentry::{ClosingFill, ReentryClock},
+        };
+        let mut policy = Management::default();
+        policy.reentry.time.cooldown = Some(3);
+        policy.reentry.time.rearm = true;
+        policy.reentry.fresh_confirm = true;
+        let mut v = rule("GT");
+        v["entry"]["confirm_bars"] = json!(2);
+        let rules = Conditions::from_record(&v).unwrap();
+        let mut clock = ConditionClock::default();
+        let mut gate = ReentryClock::default();
+        let p = "100".parse().unwrap();
+        for (i, a) in [Some(2), Some(2), None, Some(1), Some(2), Some(2)]
+            .into_iter()
+            .enumerate()
+        {
+            let held = i == 0;
+            gate.advance(
+                policy,
+                i as i64 * 60_000_000_000,
+                &p,
+                held.then_some(&p),
+                None,
+                (i == 1).then(|| ClosingFill {
+                    reason: "progress-timeout".to_owned(),
+                    price: p.clone(),
+                }),
+            )
+            .unwrap();
+            let e = clock
+                .advance_for_entry(&rules, &factors(a, Some(1)), None, held, true, gate.state())
+                .unwrap();
+            assert_eq!(e.triggers.0, i == 5);
+            assert_eq!(e.evidence.unwrap()["waiting_for_reset"], i == 1 || i == 2);
+        }
     }
     #[test]
     fn strict_and_inclusive_comparisons_and_missing_group_inputs() {

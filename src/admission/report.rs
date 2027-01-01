@@ -218,6 +218,8 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "PROGRESS_TIMEOUT"
                         | "PROFIT_STAGNATION"
                         | "PARTIAL_TIMEOUT"
+                        | "REENTRY_BLOCKED"
+                        | "REENTRY_RELEASED"
                         | "COOLDOWN"
                         | "MAX_HOLDING"
                         | "SIGNAL_EXIT"
@@ -766,6 +768,8 @@ mod tests {
             "PROGRESS_TIMEOUT",
             "PROFIT_STAGNATION",
             "PARTIAL_TIMEOUT",
+            "REENTRY_BLOCKED",
+            "REENTRY_RELEASED",
             "COOLDOWN",
             "SIGNAL_EXIT",
             "ENTRY_RISK",

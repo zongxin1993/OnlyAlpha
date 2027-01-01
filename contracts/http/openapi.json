@@ -739,6 +739,12 @@
               "null"
             ]
           },
+          "reentry_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "risk_progress_ns": {
             "type": [
               "string",
@@ -798,6 +804,7 @@
           "position",
           "position_ns",
           "protection_ns",
+          "reentry_ns",
           "risk_progress_ns",
           "signal",
           "signal_ns",
@@ -4407,6 +4414,16 @@
               }
             ]
           },
+          "reentry": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ReentryState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "risk_budget": {
             "type": [
               "string",
@@ -4475,6 +4492,7 @@
           "planned_stop",
           "position_quantity",
           "profit_lock",
+          "reentry",
           "risk_budget",
           "risk_progress",
           "stop_loss",
@@ -4798,6 +4816,85 @@
             "type": "object"
           }
         ]
+      },
+      "ReentryState": {
+        "additionalProperties": false,
+        "properties": {
+          "blocked_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "confirmed_bars": {
+            "type": "string"
+          },
+          "cooldown_bars": {
+            "type": "string"
+          },
+          "cooldown_remaining": {
+            "type": "string"
+          },
+          "exit_ns": {
+            "type": "string"
+          },
+          "exit_price": {
+            "type": "string"
+          },
+          "exit_reason": {
+            "type": "string"
+          },
+          "fresh_confirm": {
+            "type": "boolean"
+          },
+          "price_confirmed_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pullback_price": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "rearm": {
+            "type": "boolean"
+          },
+          "recovery_price": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "released_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required_bars": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "blocked_reason",
+          "confirmed_bars",
+          "cooldown_bars",
+          "cooldown_remaining",
+          "exit_ns",
+          "exit_price",
+          "exit_reason",
+          "fresh_confirm",
+          "price_confirmed_ns",
+          "pullback_price",
+          "rearm",
+          "recovery_price",
+          "released_ns",
+          "required_bars"
+        ],
+        "type": "object"
       },
       "Report": {
         "additionalProperties": false,
@@ -6208,6 +6305,8 @@
           "PROGRESS_TIMEOUT",
           "PROFIT_STAGNATION",
           "PARTIAL_TIMEOUT",
+          "REENTRY_BLOCKED",
+          "REENTRY_RELEASED",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",

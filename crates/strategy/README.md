@@ -22,6 +22,8 @@
 
 [持仓计时](src/timing.rs)由 `Management::parse` 校验 `TimeExits`，含两档 `ProgressTarget`、可选 `Stagnation` 和各档余仓期限。持有净多仓时逐根调用 `HoldingClock::advance`，传入回调纳秒时刻、可见收盘、实际开仓成本、入场 ATR 和已成交减仓档位。时钟从 0 开始，记录收盘峰值及其时刻、首次达标、停滞激活和各档成交首次可见的 `HoldingBar`。缺少必要价格或风险输入时返回错误。跨日延续，清仓后新轮使用新时钟。`stagnant_bars` 返回激活后连续未创新高的柱数，`timeout` 返回首个到期的时间条件。`Management::exit_reason` 读取推进后的时钟，依次判断价格退出、时间退出和最长持仓。
 
+[再入场](src/reentry.rs)用 `Reentry` 描述各类 `AfterExit` 和价格检查 `PriceCheck`。`ReentryClock::advance` 按可见顺序输入收盘、成本、入场 ATR 和实际清仓时的 `ClosingFill`，`state` 返回本次空仓的 `ReentryState`，`block` 给出冷却或价格限制。时序、持仓转换或成交不一致时返回错误。`Management::requires_conditions` 统一判断参数是否限于条件策略，按键出现与否校验。启用后逐柱先调用 `OrderClock::prepare_reentry`，将结果传给 `ConditionClock::advance_for_entry`，再经 `OrderClock::apply` 核对订单与风控。价格确认后保持到下一轮，成交关联由宿主负责。 `OrderClock::managed_exit` 返回本次实际由宿主触发的清仓原因。原生策略自行提交的平仓使用普通信号规则，作者填写的原因仅用于说明。
+
 [开仓限制](src/entry.rs)由 `Management::manages_entries` 判断是否启用。`EntryClock::advance` 仅在单标的、初始空仓、无外部出入金的分钟模型中使用。按回调顺序传入冻结规则、收盘纳秒时刻、账户总权益与实际持仓状态，返回 `EntryStatus`。非递增时间和清仓时缺失原空仓权益均报错。`block` 返回首个有效原因，全部规则及变化供复盘使用。每次回放从空状态重新推进。原生回调的 [OpenOrder](src/callback.rs) 通过 `reduces_exposure` 标明在途单是否减仓，合约开平取规范执行意图。
 
 [开仓规模](src/sizing.rs)由 `StrategyParameter` 的 `Decimal`、`Notional`、`EquityBps` 或 `RiskBps` 表示。`risk_budget` 返回按权益计算的单笔预算，`managed_size` 分别按止损距离和名义上限向下取整后取较小量。`InstrumentContext::opening_block` 在 ATR 缺失、非正或止损距离无效时给出维持原因。`InstrumentContext::opening_quantity` 按买入限价、权益、乘数和数量步长换算。金额不足一步返回零，冻结规则缺失或标的不符时报错。`sizing::opening_hold_reason` 区分零手与换算数量超出目标精度，二者均维持原仓。动态参数只用于原生分钟策略。

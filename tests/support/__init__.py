@@ -4,6 +4,8 @@ import argparse
 import subprocess
 import sys
 
+THREE_DAY_SHARDS = ("three-day-1", "three-day-2", "three-day-3", "three-day-4")
+
 
 def run_rust_tests(description, *, functional):
     """共用包选择与错误处理，两个入口只登记本类可执行的目标。"""
@@ -23,8 +25,8 @@ def run_rust_tests(description, *, functional):
         target.add_argument("--lib", action="store_true", help="只运行指定包的库单元测试")
         target.add_argument("--bin", choices=("OnlyAlpha",), help="只运行根包的可执行程序单测")
         selection.add_argument("--libraries-only", action="store_true", help="只运行 crates/ 下所有库的单元测试")
-        selection.add_argument("--backend-suite", choices=("ordinary", "three-day", "three-day-odd", "three-day-even"),
-                               help="根包普通单测（含二进制）或逐例限时的三日回测（全部或按名称排序后的奇数、偶数项）")
+        selection.add_argument("--backend-suite", choices=("ordinary", "three-day", *THREE_DAY_SHARDS),
+                               help="根包普通单测（含二进制）或逐例限时的三日回测（全部或按名称排序后交错四分组）")
         selection.add_argument("--backtest-input", action="store_true", help="运行回测输入的 Runtime 具名单测")
         selection.add_argument("--completion-diagnostic", action="store_true", help="验证完成记录的精确编码长度")
         selection.add_argument("--usdm-history", nargs=2, metavar=("DIRECTORY", "DAYS"),

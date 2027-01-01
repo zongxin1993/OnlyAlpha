@@ -243,6 +243,9 @@ type DecisionObserver<'a> = dyn Fn(
     + 'a;
 
 impl StrategyPort for PerpetualStrategy<'_> {
+    fn instrument_callback(&self) -> Option<&InstrumentCallback<'_>> {
+        Some(&self.callback)
+    }
     fn decide(
         &self,
         _: &OnlyInstrumentId,
@@ -299,6 +302,13 @@ impl StrategyPort for PerpetualStrategy<'_> {
         if decision.quantity().is_some() {
             return Err(err("PERPETUAL_EXPLICIT_INTENT_REQUIRED"));
         }
+        self.callback.track_exit(
+            decision.order_intent(),
+            account
+                .positions()
+                .iter()
+                .find(|p| p.instrument() == instrument),
+        );
         if let Some(observe) = self.observe {
             let index = observed - 1;
             let identity = match &self.bars {

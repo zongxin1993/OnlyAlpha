@@ -182,6 +182,8 @@ fn decimal(record: &Value, key: &str) -> Result<OnlyDecimal> {
 // 不以成交的交易所时间倒推策略何时已看见成交，也不重新撮合。
 #[derive(Default)]
 struct CallbackBook<'a> {
+    pending_reason: Option<&'a str>,
+    closing_fill: Option<onlyalpha_strategy::reentry::ClosingFill>,
     pending: Option<&'a Value>,
     pending_at: usize,
     cancelling: bool,
@@ -228,6 +230,14 @@ impl<'a> CallbackBook<'a> {
                         let stage = self.pending_stage.take();
                         if sold == before {
                             require(stage.is_none(), "MINUTE_POSITION_QUANTITY")?;
+                            self.closing_fill = Some(onlyalpha_strategy::reentry::ClosingFill {
+                                reason: self
+                                    .pending_reason
+                                    .take()
+                                    .ok_or("MINUTE_EXIT_REASON")?
+                                    .to_owned(),
+                                price: decimal(&fill["price"], "value")?,
+                            });
                             self.filled_stage = None;
                             None
                         } else {
@@ -259,6 +269,7 @@ impl<'a> CallbackBook<'a> {
                 )?;
                 self.cancelling = false;
                 self.pending_stage = None;
+                self.pending_reason = None;
                 self.pending = None
             }
             _ => {}
@@ -530,6 +541,7 @@ fn check_observations(
         };
     let mut snapshot = snapshots.next().ok_or_else(invalid)??;
     let mut book = CallbackBook::default();
+    let mut reentry = onlyalpha_strategy::reentry::ReentryClock::default();
     let management = checked(onlyalpha_strategy::management::Management::validate_plan(
         run.definition.params(),
     ))?;
@@ -631,6 +643,20 @@ fn check_observations(
         )?;
         book.check(row, &snapshot["snapshot"], instrument)?;
         require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
+        if management.reentry.enabled() {
+            let cost = book
+                .long
+                .map(|b| decimal(&b["price"], "value"))
+                .transpose()?;
+            checked(reentry.advance(
+                management,
+                at,
+                bar.bar().close().value(),
+                cost.as_ref(),
+                entry_atr.as_ref(),
+                book.closing_fill.take(),
+            ))?;
+        }
         // 重新按执行原件的成交簿和同刻账户快照推进，不采信回调自报的次数或盈亏。
         let entry_block = if management.manages_entries() {
             checked(entries.advance(
@@ -683,12 +709,13 @@ fn check_observations(
                     );
                 }
                 let factors = StrategyFactors::new(map);
-                let triggers = checked(clock.advance(
+                let triggers = checked(clock.advance_for_entry(
                     plan,
                     &factors,
                     previous.as_ref(),
                     book.long.is_some(),
                     false,
+                    reentry.state(),
                 ))?
                 .triggers;
                 previous = Some(factors);
@@ -837,11 +864,20 @@ fn check_observations(
             deferred_exit = None;
             if holding.held.is_some() {
                 holding = Default::default();
-                cooldown = management.cooldown_bars.unwrap_or_default();
+                if !management.reentry.enabled() {
+                    cooldown = management.cooldown_bars.unwrap_or_default();
+                }
             }
-            if cooldown > 0 && book.pending.is_none() {
-                cooldown -= 1;
-                reason = "cooldown";
+            let wait = if cooldown > 0 {
+                Some("cooldown")
+            } else {
+                reentry.state().and_then(|s| s.block())
+            };
+            if let Some(why) = wait
+                && book.pending.is_none()
+            {
+                cooldown = (cooldown - 1).max(0);
+                reason = why;
                 open = false;
                 target = None;
                 blocked = false;
@@ -988,6 +1024,7 @@ fn check_observations(
                 &intended_quantity()?,
             )?;
             book.pending_at = index;
+            book.pending_reason = Some(reason);
             book.pending_stage = PartialStage::from_reason(reason);
             book.pending = Some(&original["payload"]);
             prefix += 1;

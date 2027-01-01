@@ -100,6 +100,10 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `due_reason` 为当前收盘到期的首项时间规则，仅含限时未达标、盈利停滞和余仓到期。最长持仓单列为 `max-holding`，不产生 `time_trigger_ns`。价格退出和撤单延续仍按策略优先级决定实际原因。时间退出成交腿的 `time_trigger_ns` 给出触发收盘，撤减仓单后延续清仓保留原触发时刻。平仓被拒或未成交后重新触发使用新时刻。其他成交腿该字段为空。对比结果的 `first_divergence.time_exit_ns` 指出时间管理状态首次不同的收盘。
 
+`management.reentry` 从首次可见实际清仓至下一次开仓成交前显示，未启用时为空。`exit_reason`、`exit_ns`、`exit_price` 记录上一轮清仓原因、可见时刻和成交价。`cooldown_bars` 是该轮适用的冷却总数，`cooldown_remaining` 是当前收盘后的剩余数。最后一根冷却柱仍受限。`recovery_price` 和 `pullback_price` 至多一条有效，`required_bars`、`confirmed_bars` 和 `price_confirmed_ns` 记录价格确认进度。`rearm` 仅表示本次退出原因对应的重置开关，它与开仓组的 `rearm_after_close` 只要有一项开启，就要求开仓条件先失效。`fresh_confirm` 表示解除限制后重新确认，实际进度见 `conditions.waiting_for_reset` 和 `conditions.entry.confirmed_bars`。
+
+`blocked_reason` 依次报告 `cooldown`、`reentry-recovery` 或 `reentry-pullback`。`released_ns` 记录冷却和价格限制均已解除的首根收盘。此时可能仍在等待信号或其他风控解除。`REENTRY_BLOCKED` 筛选受限柱，`REENTRY_RELEASED` 筛选解除当根。`first_divergence.reentry_ns` 定位再入场状态或其信号确认进度的首次差异。
+
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 
 对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。

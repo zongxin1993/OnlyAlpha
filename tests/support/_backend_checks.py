@@ -28,6 +28,7 @@ from functools import lru_cache
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from support import THREE_DAY_SHARDS
 from support.libraries import (
     BACKTEST_RUNTIME_CASES, TEST_PROFILE, TRADING_GOLDEN, cargo_executables, check_local_inputs,
     clean_environment, file_sha256, library_targets, libtest_inventory,
@@ -3523,6 +3524,14 @@ THREE_DAY_BACKTESTS = frozenset({
     "runtime_generation::minute::probe::tests::official_three_day_risk_step_lock_usdm",
     "admission::strategy::minute::tests::official_three_day_risk_giveback_spot",
     "runtime_generation::minute::probe::tests::official_three_day_risk_giveback_usdm",
+    "admission::strategy::minute::tests::official_three_day_reentry_cooldown_spot",
+    "admission::strategy::minute::tests::official_three_day_reentry_confirm_spot",
+    "admission::strategy::minute::tests::official_three_day_reentry_recovery_spot",
+    "admission::strategy::minute::tests::official_three_day_reentry_pullback_spot",
+    "runtime_generation::minute::probe::tests::official_three_day_reentry_cooldown_usdm",
+    "runtime_generation::minute::probe::tests::official_three_day_reentry_confirm_usdm",
+    "runtime_generation::minute::probe::tests::official_three_day_reentry_recovery_usdm",
+    "runtime_generation::minute::probe::tests::official_three_day_reentry_pullback_usdm",
     "admission::strategy::minute::tests::official_three_day_risk_progress_spot",
     "runtime_generation::minute::probe::tests::official_three_day_risk_progress_usdm",
     "admission::strategy::minute::tests::official_three_day_risk_progress_staged_spot",
@@ -3616,7 +3625,7 @@ def run_usdm_history(directory, window):
 
 
 def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_history=None, unit_suite=None):
-    three_day = unit_suite in ("three-day", "three-day-odd", "three-day-even")
+    three_day = unit_suite == "three-day" or unit_suite in THREE_DAY_SHARDS
     if unit_suite is not None:
         if ((not three_day and unit_suite != "ordinary") or functional or target is not None
                 or case is not None or lib_cases is not None or usdm_history is not None):
@@ -3669,9 +3678,9 @@ def run_backend_tests(target, case, *, functional=False, lib_cases=None, usdm_hi
                 if not THREE_DAY_BACKTESTS or not THREE_DAY_BACKTESTS < selected:
                     raise ValueError("Backend 单测分组缺少三日回测或普通用例")
                 selected = THREE_DAY_BACKTESTS if three_day else selected - THREE_DAY_BACKTESTS
-                if unit_suite in ("three-day-odd", "three-day-even"):
-                    start = 0 if unit_suite == "three-day-odd" else 1
-                    selected = frozenset(sorted(selected)[start::2])
+                if unit_suite in THREE_DAY_SHARDS:
+                    start = THREE_DAY_SHARDS.index(unit_suite)
+                    selected = frozenset(sorted(selected)[start::len(THREE_DAY_SHARDS)])
                     if not selected:
                         raise ValueError("三日回测分组为空")
             if lib_cases is not None:

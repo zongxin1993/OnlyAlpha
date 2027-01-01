@@ -250,6 +250,9 @@ struct SpotStrategy<'a> {
 }
 
 impl StrategyPort for SpotStrategy<'_> {
+    fn instrument_callback(&self) -> Option<&InstrumentCallback<'_>> {
+        Some(&self.callback)
+    }
     fn decide(
         &self,
         _: &OnlyInstrumentId,
@@ -340,6 +343,7 @@ impl StrategyPort for SpotStrategy<'_> {
                 }
             }
         };
+        self.callback.track_exit(intent.as_ref(), position);
         let observation = SpotLimitDecision {
             at: at.clone(),
             input_identity,

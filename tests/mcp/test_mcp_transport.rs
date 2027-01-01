@@ -255,6 +255,9 @@ async fn negotiates_and_filters_the_actual_catalog() {
         assert!(tool.description.as_deref().unwrap().contains(term));
         assert!(tool.description.as_deref().unwrap().contains("浮盈回吐"));
         assert!(tool.description.as_deref().unwrap().contains("时间退出"));
+        if name != "backtest_analysis" {
+            assert!(tool.description.as_deref().unwrap().contains("再入场"));
+        }
     }
     check_runtime_discovery(&mut host, &read).await;
     assert_eq!(
@@ -445,6 +448,8 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "PROGRESS_TIMEOUT",
                     "PROFIT_STAGNATION",
                     "PARTIAL_TIMEOUT",
+                    "REENTRY_BLOCKED",
+                    "REENTRY_RELEASED",
                     "COOLDOWN",
                     "MAX_HOLDING",
                     "SIGNAL_EXIT",

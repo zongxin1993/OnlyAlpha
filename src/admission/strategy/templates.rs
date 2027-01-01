@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 30] = [
+const CATALOG: [(&str, &str); 34] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -33,6 +33,10 @@ const CATALOG: [(&str, &str); 30] = [
     ("risk_progress_staged", "分阶段检查 1R 和 3R"),
     ("risk_stagnation", "2R 后连续两根未创新高退出"),
     ("risk_partial_timeout", "分档减仓后余仓限时退出"),
+    ("reentry_cooldown", "按退出原因差异化冷却"),
+    ("reentry_confirm", "时间退出后重新确认开仓"),
+    ("reentry_recovery", "止损后等待价格恢复"),
+    ("reentry_pullback", "止盈后回踩再入场"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -73,7 +77,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "risk_progress"
         | "risk_progress_staged"
         | "risk_stagnation"
-        | "risk_partial_timeout" => "partial_profit",
+        | "risk_partial_timeout"
+        | "reentry_cooldown"
+        | "reentry_confirm"
+        | "reentry_recovery"
+        | "reentry_pullback" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -182,9 +190,38 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         params["buy_offset_bps"] = integer(0);
         params["sell_offset_bps"] = integer(-1);
         params["max_holding_bars"] = integer(30);
-        params["max_daily_entries"] = integer(1);
+        params["max_daily_entries"] = integer(if variant.starts_with("reentry_") {
+            2
+        } else {
+            1
+        });
         params["cooldown_bars"] = integer(2);
         match variant {
+            "reentry_cooldown" => {
+                params["stop_loss_bps"] = integer(6);
+                params["take_profit_bps"] = integer(9);
+                params["stop_cooldown_bars"] = integer(10);
+                params["take_profit_cooldown_bars"] = integer(3);
+            }
+            "reentry_confirm" => {
+                params["conditions"]["entry"]["confirm_bars"] = json!(2);
+                params["max_holding_bars"] = integer(1);
+                params["rearm_after_time"] = integer(1);
+                params["fresh_reentry_confirm"] = integer(1);
+            }
+            "reentry_recovery" => {
+                params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                params["stop_loss_bps"] = integer(5);
+                params["recovery_r_milli"] = integer(500);
+                params["recovery_confirm_bars"] = integer(2);
+            }
+            "reentry_pullback" => {
+                params["stop_loss_bps"] = integer(6);
+                params["take_profit_bps"] = integer(14);
+                params["pullback_bps"] = integer(4);
+                params["fresh_reentry_confirm"] = integer(1);
+            }
             "risk_progress" | "risk_progress_staged" => {
                 params["stop_loss_bps"] = integer(6);
                 params["progress_check_bars"] = integer(2);

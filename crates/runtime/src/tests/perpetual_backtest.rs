@@ -209,7 +209,12 @@ impl<const ALTERNATE: bool> InstrumentStrategy for Scripted<ALTERNATE> {
             decimal("quantity"),
             decimal("limit"),
             OnlyTimeInForce::Gtc,
-            "scripted contract order",
+            if *code == 3 && ctx.params.contains_key("signal_cooldown_bars") {
+                // 作者自报止盈，但宿主没有配置止盈。实际退出仍须使用信号冷却。
+                "take-profit"
+            } else {
+                "scripted contract order"
+            },
         )?)
     }
 }
@@ -227,6 +232,7 @@ struct BacktestFixture {
 }
 
 struct FixtureEconomics<'a> {
+    signal_cooldown_bars: Option<i64>,
     multiplier: &'a str,
     opening_fee: &'a str,
     expected_positions: &'a [(u64, &'a str)],
@@ -240,6 +246,7 @@ struct FixtureEconomics<'a> {
 impl Default for FixtureEconomics<'_> {
     fn default() -> Self {
         Self {
+            signal_cooldown_bars: None,
             multiplier: "0.5",
             opening_fee: "0.05",
             expected_positions: &[],
@@ -345,6 +352,9 @@ impl BacktestFixture {
         }];
         let entry = Scripted::<false>::ENTRY_POINT;
         let mut parameters = std::collections::BTreeMap::new();
+        if let Some(n) = economics.signal_cooldown_bars {
+            parameters.insert("signal_cooldown_bars".into(), StrategyParameter::Integer(n));
+        }
         for order in orders {
             let code = match (order.side, order.effect) {
                 (OnlyPositionSide::Long, OnlyPositionEffect::Open) => 1,
@@ -2486,6 +2496,89 @@ fn perpetual_clock_gap_does_not_match_orders_or_read_the_next_bar_early() {
         run("100.00", "120.00", "0.001", changed_at, "99.89000000"),
         run("110.00", "130.00", "0.002", later_bar, "99.82000000"),
     );
+}
+
+#[test]
+fn fixed_limit_reentry_uses_the_filled_reduction_despite_another_proposal() {
+    // 原卖单挂在 120。另一张委托分别覆盖拒单、两单合计清仓和未成交的增仓单。
+    // 固定价、固定量，只配置普通信号冷却。清仓当根再次开仓必须被拦截。
+    for (first, action, second, rejected) in [
+        ("2", OnlyPositionEffect::Close, "119.999", true),
+        ("1", OnlyPositionEffect::Close, "120", false),
+        ("2", OnlyPositionEffect::Open, "90", false),
+    ] {
+        let bars = ["100.00", "100.00", "100.00", "100.00", "120.00", "120.00"]
+            .into_iter()
+            .enumerate()
+            .map(|(row, price)| bar(BOUNDARY - MINUTE + row as u64 * MINUTE, price))
+            .collect();
+        let orders = [
+            (BOUNDARY - MINUTE, OnlyPositionEffect::Open, "2", "100"),
+            (BOUNDARY + MINUTE, OnlyPositionEffect::Close, first, "120"),
+            (BOUNDARY + 2 * MINUTE, action, first, second),
+            (BOUNDARY + 3 * MINUTE, OnlyPositionEffect::Open, "2", "120"),
+        ]
+        .map(|(at, effect, quantity, limit)| OrderStep {
+            at,
+            side: OnlyPositionSide::Long,
+            effect,
+            quantity,
+            limit,
+        });
+        let fixture = BacktestFixture::with_economics(
+            bars,
+            &orders,
+            reference_rows("0", BOUNDARY),
+            venue_config(),
+            vec![BOUNDARY + MICROSECOND],
+            FixtureEconomics {
+                signal_cooldown_bars: Some(2),
+                ..FixtureEconomics::default()
+            },
+        );
+        let mut denied = false;
+        let result = fixture.run_observing(|_, event| {
+            if let EventOutcome::Market(row) = event {
+                if row.timestamp() == &stamp(BOUNDARY + 2 * MINUTE) {
+                    assert_eq!(row.intents().len(), 1);
+                    denied = row
+                        .facts()
+                        .iter()
+                        .any(|f| f["kind"] == "PERPETUAL_ADMISSION_REJECTED");
+                }
+                if row.timestamp() == &stamp(BOUNDARY + 3 * MINUTE) {
+                    assert!(row.intents().is_empty());
+                }
+            }
+            Ok(())
+        });
+        assert_eq!(denied, rejected);
+        assert_eq!(trade_facts(&result).len(), if first == "1" { 3 } else { 2 });
+        let cancels: Vec<_> = result
+            .facts()
+            .iter()
+            .map(|e| e.input())
+            .filter(|e| e["op"] == "CANCEL")
+            .collect();
+        if action == OnlyPositionEffect::Open {
+            assert_eq!(cancels.len(), 1);
+            assert_eq!(cancels[0]["time"], BOUNDARY + 3 * MINUTE);
+            assert_eq!(cancels[0]["payload"]["reason"], "risk-entry-cancel");
+            let add = result
+                .facts()
+                .iter()
+                .map(|e| e.input())
+                .find(|e| e["op"] == "ADMIT" && e["time"] == BOUNDARY + 2 * MINUTE)
+                .unwrap();
+            assert_eq!(cancels[0]["payload"]["order"], add["payload"]["order"]);
+        } else {
+            assert!(cancels.is_empty());
+        }
+        assert_eq!(
+            result.economic_result()["final_account"]["occupied_margin"],
+            "0.00000000"
+        );
+    }
 }
 
 #[test]

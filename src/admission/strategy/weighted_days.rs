@@ -317,6 +317,22 @@ fn official_three_day_risk_partial_timeout_spot() {
     check_compound_spot("risk_partial_timeout")
 }
 #[test]
+fn official_three_day_reentry_cooldown_spot() {
+    check_compound_spot("reentry_cooldown")
+}
+#[test]
+fn official_three_day_reentry_confirm_spot() {
+    check_compound_spot("reentry_confirm")
+}
+#[test]
+fn official_three_day_reentry_recovery_spot() {
+    check_compound_spot("reentry_recovery")
+}
+#[test]
+fn official_three_day_reentry_pullback_spot() {
+    check_compound_spot("reentry_pullback")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }
@@ -355,7 +371,7 @@ fn check_compound_spot(example: &str) {
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
-    let check = official_history::compound_check(example);
+    let check = official_history::compound_check(example, true);
     calculation::validate_verified(metadata, &result, replay, check)
         .unwrap();
     crate::publication::check_signal_page(&result, &submitted, false, 3);
