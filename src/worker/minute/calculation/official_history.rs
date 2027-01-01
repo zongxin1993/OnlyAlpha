@@ -693,7 +693,8 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         "reentry_recovery" if spot => |events| check_recovery(events, true),
         "reentry_recovery" => |events| check_recovery(events, false),
         "reentry_cooldown" | "reentry_confirm" | "reentry_pullback" => check_reentry,
-        "size_after_stop" | "size_loss_ladder" | "size_win_restore" | "size_reentry_risk" => {
+        "size_after_stop" | "size_loss_ladder" | "size_win_restore" | "size_reentry_risk"
+        | "drawdown_size" | "drawdown_ladder" | "drawdown_restore" | "drawdown_loss_risk" => {
             check_sized_rounds
         }
         "risk_ladder" | "risk_staged" => check_partial,
@@ -1125,6 +1126,7 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "stagnation_bars",
         "stop_size_bps",
         "loss_size_bps",
+        "drawdown_size_bps",
         "stop_cooldown_bars",
         "fresh_reentry_confirm",
         "recovery_r_milli",

@@ -110,6 +110,10 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 若缩量后超出目标精度，策略维持空仓，复盘仍保留缩量前后的数量。原计划已超精度时不再缩量。对比时，原计划与调整后的数量、预算差异都计入 `sizing_ns`，即使最终手数相同也能定位原计划的差异。超精度维持不产生委托或成交记录。
 
+启用权益回撤降仓时，`management.drawdown_control` 返回收盘权益高点 `high_water_mark`、严格创新高的时刻 `high_ns`、当根是否创新高 `new_high`、低于高点的连续收盘数 `underwater_bars` 和相对该高点的有符号回撤率 `drawdown`。当前权益在 `management.equity`。策略只用每根收盘时的账户权益更新高点。正式账户曲线按账户事件更新高水位，分钟内一度创新高又回落时，两者的高点和回撤率可能不同。首柱建立高点，平高时清空连续回撤计数并保留高点时刻。
+
+`stage` 为 0、1 或 2，正常档的 `size_bps` 和 `restore_bps` 为空。`confirmed_bars`、`required_bars` 记录当前确认进度和所需根数，退档后从零重新累计。`reduced` 和 `restored` 标识当根加深和解除档位，`reduced_ns`、`restored_ns` 保留各自最近一次发生时刻。回撤档位与实际缩量可以发生在不同收盘。`size_control.source` 增加单独生效的 `DRAWDOWN` 和并列最严格的 `EXIT_DRAWDOWN`、`LOSS_DRAWDOWN`、`ALL`。`BOTH` 仍仅指退出和连亏两项并列。
+
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 
 对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。

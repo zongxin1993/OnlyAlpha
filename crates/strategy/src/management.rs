@@ -17,7 +17,14 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 75] = [
+pub const PARAMETERS: [&str; 82] = [
+    "drawdown_trigger_bps",
+    "drawdown_size_bps",
+    "drawdown_restore_bps",
+    "second_drawdown_trigger_bps",
+    "second_drawdown_size_bps",
+    "second_drawdown_restore_bps",
+    "drawdown_restore_confirm_bars",
     "stop_size_bps",
     "take_profit_size_bps",
     "protection_size_bps",
@@ -152,6 +159,7 @@ pub struct ProfitLock {
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub drawdown: Option<crate::entry::DrawdownPlan>,
     pub reentry: Reentry,
     pub loss_sizes: [Option<crate::entry::LossSize>; 2],
     pub staged_size_restore: bool,
@@ -223,7 +231,12 @@ impl Management {
                     "entry_start_minute" => (0..1440).contains(value),
                     "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
+                    "drawdown_restore_bps" | "second_drawdown_restore_bps" => {
+                        (0..10000).contains(value)
+                    }
                     "trailing_giveback_bps"
+                    | "drawdown_trigger_bps"
+                    | "second_drawdown_trigger_bps"
                     | "stop_size_bps"
                     | "take_profit_size_bps"
                     | "protection_size_bps"
@@ -237,6 +250,8 @@ impl Management {
                     | "trailing_stop_bps"
                     | "loss_size_bps"
                     | "second_loss_size_bps"
+                    | "drawdown_size_bps"
+                    | "second_drawdown_size_bps"
                     | "partial_close_bps"
                     | "second_partial_close_bps" => (1..10000).contains(value),
                     _ => *value > 0,
@@ -417,6 +432,53 @@ impl Management {
         {
             return Err(StrategyError::InvalidDefinition("invalid loss size ladder"));
         }
+        let drawdown = {
+            let tier = |trigger, size, restore, default| -> StrategyResult<_> {
+                match (read(trigger)?, read(size)?, read(restore)?) {
+                    (None, None, None) => Ok(None),
+                    (Some(trigger_bps), Some(size_bps), restore)
+                        if restore.unwrap_or(default) < trigger_bps =>
+                    {
+                        Ok(Some(crate::entry::DrawdownTier {
+                            trigger_bps,
+                            size_bps,
+                            restore_bps: restore.unwrap_or(default),
+                        }))
+                    }
+                    _ => Err(StrategyError::InvalidDefinition("invalid drawdown tier")),
+                }
+            };
+            let first = tier(
+                "drawdown_trigger_bps",
+                "drawdown_size_bps",
+                "drawdown_restore_bps",
+                0,
+            )?;
+            let second = tier(
+                "second_drawdown_trigger_bps",
+                "second_drawdown_size_bps",
+                "second_drawdown_restore_bps",
+                first.map_or(0, |v| v.trigger_bps),
+            )?;
+            let confirm = read("drawdown_restore_confirm_bars")?;
+            match first {
+                Some(first)
+                    if second.is_none_or(|s| {
+                        s.trigger_bps > first.trigger_bps
+                            && s.size_bps < first.size_bps
+                            && s.restore_bps > first.restore_bps
+                    }) =>
+                {
+                    Some(crate::entry::DrawdownPlan {
+                        first,
+                        second,
+                        confirm_bars: confirm.unwrap_or(1),
+                    })
+                }
+                None if second.is_none() && confirm.is_none() => None,
+                _ => return Err(StrategyError::InvalidDefinition("invalid drawdown ladder")),
+            }
+        };
         let after = |bars, rearm, size| -> StrategyResult<_> {
             Ok(AfterExit {
                 cooldown: read(bars)?,
@@ -435,6 +497,7 @@ impl Management {
             }
         };
         let policy = Self {
+            drawdown,
             loss_sizes: [first_size, second_size],
             staged_size_restore: restore == Some(1),
             reentry: Reentry {

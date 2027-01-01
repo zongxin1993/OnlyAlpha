@@ -148,6 +148,147 @@ fn windows_include_the_start_exclude_the_end_and_combine_with_daily_caps() {
 }
 
 #[test]
+fn drawdown_tiers_follow_visible_equity_across_midnight_and_confirm_recovery() {
+    use crate::callback::StrategyParameter::Integer;
+    let params = [
+        ("drawdown_trigger_bps", 300),
+        ("drawdown_size_bps", 7500),
+        ("drawdown_restore_bps", 100),
+        ("second_drawdown_trigger_bps", 600),
+        ("second_drawdown_size_bps", 4000),
+        ("second_drawdown_restore_bps", 400),
+        ("drawdown_restore_confirm_bars", 2),
+        ("max_daily_drawdown_bps", 500),
+    ]
+    .map(|(k, v)| (k.to_owned(), Integer(v)))
+    .into();
+    let rules = Management::parse(&params).unwrap();
+    let mut clock = EntryClock::default();
+    // 模拟分钟时钟，持仓时计入浮盈。只在 1440 分钟重置日内限制。
+    for (at, nav, stage, confirmed, bars, new_high, paused) in [
+        (1436, "99", 0, 0, 0, false, false),
+        (1437, "100", 0, 0, 0, true, false),
+        (1438, "97.00000001", 0, 0, 1, false, false),
+        (1439, "94", 2, 0, 2, false, true),
+        (1440, "96", 2, 1, 3, false, false),
+        (1441, "95.99", 2, 0, 4, false, false),
+        (1442, "97", 2, 1, 5, false, false),
+        (1443, "96.5", 2, 0, 6, false, false),
+        (1444, "97", 2, 1, 7, false, false),
+        (1446, "99", 2, 1, 8, false, false),
+        (1447, "99", 1, 0, 9, false, false),
+        (1448, "99", 1, 1, 10, false, false),
+        (1449, "99", 0, 0, 11, false, false),
+        (1450, "97", 1, 0, 12, false, false),
+        (1451, "100", 0, 0, 0, false, false),
+        (1452, "101", 0, 0, 0, true, false),
+    ] {
+        let status = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), at > 1436)
+            .unwrap();
+        let d = status.drawdown.as_ref().unwrap();
+        assert_eq!(
+            (d.stage, d.confirmed_bars, d.underwater_bars, d.new_high),
+            (stage, confirmed, bars, new_high),
+            "at {at}"
+        );
+        assert_eq!(
+            d.high_ns,
+            if at == 1436 || at == 1452 { at } else { 1437 } * MINUTE
+        );
+        assert_eq!(status.block().is_some(), paused);
+        assert_eq!(
+            status
+                .size_control(rules, &Default::default())
+                .effective_bps(),
+            [10000, 7500, 4000][stage]
+        );
+        assert_eq!(d.reduced_ns == Some(at * MINUTE), matches!(at, 1439 | 1450));
+        assert_eq!(
+            d.restored_ns == Some(at * MINUTE),
+            matches!(at, 1447 | 1449 | 1451)
+        );
+    }
+}
+
+#[test]
+fn drawdown_parameters_and_default_recovery_are_bound_to_their_tier() {
+    use crate::callback::StrategyParameter::Integer;
+    let parse = |pairs: &[(&str, i64)]| {
+        Management::parse(
+            &pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), Integer(*v)))
+                .collect(),
+        )
+    };
+    let a = ("drawdown_trigger_bps", 300);
+    let b = ("drawdown_size_bps", 7500);
+    let c = ("second_drawdown_trigger_bps", 600);
+    let d = ("second_drawdown_size_bps", 5000);
+    for invalid in [
+        vec![a],
+        vec![b],
+        vec![c, d],
+        vec![a, b, c],
+        vec![("drawdown_restore_confirm_bars", 1)],
+        vec![a, b, ("drawdown_restore_confirm_bars", 0)],
+        vec![a, b, ("drawdown_restore_bps", 300)],
+        vec![a, b, ("second_drawdown_restore_bps", 100)],
+        vec![a, b, ("second_drawdown_trigger_bps", 300), d],
+        vec![a, b, c, ("second_drawdown_size_bps", 7500)],
+        vec![
+            a,
+            b,
+            c,
+            d,
+            ("drawdown_restore_bps", 100),
+            ("second_drawdown_restore_bps", 99),
+        ],
+        vec![("drawdown_trigger_bps", 10001), b],
+        vec![a, ("drawdown_size_bps", 10000)],
+        vec![a, ("drawdown_size_bps", 0)],
+        vec![a, b, ("drawdown_restore_bps", -1)],
+    ] {
+        assert!(parse(&invalid).is_err(), "{invalid:?}");
+    }
+    let rules = parse(&[a, b, c, d]).unwrap();
+    let plan = rules.drawdown.unwrap();
+    assert_eq!(plan.first.restore_bps, 0);
+    assert_eq!(plan.second.unwrap().restore_bps, 300);
+    let mut clock = EntryClock::default();
+    assert!(
+        clock
+            .advance(rules, 0, &"0".parse().unwrap(), false)
+            .is_err()
+    );
+    for (at, nav, stage) in [
+        (0, "100", 0),
+        (1, "94", 2),
+        (2, "97", 1),
+        (3, "99", 1),
+        (4, "100", 0),
+    ] {
+        let s = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), false)
+            .unwrap();
+        assert_eq!(s.drawdown.as_ref().unwrap().stage, stage);
+    }
+    assert!(
+        clock
+            .advance(
+                Management::default(),
+                5 * MINUTE,
+                &"50".parse().unwrap(),
+                false
+            )
+            .unwrap()
+            .drawdown
+            .is_none()
+    );
+}
+
+#[test]
 fn malformed_limits_and_partial_pairs_are_rejected() {
     use crate::callback::StrategyParameter::Integer;
     let parse = |pairs: &[(&str, i64)]| {

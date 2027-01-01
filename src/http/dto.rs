@@ -1246,8 +1246,15 @@ record!(SizeControl {
     original_budget:Option<String>,adjusted_budget:Option<String>,
     original_quantity:Option<String>,adjusted_quantity:Option<String>,
 });
+record!(DrawdownControl {
+    high_water_mark:String, high_ns:String, new_high:bool, underwater_bars:String,
+    drawdown:String, stage:u64, size_bps:Option<i64>, restore_bps:Option<i64>,
+    confirmed_bars:String, required_bars:String, reduced:bool, restored:bool,
+    reduced_ns:Option<String>, restored_ns:Option<String>,
+});
 record!(PositionManagement{
     size_control:Option<SizeControl>,
+    drawdown_control:Option<DrawdownControl>,
     reentry:Option<ReentryState>,
     time_exit:Option<TimeExitState>,
     profit_lock:Option<ProfitLockState>,
@@ -1310,6 +1317,10 @@ pub(super) enum SignalFilter {
     SizeReduced,
     SizeRestored,
     SizeBelowMinimum,
+    DrawdownReduced,
+    DrawdownRestored,
+    DrawdownActive,
+    EquityNewHigh,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1384,6 +1395,7 @@ record!(BacktestDivergence{
     sizing_ns:Option<String>,protection_ns:Option<String>,time_exit_ns:Option<String>,
     reentry_ns:Option<String>,
     size_control_ns:Option<String>,
+    drawdown_control_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,

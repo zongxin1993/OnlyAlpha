@@ -83,6 +83,47 @@ fn exit_sizes_persist_until_an_actual_new_position_and_never_multiply() {
 }
 
 #[test]
+fn exit_loss_and_drawdown_sizes_use_the_strictest_active_limit() {
+    for (exit, loss, drawdown) in [
+        (5000, 7500, 4000),
+        (3000, 7500, 4000),
+        (5000, 2000, 4000),
+        (4000, 4000, 4000),
+    ] {
+        let rules = policy(&[
+            ("stop_size_bps", exit),
+            ("loss_size_after", 1),
+            ("loss_size_bps", loss),
+            ("drawdown_trigger_bps", 300),
+            ("drawdown_size_bps", drawdown),
+        ])
+        .unwrap();
+        let mut c = ReentryClock::default();
+        let mut entries = crate::entry::EntryClock::default();
+        for (n, eq, held, sale) in [
+            (0, "100", false, None),
+            (1, "100", true, None),
+            (2, "97", false, Some(("stop-loss", "97"))),
+            (3, "97", false, None),
+        ] {
+            tick(&mut c, rules, n, "97", held, sale).unwrap();
+            let s = entries
+                .advance(rules, (1438 + n) * 60_000_000_000, &q(eq), held)
+                .unwrap();
+            let control = s.size_control(rules, &c);
+            if n >= 2 {
+                assert_eq!(control.effective_bps(), exit.min(loss).min(drawdown));
+                assert_eq!(control.drawdown_bps, Some(drawdown));
+                assert_eq!(control.exit_bps, Some(exit));
+                assert_eq!(control.loss_bps, Some(loss));
+            } else {
+                assert_eq!(control.effective_bps(), 10000);
+            }
+        }
+    }
+}
+
+#[test]
 fn loss_sizes_persist_across_midnight_and_only_profit_restores_them() {
     for staged in [0, 1] {
         let rules = policy(&[

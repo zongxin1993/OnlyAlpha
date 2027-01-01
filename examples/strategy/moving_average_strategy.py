@@ -15,7 +15,7 @@ class MovingAverageStrategy(Strategy):
             if ("partial_close_bps" in ctx.params or ctx.dynamic_size("target_quantity")
                     or any(name in ctx.params for name in (
                         "stop_size_bps", "take_profit_size_bps", "protection_size_bps",
-                        "time_size_bps", "signal_size_bps", "loss_size_bps",
+                        "time_size_bps", "signal_size_bps", "loss_size_bps", "drawdown_size_bps",
                     ))):
                 if ctx.position is not None:
                     return ctx.target_quantity(ctx.position.quantity, reason="快线高于慢线")

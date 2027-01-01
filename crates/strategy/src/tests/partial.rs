@@ -548,6 +548,99 @@ fn opening_size_source_is_explicit_even_when_original_quantities_match() {
 }
 
 #[test]
+fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
+    use StrategyParameter::*;
+    // 模拟时钟与规则。净权益从 100 降至 90，回撤档位比连亏档位更严格。
+    with_pending_partial(|ctx, _| {
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let grid = limit_rules();
+        let close = q("100");
+        let equity = q("90");
+        let held = ctx.position;
+        let mut pending = ctx.open_orders[0].clone();
+        pending.side = OnlyOrderSide::Buy;
+        pending.reduces_exposure = false;
+        for (size, expected) in [
+            (Decimal(q("0.5")), "0.25"),
+            (Notional(q("50")), "0.25"),
+            (EquityBps(5000), "0.22"),
+            (RiskBps(500), "0.22"),
+        ] {
+            let params = BTreeMap::from([
+                ("buy_limit".into(), Decimal(close.clone())),
+                ("sell_limit".into(), Decimal(close.clone())),
+                ("drawdown_trigger_bps".into(), Integer(500)),
+                ("drawdown_size_bps".into(), Integer(5000)),
+                ("loss_size_after".into(), Integer(1)),
+                ("loss_size_bps".into(), Integer(7500)),
+                ("stop_loss_bps".into(), Integer(1000)),
+                ("quantity".into(), size.clone()),
+                ("target_quantity".into(), size),
+            ]);
+            let rules = Management::parse(&params).unwrap();
+            for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+                let mut clock = OrderClock::new(mode);
+                for n in 1_i64..=6 {
+                    let at = OnlyTimestamp::from_unix_nanos((n * 60_000_000_000).into());
+                    pending.status = if n == 4 {
+                        OpenOrderStatus::Unknown
+                    } else {
+                        OpenOrderStatus::Known(OnlyOrderStatus::Accepted)
+                    };
+                    let active = InstrumentContext {
+                        params: &params,
+                        position: if n == 2 { held } else { None },
+                        time: DecisionTime {
+                            as_of: &at,
+                            visible_until: &at,
+                            calendar_version: "test",
+                        },
+                        account: AccountSummary {
+                            timestamp: &at,
+                            total_equity: if n == 1 { &close } else { &equity },
+                            ..ctx.account
+                        },
+                        open_orders: if n == 4 || n == 5 {
+                            std::slice::from_ref(&pending)
+                        } else {
+                            &[]
+                        },
+                        limit_basis: Some(LimitBasis {
+                            close: &close,
+                            tick: grid.price_tick(),
+                            rules: Some(&grid),
+                        }),
+                        ..ctx
+                    };
+                    let proposed = if n == 1 || n == 2 || n == 5 {
+                        InstrumentDecision::hold("wait").unwrap()
+                    } else if mode == ExitMode::SpotTarget {
+                        LongAction::Open
+                            .spot_decision(&active, ["open"; 3])
+                            .unwrap()
+                    } else {
+                        LongAction::Open
+                            .contract_decision(&active, ["open"; 3])
+                            .unwrap()
+                    };
+                    let actual = clock.apply(rules, &active, proposed).unwrap();
+                    match n {
+                        4 => assert_eq!(actual.reason(), "order-unconfirmed"),
+                        3 | 6 => assert_eq!(
+                            actual
+                                .quantity()
+                                .or_else(|| actual.order_intent()?.contract_quantity()),
+                            Some(&q(expected))
+                        ),
+                        _ => assert_eq!(actual.reason(), "wait"),
+                    }
+                }
+            }
+        }
+    });
+}
+
+#[test]
 fn reduced_size_scales_before_rounding_and_respects_both_minimums() {
     let rules = limit_rules();
     let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();

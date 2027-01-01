@@ -206,6 +206,12 @@ impl Totals {
             "SIZE_REDUCED" => row["management"]["size_control"]["reduced"] == true,
             "SIZE_RESTORED" => row["management"]["size_control"]["restored"] == true,
             "SIZE_BELOW_MINIMUM" => row["management"]["size_control"]["below_minimum"] == true,
+            "DRAWDOWN_REDUCED" => row["management"]["drawdown_control"]["reduced"] == true,
+            "DRAWDOWN_RESTORED" => row["management"]["drawdown_control"]["restored"] == true,
+            "DRAWDOWN_ACTIVE" => row["management"]["drawdown_control"]["stage"]
+                .as_u64()
+                .is_some_and(|n| n > 0),
+            "EQUITY_NEW_HIGH" => row["management"]["drawdown_control"]["new_high"] == true,
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
             "REENTRY_RELEASED" => {
                 !row["timestamp_ns"].is_null()
@@ -733,6 +739,7 @@ impl HoldingTrace {
             Value::Null
         };
         let mut size_control = Value::Null;
+        let mut drawdown_control = Value::Null;
         let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
@@ -744,14 +751,39 @@ impl HoldingTrace {
             if rules.controls_size() {
                 let control = state.size_control(rules, &self.reentry);
                 bps = control.effective_bps();
+                if let (Some(plan), Some(d)) = (rules.drawdown, &state.drawdown) {
+                    let rate = onlyalpha_analytics::equity_change_rate(
+                        equity.as_big_decimal(),
+                        d.high.as_big_decimal(),
+                    )
+                    .map_err(|_| Error::Integrity)?
+                    .ok_or(Error::Integrity)?;
+                    drawdown_control = json!({
+                        "high_water_mark":show(&d.high),"high_ns":d.high_ns.to_string(),
+                        "new_high":d.new_high,"underwater_bars":d.underwater_bars.to_string(),
+                        "drawdown":rate.to_plain_string(),"stage":d.stage,"size_bps":control.drawdown_bps,
+                        "restore_bps":d.tier.map(|t|t.restore_bps),
+                        "confirmed_bars":d.confirmed_bars.to_string(),
+                        "required_bars":plan.confirm_bars.to_string(),
+                        "reduced":d.reduced_ns==Some(at),"restored":d.restored_ns==Some(at),
+                        "reduced_ns":d.reduced_ns.map(|v|v.to_string()),
+                        "restored_ns":d.restored_ns.map(|v|v.to_string())
+                    });
+                }
                 let source = match (
-                    control.exit_bps.unwrap_or(10000),
-                    control.loss_bps.unwrap_or(10000),
+                    control.exit_bps == Some(bps),
+                    control.loss_bps == Some(bps),
+                    control.drawdown_bps == Some(bps),
                 ) {
-                    (10000, 10000) => None,
-                    (a, b) if a == b => Some("BOTH"),
-                    (a, b) if a < b => Some("EXIT"),
-                    _ => Some("LOSS"),
+                    _ if bps == 10000 => None,
+                    (true, false, false) => Some("EXIT"),
+                    (false, true, false) => Some("LOSS"),
+                    (true, true, false) => Some("BOTH"),
+                    (false, false, true) => Some("DRAWDOWN"),
+                    (true, false, true) => Some("EXIT_DRAWDOWN"),
+                    (false, true, true) => Some("LOSS_DRAWDOWN"),
+                    (true, true, true) => Some("ALL"),
+                    _ => return Err(Error::Integrity),
                 };
                 size_control = json!({
                     "loss_stage":state.loss_stage,"consecutive_losses":state.consecutive_losses.to_string(),
@@ -962,7 +994,7 @@ impl HoldingTrace {
             size_control["below_minimum"] = json!(below);
         }
         Ok(
-            json!({"size_control":size_control,"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+            json!({"size_control":size_control,"drawdown_control":drawdown_control,"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.holding.held,"reentry":reentry,"time_exit":time_exit,"peak_close":self.holding.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "profit_lock":profit_lock,"trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),

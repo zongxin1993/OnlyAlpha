@@ -687,6 +687,12 @@
               }
             ]
           },
+          "drawdown_control_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "entry_control_ns": {
             "type": [
               "string",
@@ -802,6 +808,7 @@
           "condition",
           "condition_ns",
           "cycle",
+          "drawdown_control_ns",
           "entry_control_ns",
           "fee_ns",
           "nav_ns",
@@ -2734,6 +2741,86 @@
         ],
         "type": "object"
       },
+      "DrawdownControl": {
+        "additionalProperties": false,
+        "properties": {
+          "confirmed_bars": {
+            "type": "string"
+          },
+          "drawdown": {
+            "type": "string"
+          },
+          "high_ns": {
+            "type": "string"
+          },
+          "high_water_mark": {
+            "type": "string"
+          },
+          "new_high": {
+            "type": "boolean"
+          },
+          "reduced": {
+            "type": "boolean"
+          },
+          "reduced_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "required_bars": {
+            "type": "string"
+          },
+          "restore_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "restored": {
+            "type": "boolean"
+          },
+          "restored_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "underwater_bars": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "confirmed_bars",
+          "drawdown",
+          "high_ns",
+          "high_water_mark",
+          "new_high",
+          "reduced",
+          "reduced_ns",
+          "required_bars",
+          "restore_bps",
+          "restored",
+          "restored_ns",
+          "size_bps",
+          "stage",
+          "underwater_bars"
+        ],
+        "type": "object"
+      },
       "EditSession": {
         "additionalProperties": false,
         "properties": {
@@ -4341,6 +4428,16 @@
           "cooldown_remaining": {
             "type": "string"
           },
+          "drawdown_control": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DrawdownControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "effective_stop": {
             "type": [
               "string",
@@ -4497,6 +4594,7 @@
           "breakeven_stop",
           "close",
           "cooldown_remaining",
+          "drawdown_control",
           "effective_stop",
           "entry_atr",
           "entry_control",
@@ -6328,6 +6426,10 @@
           "SIZE_REDUCED",
           "SIZE_RESTORED",
           "SIZE_BELOW_MINIMUM",
+          "DRAWDOWN_REDUCED",
+          "DRAWDOWN_RESTORED",
+          "DRAWDOWN_ACTIVE",
+          "EQUITY_NEW_HIGH",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",
