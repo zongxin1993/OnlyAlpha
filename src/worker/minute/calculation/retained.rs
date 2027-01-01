@@ -428,21 +428,24 @@ fn mean_target(
     run: &Run<'_>,
     row: &Value,
     number: usize,
+    management: onlyalpha_strategy::management::Management,
 ) -> Result<(&'static str, Option<String>)> {
     let values = &row["factors"];
     checked(exact_fields(values, &["fast", "slow"]))?;
     let read = |index| factor_value(run, values, index, number);
     Ok(match (read(0)?, read(1)?) {
-        (Some(fast), Some(slow))
-            if fast > slow
-                && (run.model["quantity"].is_object()
-                    || run.definition.params().contains_key("partial_close_bps"))
-                && array(&row["account"], "positions")?.is_empty()
-                && !array(row, "open_orders")?.is_empty() =>
-        {
-            ("买单在途", None)
-        }
         (Some(fast), Some(slow)) if fast > slow => {
+            if array(&row["account"], "positions")?.is_empty()
+                && !array(row, "open_orders")?.is_empty()
+            {
+                // 动态数量和分档策略在回调内主动等待。固定量 R 策略由订单时钟拦截增仓。
+                if run.model["quantity"].is_object() || management.partial.is_some() {
+                    return Ok(("买单在途", None));
+                }
+                if management.uses_r() {
+                    return Ok(("risk-no-increase", None));
+                }
+            }
             let qty = expected_quantity(run, row)?;
             if let Some(reason) = onlyalpha_strategy::sizing::opening_hold_reason(&qty) {
                 (reason, None)
@@ -643,7 +646,7 @@ fn check_observations(
         };
         let reverse;
         let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
-            let (reason, target) = mean_target(run, row, index + 1)?;
+            let (reason, target) = mean_target(run, row, index + 1, management)?;
             let want_long = target.as_ref().map(|q| q != "0");
             reverse = want_long == Some(false);
             let blocked = book.pending.is_some() && want_long == Some(book.long.is_some());
@@ -800,8 +803,12 @@ fn check_observations(
                 target = spot.then(|| "0".to_string());
             } else if book.pending.is_none()
                 && !close
-                && let Some((stage, partial)) =
-                    checked(management.partial_target(&cost, visible, book.filled_stage))?
+                && let Some((stage, partial)) = checked(management.partial_target(
+                    &cost,
+                    visible,
+                    entry_atr.as_ref(),
+                    book.filled_stage,
+                ))?
             {
                 let rules = relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?;
                 let split = checked(partial.split(

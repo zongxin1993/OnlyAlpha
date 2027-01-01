@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 18] = [
+const CATALOG: [(&str, &str); 22] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -21,6 +21,10 @@ const CATALOG: [(&str, &str); 18] = [
     ("partial_trailing", "分钟动量与减仓后移动保护"),
     ("partial_ladder", "分钟动量与三档止盈"),
     ("partial_staged", "分钟动量与分档保本移动保护"),
+    ("fixed_risk_reward", "固定止损与 3R 止盈"),
+    ("atr_risk_reward", "ATR 止损与 1.5R 止盈"),
+    ("risk_ladder", "按初始风险分三档止盈"),
+    ("risk_staged", "1R 保本与 2R 移动保护"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -47,8 +51,8 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         "macd_protected" | "macd_session" => "macd_trend",
         "reentry_atr" => "reentry",
         "breakout_risk" => "breakout",
-        "partial_ladder" => "partial_profit",
-        "partial_staged" => "partial_trailing",
+        "partial_ladder" | "partial_staged" | "partial_trailing" | "fixed_risk_reward"
+        | "atr_risk_reward" | "risk_ladder" | "risk_staged" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -70,7 +74,7 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
     let term = |alias: &str, op: &str, right: Value| json!({"left":{"factor":alias},"op":op,"right":right});
     let gt = |a: &str, b: &str| term(a, "GT", json!({"factor":b}));
     match id {
-        "partial_profit" | "partial_trailing" => {
+        "partial_profit" => {
             add("price", "$close", None);
             let previous = json!({"previous":"price"});
             params["conditions"] = json!({
@@ -153,26 +157,55 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         }
     }
     let integer = |n: i64| json!({"integer":n.to_string()});
-    if matches!(id, "partial_profit" | "partial_trailing") {
-        let staged = matches!(variant, "partial_ladder" | "partial_staged");
+    if id == "partial_profit" {
         params["buy_offset_bps"] = integer(0);
         params["sell_offset_bps"] = integer(-1);
-        params["partial_take_profit_bps"] = integer(5);
-        params["partial_close_bps"] = integer(if staged { 3500 } else { 5000 });
-        if staged {
-            params["second_partial_take_profit_bps"] = integer(12);
-            params["second_partial_close_bps"] = integer(3500);
-        }
-        params["breakeven_after_partial"] = integer(1);
-        params["stop_loss_bps"] = integer(100);
         params["max_holding_bars"] = integer(30);
         params["max_daily_entries"] = integer(1);
         params["cooldown_bars"] = integer(2);
-        if id == "partial_profit" {
-            params["take_profit_bps"] = integer(15);
-        } else {
-            params["trailing_stop_bps"] = integer(5);
-            params["trailing_after_partial"] = integer(if staged { 2 } else { 1 });
+        match variant {
+            "fixed_risk_reward" => {
+                params["stop_loss_bps"] = integer(5);
+                params["take_profit_r_milli"] = integer(3000);
+            }
+            "atr_risk_reward" => {
+                add("atr", "atr", Some(14));
+                params["stop_atr_milli"] = integer(1000);
+                params["take_profit_r_milli"] = integer(1500);
+            }
+            "risk_ladder" | "risk_staged" => {
+                params["stop_loss_bps"] = integer(6);
+                params["partial_take_profit_r_milli"] = integer(1000);
+                params["partial_close_bps"] = integer(3500);
+                params["second_partial_take_profit_r_milli"] = integer(2000);
+                params["second_partial_close_bps"] = integer(3500);
+                if variant == "risk_staged" {
+                    params["breakeven_trigger_r_milli"] = integer(1000);
+                    params["trailing_trigger_r_milli"] = integer(2000);
+                    params["trailing_stop_bps"] = integer(5);
+                    params["take_profit_r_milli"] = integer(4000);
+                } else {
+                    params["breakeven_after_partial"] = integer(1);
+                    params["take_profit_r_milli"] = integer(2750);
+                }
+            }
+            _ => {
+                let staged = matches!(variant, "partial_ladder" | "partial_staged");
+                params["partial_take_profit_bps"] = integer(5);
+                params["partial_close_bps"] = integer(if staged { 3500 } else { 5000 });
+                if staged {
+                    params["second_partial_take_profit_bps"] = integer(12);
+                    params["second_partial_close_bps"] = integer(3500);
+                }
+                params["breakeven_after_partial"] = integer(1);
+                params["stop_loss_bps"] = integer(100);
+                if matches!(variant, "partial_profit" | "partial_ladder") {
+                    params["take_profit_bps"] = integer(15);
+                } else {
+                    params["trailing_stop_bps"] = integer(5);
+                    params["trailing_after_partial"] = integer(if staged { 2 } else { 1 });
+                }
+            }
         }
     } else if matches!(variant, "ema_daily" | "macd_session") {
         params["max_daily_entries"] = integer(1);

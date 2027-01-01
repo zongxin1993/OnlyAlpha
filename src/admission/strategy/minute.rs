@@ -1350,6 +1350,48 @@ mod tests {
     }
 
     #[test]
+    fn fixed_r_spot_mean_replays_pending_buy_without_another_target() {
+        use crate::worker::minute::{calculation, pages};
+        // 固定数量且不分档，第一笔买单跨段未成交。再次看多不能增加原委托。
+        let (mut request, dataset) = mean_window(132, "58000", "59000");
+        let params = &mut request["definition"]["params"];
+        params["stop_loss_bps"] = json!({"integer":200});
+        params["take_profit_r_milli"] = json!({"integer":3000});
+        request["model"] = calculation::run_model(
+            MINUTE_SPOT_PROFILE,
+            &dataset["source_rules"],
+            &request["definition"],
+            Some(&json!("2500.25")),
+            request["start_ns"].as_i64().unwrap(),
+            request["end_ns"].as_i64().unwrap(),
+        )
+        .unwrap();
+        let result = calculation::compute_in_segments(&request, 20).unwrap();
+        let rows = pages::rows(
+            result["causal_evidence"]["observations"]
+                .as_array()
+                .unwrap(),
+            132,
+            None,
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        assert_eq!(rows[19]["intent"]["side"], "BUY");
+        assert!(rows[20..].iter().all(
+            |row| row["intent"].is_null() && row["open_orders"].as_array().unwrap().len() == 1
+        ));
+        assert!(
+            rows[20..]
+                .iter()
+                .any(|row| row["decision"]["reason"] == "risk-no-increase"
+                    && row["decision"]["target_quantity"].is_null())
+        );
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 0);
+        calculation::validate_result(&request, &result).unwrap();
+    }
+
+    #[test]
     fn minute_mean_pending_reversal_does_not_duplicate_or_replace_an_order() {
         use crate::worker::minute::{calculation, pages};
         // 最低价始终高于买入限价，首笔一直挂单。反向目标被在途单拦截。

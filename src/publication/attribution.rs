@@ -63,6 +63,8 @@ struct Round {
     latest: Value,
     breakeven_ns: Value,
     trailing_ns: Value,
+    partial_cancel_ns: Value,
+    deferred_trailing: Value,
     high: Decimal,
     low: Decimal,
 }
@@ -117,7 +119,8 @@ fn risk_outcome(plan: &Value, pnl: &Decimal) -> Result<Option<(Decimal, Decimal)
 impl Round {
     fn observe(&mut self, row: &Value, quantity: &Decimal) -> Result<()> {
         let state = &row["management"];
-        let pnl = (decimal(&state["close"])? - decimal(&state["average_cost"])?) * quantity;
+        let close = decimal(&state["close"])?;
+        let pnl = (&close - decimal(&state["average_cost"])?) * quantity;
         self.high = self.high.clone().max(pnl.clone());
         self.low = self.low.clone().min(pnl);
         if self.latest.is_null() {
@@ -129,6 +132,26 @@ impl Round {
         if self.trailing_ns.is_null() && !state["trailing_stop"].is_null() {
             self.trailing_ns = row["timestamp_ns"].clone();
         }
+        // 按原减仓单的撤单时刻取线。超时和保护可同柱发生，确认时峰值可能已上移。
+        if row["reason"]
+            .as_str()
+            .and_then(PartialStage::from_reason)
+            .is_some()
+        {
+            self.partial_cancel_ns = row["lifecycle"]["cancel_requested_ns"].clone();
+        }
+        if !self.partial_cancel_ns.is_null() && self.partial_cancel_ns == row["timestamp_ns"] {
+            self.partial_cancel_ns = Value::Null;
+            let line = &state["trailing_stop"];
+            if !line.is_null() && close <= decimal(line)? {
+                self.deferred_trailing = line.clone();
+            }
+        } else if row["reason"] != "cancel-pending"
+            && !(row["reason"] == "trailing-stop" && row["order_status"] == "FILLED")
+        {
+            // 延续的全平单若被拒绝或未成交，之后的新单使用自己的触发线。
+            self.deferred_trailing = Value::Null;
+        }
         self.latest = state.clone();
         Ok(())
     }
@@ -138,7 +161,7 @@ impl Round {
             .transpose()?
             .flatten();
         Ok(
-            json!({"entry_atr":self.plan["entry_atr"],"risk_budget":self.plan["risk_budget"],
+            json!({"risk_progress":self.latest["risk_progress"],"entry_atr":self.plan["entry_atr"],"risk_budget":self.plan["risk_budget"],
         "planned_stop":self.plan["planned_stop"],"planned_risk":self.plan["planned_risk"],
         "initial_stop":self.initial_stop,"effective_stop":self.latest["effective_stop"],
         "breakeven_stop":self.latest["breakeven_stop"],"trailing_stop":self.latest["trailing_stop"],
@@ -177,8 +200,36 @@ impl Round {
 
     fn fill(&mut self, row: &Value, fill: &Value) -> Result<()> {
         let value = decimal(&fill["price"])? * decimal(&fill["quantity"])?;
-        let leg = json!({"signal":source(row),"trade":fill,"amount":amount(&value)});
         let stage = row["reason"].as_str().and_then(PartialStage::from_reason);
+        let state = &row["management"];
+        let trigger = match stage {
+            Some(PartialStage::First) => &state["partial_exit"]["stages"][0]["trigger_price"],
+            Some(PartialStage::Second) => &state["partial_exit"]["stages"][1]["trigger_price"],
+            None => match row["reason"].as_str() {
+                Some("take-profit") => &state["take_profit"],
+                Some("stop-loss") => &state["stop_loss"],
+                Some("breakeven-stop") => &state["breakeven_stop"],
+                Some("trailing-stop") if !self.deferred_trailing.is_null() => {
+                    &self.deferred_trailing
+                }
+                Some("trailing-stop") => &state["trailing_stop"],
+                _ => &Value::Null,
+            },
+        };
+        let distance = &state["risk_progress"]["initial_risk_distance"];
+        let multiple = |price: &Value| {
+            if distance.is_null() || price.is_null() {
+                return Ok(None);
+            }
+            signals::price_r(
+                &decimal(price)?,
+                &decimal(&state["average_cost"])?,
+                &decimal(distance)?,
+            )
+            .map(Some)
+        };
+        let leg = json!({"signal":source(row),"trade":fill,"amount":amount(&value),
+            "trigger_price":trigger,"trigger_r":multiple(trigger)?,"fill_r":multiple(&fill["price"])?});
         match text(&fill["side"])? {
             "BUY" => {
                 ensure(self.entry.is_null() && self.exit.is_null() && stage.is_none())?;
@@ -468,6 +519,60 @@ fn partial_exit_preserves_open_tail_and_accounts_for_both_funding_periods() {
     assert_eq!(detail["pnl_after_funding"], "5.00000000");
     assert_eq!(detail["partial_exits"], tail["detail"]["partial_exits"]);
     assert_eq!(detail["exit"]["trade"], exit);
+}
+
+#[cfg(test)]
+#[test]
+fn trailing_exit_uses_the_first_breached_line_only_for_the_deferred_order() {
+    // 受控分钟回调，初仓成本 100、1R 为 2，挂出部分卖单后触发保护，确认时反弹。
+    for (reason, retry) in [
+        ("partial-exit-cancel", false),
+        ("pending-timeout", false),
+        ("partial-exit-cancel", true),
+    ] {
+        let mut round = Round::default();
+        round
+            .fill(
+                &json!({"reason":"open"}),
+                &json!({"side":"BUY","price":"100","quantity":"2"}),
+            )
+            .unwrap();
+        let held = Decimal::from(2);
+        let row = |at: &str, why: &str, close: &str, line: &str| {
+            json!({
+                "timestamp_ns":at,"reason":why,
+                "management":{"average_cost":"100","close":close,"trailing_stop":line,
+                    "risk_progress":{"initial_risk_distance":"2"}}
+            })
+        };
+        let mut partial = row("1", "partial-take-profit", "102", "100.98");
+        partial["lifecycle"] = json!({"cancel_requested_ns":"2"});
+        round.observe(&partial, &held).unwrap();
+        round
+            .observe(&row("2", reason, "100.5", "100.98"), &held)
+            .unwrap();
+        let mut exit = row("3", "trailing-stop", "104", "102.96");
+        if retry {
+            exit["order_status"] = json!("REJECTED");
+            round.observe(&exit, &held).unwrap();
+            exit = row("4", "trailing-stop", "102", "102.96");
+        }
+        exit["order_status"] = json!("FILLED");
+        round.observe(&exit, &held).unwrap();
+        round
+            .fill(
+                &exit,
+                &json!({"side":"SELL","price":"109.2","quantity":"2"}),
+            )
+            .unwrap();
+        assert_eq!(
+            round.exit["trigger_price"],
+            if retry { "102.96" } else { "100.98" }
+        );
+        assert_eq!(round.exit["trigger_r"], if retry { "1.48" } else { "0.49" });
+        assert_eq!(round.exit["fill_r"], "4.6");
+        assert_eq!(round.latest["trailing_stop"], "102.96");
+    }
 }
 
 #[cfg(test)]

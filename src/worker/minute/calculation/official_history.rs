@@ -1014,6 +1014,21 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
     )
     .unwrap();
     if request["definition"]["params"]
+        .get("take_profit_r_milli")
+        .is_some()
+    {
+        // 动量只回看一根收盘。ATR 使用当前已闭合值，14 个真实波幅需 15 根成交柱。
+        if request["definition"]["params"]
+            .get("stop_atr_milli")
+            .is_some()
+        {
+            assert_eq!(report["minimum_observations"], json!([15, 1]));
+            assert_eq!(report["complete_rows"], 4306);
+        } else {
+            assert_eq!(report["minimum_observations"], json!([1]));
+            assert_eq!(report["complete_rows"], 4319);
+        }
+    } else if request["definition"]["params"]
         .get("partial_close_bps")
         .is_some()
         && request["definition"]["params"].get("conditions").is_some()

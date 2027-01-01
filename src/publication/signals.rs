@@ -4,6 +4,7 @@ use super::{
     text,
 };
 use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
+use bigdecimal::{BigDecimal, RoundingMode};
 use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_json::{Value, json, record_fields};
 use onlyalpha_strategy::partial::PartialStage;
@@ -448,6 +449,19 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
     Ok(StrategyFactors::new(map))
 }
 
+/// 价格变化按每单位初始风险折算。只在投影时舍入，不参与阈值判断。
+pub(super) fn price_r(
+    price: &BigDecimal,
+    cost: &BigDecimal,
+    distance: &BigDecimal,
+) -> Result<String> {
+    ensure(distance > &BigDecimal::from(0))?;
+    Ok(((price - cost) / distance)
+        .with_scale_round(12, RoundingMode::HalfEven)
+        .normalized()
+        .to_plain_string())
+}
+
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
@@ -458,6 +472,7 @@ struct HoldingTrace {
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     peak: Option<OnlyDecimal>,
+    trough: Option<OnlyDecimal>,
     held: Option<u64>,
     remaining: i64,
 }
@@ -483,6 +498,7 @@ impl HoldingTrace {
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
                 }
                 self.peak = None;
+                self.trough = None;
                 if row["decision"]["reason"] == "cooldown" {
                     ensure(self.remaining > 0)?;
                     self.remaining -= 1;
@@ -494,6 +510,9 @@ impl HoldingTrace {
                 if self.peak.as_ref().is_none_or(|v| v < &close) {
                     self.peak = Some(close.clone())
                 }
+                if self.trough.as_ref().is_none_or(|v| v > &close) {
+                    self.trough = Some(close.clone())
+                }
                 (
                     text(&position["quantity"])?,
                     Some(decimal(&position["average_cost"])?),
@@ -502,6 +521,27 @@ impl HoldingTrace {
             _ => return Err(Error::Integrity),
         };
         let show = |n: &OnlyDecimal| n.as_big_decimal().normalized().to_plain_string();
+        let distance = cost
+            .as_ref()
+            .map(|v| rules.distance(v, self.entry_atr.as_ref()))
+            .transpose()
+            .map_err(|_| Error::Integrity)?
+            .flatten();
+        let risk_progress = if let (Some(cost), Some(gap)) = (cost.as_ref(), distance.as_ref()) {
+            let relative = |price: &OnlyDecimal| {
+                price_r(
+                    price.as_big_decimal(),
+                    cost.as_big_decimal(),
+                    gap.as_big_decimal(),
+                )
+            };
+            let high = self.peak.as_ref().filter(|p| *p > cost).unwrap_or(cost);
+            let low = self.trough.as_ref().filter(|p| *p < cost).unwrap_or(cost);
+            json!({"initial_risk_distance":show(gap),"current_r":relative(&close)?,
+                "max_favorable_r":relative(high)?,"max_adverse_r":relative(low)?})
+        } else {
+            Value::Null
+        };
         let partial_exit = if let (Some(plan), Some(cost)) = (rules.partial, cost.as_ref()) {
             let held = decimal(&positions[0]["quantity"])?;
             let initial = self.initial_quantity.get_or_insert_with(|| held.clone());
@@ -544,7 +584,7 @@ impl HoldingTrace {
             ] {
                 if let Some(target) = target {
                     stages.push(json!({"stage":level,
-                        "trigger_price":show(&target.line(cost).map_err(|_|Error::Integrity)?),
+                        "trigger_price":show(&target.trigger.price(cost, distance.as_ref()).map_err(|_|Error::Integrity)?),
                         "cumulative_close_bps":target.close_bps.to_string(),
                         "filled_ns":visible.map(|n|n.to_string())}));
                 }
@@ -661,7 +701,7 @@ impl HoldingTrace {
             None
         };
         Ok(
-            json!({"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+            json!({"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),

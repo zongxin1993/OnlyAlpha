@@ -269,6 +269,22 @@ fn official_three_day_macd_session_spot() {
     check_compound_spot("macd_session")
 }
 #[test]
+fn official_three_day_fixed_risk_reward_spot() {
+    check_compound_spot("fixed_risk_reward")
+}
+#[test]
+fn official_three_day_atr_risk_reward_spot() {
+    check_compound_spot("atr_risk_reward")
+}
+#[test]
+fn official_three_day_risk_ladder_spot() {
+    check_compound_spot("risk_ladder")
+}
+#[test]
+fn official_three_day_risk_staged_spot() {
+    check_compound_spot("risk_staged")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }
@@ -307,9 +323,9 @@ fn check_compound_spot(example: &str) {
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
-    let check = if example.starts_with("partial_") {
+    let check = if example.starts_with("partial_") || matches!(example, "risk_ladder" | "risk_staged") {
         official_history::check_partial
-    } else if matches!(example, "ema_daily" | "macd_session") {
+    } else if matches!(example, "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward") {
         official_history::check_daily
     } else {
         official_history::check_compound

@@ -808,6 +808,7 @@ pub(super) mod tests {
             protected["strategy_parameters"][qty] = json!({"risk_bps":"10"});
             assert!(validate_strategy_plan(&protected).is_err());
             protected["strategy_parameters"]["stop_atr_milli"] = json!({"integer":"1500"});
+            protected["strategy_parameters"]["take_profit_r_milli"] = json!({"integer":"3000"});
             assert!(validate_strategy_plan(&protected).is_err());
             protected["factors"]["atr"] = plan["factors"]["fast"].clone();
             let mut bound = sources.clone();
@@ -1189,6 +1190,48 @@ pub(super) mod tests {
             assert_eq!(build(&plan, &saved), Err(Error::Conflict));
         }
     }
+    #[test]
+    fn risk_prices_freeze_in_the_preview_and_reject_stale_saves() {
+        let (mut plan, sources) = inputs();
+        let rules = strategy_requirements(&plan["target"]).unwrap();
+        for (key, n) in [
+            ("partial_take_profit_r_milli", "1000"),
+            ("partial_close_bps", "3000"),
+            ("second_partial_take_profit_r_milli", "2000"),
+            ("second_partial_close_bps", "3000"),
+            ("take_profit_r_milli", "3000"),
+            ("breakeven_trigger_r_milli", "1000"),
+            ("trailing_trigger_r_milli", "2000"),
+            ("trailing_stop_bps", "50"),
+        ] {
+            assert_eq!(rules["optional_parameters"][key], "integer");
+            plan["strategy_parameters"][key] = json!({"integer":n});
+        }
+        assert!(validate_strategy_plan(&plan).is_err());
+        plan["strategy_parameters"]["stop_loss_bps"] = json!({"integer":"200"});
+        let freeze = |p: &Value| {
+            assemble(
+                p,
+                descriptor(MOVING_AVERAGE_ENTRY),
+                &p["factors"],
+                None,
+                &sources,
+            )
+            .unwrap()
+        };
+        let frozen = freeze(&plan);
+        let body = json!({"strategy_id":"private.strategy.average","command_id":"5b2f770d-5fbb-4e03-b265-694d12ae4f55",
+            "expected_revision_fingerprint":null,"expected_draft_fingerprint":null,"preview_fingerprint":canonical(&frozen).unwrap().1});
+        let saved = save_request(&body, frozen.clone()).unwrap();
+        let (subject, _, _) = crate::admission::strategy_view::tests::strategy_fixture();
+        let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
+        assert_eq!(observed["strategy_parameters"], plan["strategy_parameters"]);
+        plan["strategy_parameters"]["take_profit_r_milli"] = json!({"integer":"3200"});
+        let edited = freeze(&plan);
+        assert_ne!(frozen["definition"], edited["definition"]);
+        assert_eq!(save_request(&body, edited), Err(Error::Conflict));
+    }
+
     #[test]
     fn optional_order_parameters_keep_the_full_frozen_plan() {
         let (mut plan, _) = inputs();

@@ -1205,7 +1205,14 @@ record!(PartialExitStage {
 record!(PartialExitState {
     initial_quantity:String,reduced_quantity:String,stages:Vec<PartialExitStage>,
 });
+record!(RiskProgress {
+    initial_risk_distance: String,
+    current_r: String,
+    max_favorable_r: String,
+    max_adverse_r: String,
+});
 record!(PositionManagement{
+    risk_progress:Option<RiskProgress>,
     partial_exit:Option<PartialExitState>,
     entry_control:Option<EntryControl>,
     equity:String,close:String,position_quantity:String,average_cost:Option<String>,held_bars:Option<u64>,
@@ -1324,7 +1331,7 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
-    entry_control_ns:Option<String>,partial_exit_ns:Option<String>,
+    entry_control_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
@@ -1394,6 +1401,7 @@ record!(BacktestHistory {
 });
 report_page_query!(BacktestAnalysisQuery);
 record!(RoundRisk{
+    risk_progress:Option<RiskProgress>,
     entry_atr:Option<String>,risk_budget:Option<String>,planned_stop:Option<String>,planned_risk:Option<String>,
     initial_stop:Option<String>,effective_stop:Option<String>,breakeven_stop:Option<String>,trailing_stop:Option<String>,
     breakeven_activated_ns:Option<String>,trailing_activated_ns:Option<String>,risk_multiple:Option<String>,excess_loss:Option<String>,
@@ -1409,6 +1417,9 @@ record!(TradeSignal{signal_ns:String,reason:String,conditions:Option<ConditionEv
 record!(TradeLeg {
     signal: TradeSignal,
     trade: BacktestTrade,
+    trigger_price: Option<String>,
+    trigger_r: Option<String>,
+    fill_r: Option<String>,
     amount: String
 });
 record!(CycleAttribution{

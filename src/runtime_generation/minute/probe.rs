@@ -946,6 +946,22 @@ mod tests {
         check_protected_usdm("macd_session")
     }
     #[test]
+    fn official_three_day_fixed_risk_reward_usdm() {
+        check_protected_usdm("fixed_risk_reward")
+    }
+    #[test]
+    fn official_three_day_atr_risk_reward_usdm() {
+        check_protected_usdm("atr_risk_reward")
+    }
+    #[test]
+    fn official_three_day_risk_ladder_usdm() {
+        check_protected_usdm("risk_ladder")
+    }
+    #[test]
+    fn official_three_day_risk_staged_usdm() {
+        check_protected_usdm("risk_staged")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }
@@ -978,9 +994,12 @@ mod tests {
             "59900",
             "59000",
             |r| calculation::official_history::bind_compound(r, name),
-            if name.starts_with("partial_") {
+            if name.starts_with("partial_") || matches!(name, "risk_ladder" | "risk_staged") {
                 calculation::official_history::check_partial
-            } else if matches!(name, "ema_daily" | "macd_session") {
+            } else if matches!(
+                name,
+                "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward"
+            ) {
                 calculation::official_history::check_daily
             } else {
                 calculation::official_history::check_compound

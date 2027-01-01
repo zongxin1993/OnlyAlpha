@@ -15,6 +15,161 @@ use onlyalpha_domain::{
 use std::collections::BTreeMap;
 
 #[test]
+fn risk_triggers_require_one_initial_stop_and_ordered_prices() {
+    let parse = |pairs: &[(&str, i64)]| {
+        Management::parse(
+            &pairs
+                .iter()
+                .map(|(k, v)| (k.to_string(), StrategyParameter::Integer(*v)))
+                .collect(),
+        )
+    };
+    let stop = ("stop_loss_bps", 200);
+    let atr = ("stop_atr_milli", 1500);
+    let take = ("take_profit_r_milli", 3000);
+    let first = ("partial_take_profit_r_milli", 1000);
+    let size = ("partial_close_bps", 3000);
+    let second = ("second_partial_take_profit_r_milli", 2000);
+    let more = ("second_partial_close_bps", 3000);
+    let arm = ("breakeven_trigger_r_milli", 1000);
+    let trail = ("trailing_trigger_r_milli", 2000);
+    let gap = ("trailing_stop_bps", 100);
+    for invalid in [
+        vec![take],
+        vec![arm],
+        vec![first, size],
+        vec![trail, gap],
+        vec![stop, atr, take],
+        vec![stop, ("take_profit_r_milli", 0)],
+        vec![stop, take, ("take_profit_bps", 100)],
+        vec![stop, first, size, ("partial_take_profit_bps", 100)],
+        vec![stop, ("partial_take_profit_bps", 100), size, second, more],
+        vec![stop, first, size, ("take_profit_bps", 300)],
+        vec![
+            stop,
+            first,
+            size,
+            ("second_partial_take_profit_r_milli", 999),
+            more,
+        ],
+        vec![
+            stop,
+            first,
+            size,
+            second,
+            more,
+            ("take_profit_r_milli", 2000),
+        ],
+        vec![stop, arm, ("breakeven_trigger_bps", 50)],
+        vec![stop, arm, ("breakeven_offset_bps", 200)],
+        vec![atr, arm, ("breakeven_offset_bps", 1)],
+        vec![stop, first, size, arm, ("breakeven_after_partial", 1)],
+        vec![stop, trail],
+        vec![stop, gap, trail, ("trailing_trigger_bps", 20)],
+        vec![stop, first, size, gap, trail, ("trailing_after_partial", 1)],
+    ] {
+        assert!(parse(&invalid).is_err(), "{invalid:?}");
+    }
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let policy = parse(&[atr, take, arm, gap, trail]).unwrap();
+    assert!(policy.protection(&q("100"), Some(&q("105")), None).is_err());
+    // 入场 ATR 1.2 乘 1.5，1R 固定为 1.8。达到 2R 后跟踪不改变初始风险。
+    let levels = |peak: &str| {
+        policy
+            .protection(&q("100"), Some(&q(peak)), Some(&q("1.2")))
+            .unwrap()
+    };
+    assert_eq!(levels("101.79999").breakeven, None);
+    assert_eq!(levels("101.8").breakeven, Some(q("100")));
+    assert_eq!(levels("103.59999").trailing, None);
+    let moved = levels("103.6");
+    assert_eq!(moved.initial_risk_distance, Some(q("1.8")));
+    assert_eq!(moved.stop, Some(q("98.2")));
+    assert_eq!(moved.take, Some(q("105.4")));
+    assert_eq!(moved.trailing, Some(q("102.564")));
+    let single = parse(&[stop, ("take_profit_r_milli", 1250)]).unwrap();
+    for (price, expected) in [
+        ("102.499999", None),
+        ("102.5", Some("take-profit")),
+        ("98", Some("stop-loss")),
+    ] {
+        assert_eq!(
+            single
+                .exit_reason(0, Some((&q("100"), &q(price))), None, None)
+                .unwrap(),
+            expected
+        );
+    }
+}
+
+#[test]
+fn risk_ladder_uses_initial_cost_and_quantity_in_both_markets() {
+    with_pending_partial(|ctx, _| {
+        let grid = limit_rules();
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let mut values = ctx.params.clone();
+        values.remove("partial_take_profit_bps");
+        for (name, n) in [
+            ("stop_loss_bps", 200),
+            ("partial_take_profit_r_milli", 1000),
+            ("partial_close_bps", 3000),
+            ("second_partial_take_profit_r_milli", 2000),
+            ("second_partial_close_bps", 3000),
+            ("take_profit_r_milli", 3000),
+            ("breakeven_trigger_r_milli", 1000),
+            ("trailing_trigger_r_milli", 2000),
+            ("trailing_stop_bps", 100),
+        ] {
+            values.insert(name.into(), StrategyParameter::Integer(n));
+        }
+        let policy = Management::parse(&values).unwrap();
+        for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+            let apply =
+                |clock: &mut OrderClock, held: &str, price: &str, reason: &str, expected: &str| {
+                    let position =
+                        ReadonlyPosition::new(ctx.instrument.clone(), q(held), Some(q("100")))
+                            .unwrap();
+                    let close = q(price);
+                    let view = InstrumentContext {
+                        time: ctx.time.clone(),
+                        params: &values,
+                        position: Some(&position),
+                        open_orders: &[],
+                        limit_basis: Some(LimitBasis {
+                            close: &close,
+                            tick: grid.price_tick(),
+                            rules: Some(&grid),
+                        }),
+                        ..ctx
+                    };
+                    let decision = clock
+                        .apply(policy, &view, InstrumentDecision::hold("idle").unwrap())
+                        .unwrap();
+                    assert_eq!(decision.reason(), reason);
+                    if mode == ExitMode::SpotTarget {
+                        assert_eq!(decision.quantity(), Some(&q(expected)));
+                    } else {
+                        let sold = only_subtract(&q(held), &q(expected)).unwrap();
+                        assert_eq!(
+                            decision.order_intent().unwrap().contract_quantity(),
+                            Some(&sold)
+                        );
+                    }
+                };
+            let mut clock = OrderClock::new(mode);
+            apply(&mut clock, "3", "102", "partial-take-profit", "2.1");
+            apply(&mut clock, "2.1", "104", "partial-take-profit-2", "1.2");
+            apply(&mut clock, "1.2", "106", "take-profit", "0");
+            let mut jump = OrderClock::new(mode);
+            apply(&mut jump, "3", "104", "partial-take-profit-2", "1.2");
+            apply(&mut jump, "1.2", "102.96", "trailing-stop", "0");
+            let mut direct = OrderClock::new(mode);
+            apply(&mut direct, "3", "106", "take-profit", "0");
+        }
+    });
+}
+
+#[test]
 fn partial_parameters_require_ordered_targets_and_valid_activation() {
     use crate::callback::StrategyParameter::Integer;
     let parse = |pairs: &[(&str, i64)]| {
@@ -91,7 +246,7 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
     let cost = "100".parse().unwrap();
     let peak = "103".parse().unwrap();
     assert_eq!(
-        rules.partial.unwrap().line(&cost).unwrap(),
+        rules.partial.unwrap().trigger.price(&cost, None).unwrap(),
         "101".parse().unwrap()
     );
     let exit = |reduced: bool, price: &str| {
@@ -180,7 +335,7 @@ fn both_sides_of_a_split_must_be_tradable() {
     let rules = limit_rules();
     let split = |bps, price| {
         PartialExit {
-            trigger_bps: 100,
+            trigger: ProfitTrigger::Bps(100),
             close_bps: bps,
         }
         .split(&q("0.10"), &q("0.10"), &q(price), &rules)
@@ -195,7 +350,7 @@ fn both_sides_of_a_split_must_be_tradable() {
     assert!(split(5000, "100").is_some());
     // 初仓 11 手，每档 35%。首档 3 手，累计 7 手，第二档必须再卖 4 手。
     let cumulative = PartialExit {
-        trigger_bps: 200,
+        trigger: ProfitTrigger::Bps(200),
         close_bps: 7000,
     };
     let delta = |held, limit| {
@@ -416,6 +571,18 @@ fn a_staged_entry_cannot_submit_a_second_buy_before_the_first_fill() {
                 Some("pending-timeout")
             );
             assert_eq!(apply(Management::default()).reason(), "more");
+            // 无分档的 R 止盈同样只有一张原开仓单。第二笔差额委托会改变初始成本。
+            let risk = Management::parse(&BTreeMap::from([
+                ("stop_loss_bps".into(), StrategyParameter::Integer(200)),
+                (
+                    "take_profit_r_milli".into(),
+                    StrategyParameter::Integer(3000),
+                ),
+            ]))
+            .unwrap();
+            let held = apply(risk);
+            assert_eq!(held.reason(), "risk-no-increase");
+            assert!(held.quantity().is_none() && held.order_intent().is_none());
             // 初仓确认从首次见单开始。未见持仓时，换单和非零累计成交同样不可信。
             let other = OpenOrder {
                 request_id: "other-buy".parse().unwrap(),
@@ -439,6 +606,9 @@ fn a_staged_entry_cannot_submit_a_second_buy_before_the_first_fill() {
                     ..view
                 };
                 assert!(clock.apply(policy, &next, more()).is_err());
+                let mut risk_clock = OrderClock::new(mode);
+                risk_clock.apply(risk, &view, more()).unwrap();
+                assert!(risk_clock.apply(risk, &next, more()).is_err());
             }
         }
     });

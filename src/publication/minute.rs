@@ -186,6 +186,18 @@ pub(crate) fn check_signal_page(
             perpetual,
         );
     } else if input["definition"]["params"]
+        .get("take_profit_r_milli")
+        .is_some()
+    {
+        check_risk_reward(
+            &rows,
+            &members,
+            &verified_stats(),
+            input["definition"]["params"]
+                .get("stop_atr_milli")
+                .is_some(),
+        );
+    } else if input["definition"]["params"]
         .get("max_daily_entries")
         .is_some()
     {
@@ -929,6 +941,74 @@ pub(crate) fn check_signal_page(
 }
 
 #[cfg(test)]
+fn check_risk_reward(rows: &[Value], members: &[Member], stats: &Value, atr: bool) {
+    use analysis::decimal as amount;
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let (entry, exit, multiple) = if atr { (15, 20, "1.5") } else { (1, 5, "3") };
+    let buy = &rows[entry];
+    let sale = &rows[exit];
+    assert_eq!(buy["action"], "BUY");
+    assert!(buy["management"]["risk_progress"].is_null());
+    let cost = amount(&buy["trades"][0]["price"]).unwrap();
+    let gap = if atr {
+        assert!(rows[..14].iter().all(|row| row["factors"]["atr"].is_null()));
+        assert_ne!(buy["factors"]["atr"], sale["factors"]["atr"]);
+        amount(&buy["factors"]["atr"]).unwrap()
+    } else {
+        &cost * q("0.0005")
+    };
+    let target = &cost + &gap * q(multiple);
+    let mut high = q("0");
+    let mut low = q("0");
+    for (i, row) in rows.iter().enumerate().take(exit + 1).skip(entry + 1) {
+        let state = &row["management"];
+        let progress = &state["risk_progress"];
+        assert_eq!(amount(&progress["initial_risk_distance"]).unwrap(), gap);
+        assert_eq!(amount(&state["take_profit"]).unwrap(), target);
+        assert_eq!(amount(&state["stop_loss"]).unwrap(), &cost - &gap);
+        let close = amount(&state["close"]).unwrap();
+        assert_eq!(close >= target, i == exit);
+        let current = ((close - &cost) / &gap).with_scale_round(12, RoundingMode::HalfEven);
+        high = high.max(current.clone());
+        low = low.min(current.clone());
+        for (key, expected) in [
+            ("current_r", &current),
+            ("max_favorable_r", &high),
+            ("max_adverse_r", &low),
+        ] {
+            assert_eq!(&amount(&progress[key]).unwrap(), expected);
+        }
+    }
+    assert_eq!(sale["reason"], "take-profit");
+    assert_eq!(sale["trades"][0]["quantity"], buy["trades"][0]["quantity"]);
+    assert_eq!(
+        sale["trades"][0]["applied_ns"],
+        rows[exit + 1]["timestamp_ns"]
+    );
+    assert!(rows[exit + 1]["management"]["risk_progress"].is_null());
+    crate::http::assert_signal_row(sale);
+    let report = analysis::analyze(test_projection(), members, stats, 0, 1).unwrap();
+    let legs = &report["items"][0]["attribution"];
+    assert_eq!(
+        legs["risk"]["risk_progress"],
+        sale["management"]["risk_progress"]
+    );
+    assert_eq!(legs["exit"]["trigger_r"], multiple);
+    assert_eq!(amount(&legs["exit"]["trigger_price"]).unwrap(), target);
+    let realized = (amount(&sale["trades"][0]["price"]).unwrap() - &cost) / &gap;
+    assert_eq!(
+        amount(&legs["exit"]["fill_r"]).unwrap(),
+        realized.with_scale_round(12, RoundingMode::HalfEven)
+    );
+    let net = amount(&legs["pnl_after_funding"]).unwrap();
+    let risk = &gap * amount(&buy["trades"][0]["quantity"]).unwrap();
+    assert_eq!(
+        amount(&legs["risk"]["risk_multiple"]).unwrap(),
+        (net / risk).with_scale_round(12, RoundingMode::HalfEven)
+    );
+}
+
+#[cfg(test)]
 fn check_partial_exit(
     rows: &[Value],
     members: &[Member],
@@ -966,7 +1046,9 @@ fn check_partial_exit(
     }
     let first = &rows[3];
     let q = |s: &str| s.parse::<BigDecimal>().unwrap();
-    let staged = params.get("second_partial_take_profit_bps").is_some();
+    let risk_ladder = params.get("second_partial_take_profit_r_milli").is_some();
+    let staged = params.get("second_partial_take_profit_bps").is_some() || risk_ladder;
+    let by_price = params.get("breakeven_trigger_r_milli").is_some();
     let jump = params["second_partial_take_profit_bps"]["integer"] == 9;
     let cancel_second = params["sell_offset_bps"]["integer"] == 4;
     // 独立按冻结手数核算。第二档基于初仓的 70%，不是第一档余量的 35%。
@@ -990,10 +1072,16 @@ fn check_partial_exit(
         amount(&first["management"]["position_quantity"]).unwrap(),
         q(initial)
     );
-    assert!(
-        first["management"]["breakeven_stop"].is_null()
-            && first["management"]["trailing_stop"].is_null()
-    );
+    let breakeven = &first["management"]["breakeven_stop"];
+    if by_price {
+        assert_eq!(
+            amount(breakeven).unwrap(),
+            amount(&first["management"]["average_cost"]).unwrap()
+        );
+    } else {
+        assert!(breakeven.is_null());
+    }
+    assert!(first["management"]["trailing_stop"].is_null());
     if !perpetual {
         assert_eq!(amount(&first["target_quantity"]).unwrap(), q(rest));
     }
@@ -1028,7 +1116,7 @@ fn check_partial_exit(
         assert_eq!(cancel["items"][0], *first);
         return;
     }
-    let trailing = params.get("trailing_after_partial").is_some();
+    let trailing = params.get("trailing_after_partial").is_some() || by_price;
     let state = &rows[4]["management"];
     let stages = &state["partial_exit"]["stages"];
     assert_eq!(array(stages).unwrap().len(), if staged { 2 } else { 1 });
@@ -1046,7 +1134,7 @@ fn check_partial_exit(
         amount(&state["average_cost"]).unwrap()
     );
     // 两档由同一笔成交完成时，保本和第二档的移动保护在同一根收盘可见。
-    let trailing_at = if staged && !jump { 5 } else { 4 };
+    let trailing_at = if staged && !jump && !by_price { 5 } else { 4 };
     assert_eq!(
         state["trailing_stop"].is_string(),
         trailing && trailing_at == 4
@@ -1124,9 +1212,37 @@ fn check_partial_exit(
         assert_eq!(leg["signal"]["reason"], rows[*i]["reason"]);
     }
     assert_eq!(legs["exit"]["trade"], final_exit["trades"][0]);
+    if risk_ladder {
+        use analysis::decimal as amount;
+        let cost = amount(&legs["entry"]["trade"]["price"]).unwrap();
+        let distance = &cost * q("0.0006");
+        for (index, r) in ["1", "2"].iter().enumerate() {
+            let leg = &partials[index];
+            assert_eq!(leg["trigger_r"], *r);
+            assert_eq!(leg["trigger_price"], stages[index]["trigger_price"]);
+            assert_eq!(
+                amount(&leg["trigger_price"]).unwrap(),
+                &cost + &distance * q(r)
+            );
+            assert_eq!(
+                amount(&leg["fill_r"]).unwrap(),
+                ((amount(&leg["trade"]["price"]).unwrap() - &cost) / &distance)
+                    .with_scale_round(12, RoundingMode::HalfEven)
+            );
+        }
+        let progress = &legs["risk"]["risk_progress"];
+        assert_eq!(
+            amount(&progress["initial_risk_distance"]).unwrap(),
+            distance
+        );
+        assert_eq!(progress, &final_exit["management"]["risk_progress"]);
+        if !trailing {
+            assert_eq!(legs["exit"]["trigger_r"], "2.75");
+        }
+    }
     assert_eq!(
         legs["risk"]["breakeven_activated_ns"],
-        rows[4]["timestamp_ns"]
+        rows[if by_price { 3 } else { 4 }]["timestamp_ns"]
     );
     let value = |i: usize| amount(&rows[i]["trades"][0]["price"]).unwrap();
     if trailing {

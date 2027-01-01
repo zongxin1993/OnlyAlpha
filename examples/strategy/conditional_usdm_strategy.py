@@ -5,6 +5,7 @@ class ConditionalUsdmStrategy(Strategy):
     @strategy(scope="instrument", trigger="bar_close", factors=condition_aliases)
     def on_bar(self, ctx):
         # 宿主统一处理日内限制、连亏暂停、时段撤单和分档止盈。减仓在途时仍传递清仓信号。
+        # 风险倍数由宿主按初始止损解释。take_profit_r_milli 为 3000 时，收盘达到 3R 请求清仓。
         enter, leave = ctx.evaluate_conditions()
         if ctx.open_orders and not ctx.should_observe_exit():
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1
