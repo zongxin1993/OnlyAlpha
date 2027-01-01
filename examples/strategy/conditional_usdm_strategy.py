@@ -7,6 +7,7 @@ class ConditionalUsdmStrategy(Strategy):
         # 宿主统一处理日内限制、连亏暂停、时段撤单和分档止盈。减仓在途时仍传递清仓信号。
         # 风险倍数由宿主按初始止损解释。take_profit_r_milli 为 3000 时，收盘达到 3R 请求清仓。
         # 例如 stop_loss_bps=200、profit_lock_trigger_r_milli=2000、profit_lock_r_milli=500，达到 2R 后锁定 0.5R。
+        # 配置初始止损后，progress_check_bars=10、progress_min_r_milli=500 表示第 10 根仍未达到 0.5R 时退出。
         enter, leave = ctx.evaluate_conditions()
         if ctx.open_orders and not ctx.should_observe_exit():
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1

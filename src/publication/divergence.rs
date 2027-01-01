@@ -83,6 +83,7 @@ pub(crate) struct Trace {
     sizing: Vec<Point>,
     protection: Vec<Point>,
     risk_progress: Vec<Point>,
+    time_exit: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -92,7 +93,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(10)
+            .checked_mul(11)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -120,6 +121,7 @@ impl Trace {
             sizing: Vec::with_capacity(bars),
             protection: Vec::with_capacity(bars),
             risk_progress: Vec::with_capacity(bars),
+            time_exit: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -140,26 +142,39 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        if !state["time_exit"].is_null() {
+            self.time_exit.push(point(at, &state["time_exit"]));
+        }
         if !state["risk_progress"].is_null() {
             self.risk_progress.push(point(at, &state["risk_progress"]));
         }
         let partial = &state["partial_exit"];
         if !partial.is_null() {
+            let reason = row["reason"].as_str();
+            let stage = reason.and_then(onlyalpha_strategy::partial::PartialStage::from_reason);
+            // 余仓到期触发清仓。仅将减仓指令及其阻断、撤单计入减仓动作。
+            let action = reason.filter(|r| {
+                stage.is_some()
+                    || matches!(
+                        *r,
+                        "partial-pending"
+                            | "partial-exit-cancel"
+                            | "partial-no-increase"
+                            | "partial-below-minimum"
+                    )
+            });
             self.partial_exit.push(point(
                 at,
                 &json!([
                     partial,
-                    row["reason"].as_str().filter(|r| r.starts_with("partial-")),
-                    row["reason"]
-                        .as_str()
-                        .and_then(onlyalpha_strategy::partial::PartialStage::from_reason)
-                        .map(|_| {
-                            [
-                                &row["target_quantity"],
-                                &row["order_quantity"],
-                                &row["limit_price"],
-                            ]
-                        })
+                    action,
+                    stage.map(|_| {
+                        [
+                            &row["target_quantity"],
+                            &row["order_quantity"],
+                            &row["limit_price"],
+                        ]
+                    })
                 ]),
             ));
         }
@@ -364,6 +379,7 @@ impl Trace {
             json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
             "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
             "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
+            "time_exit_ns":first(&self.time_exit,&other.time_exit),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -425,6 +441,45 @@ fn partial_signal_compares_price_and_blocked_spot_target_at_submission() {
     assert_eq!(repriced["partial_exit_ns"], "3");
     let rejected = trace(None, "2").compare(&trace(None, "1")).unwrap();
     assert_eq!(rejected["partial_exit_ns"], "3");
+}
+
+#[cfg(test)]
+#[test]
+fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
+    let (mut left, mut right) = (Trace::sample(), Trace::sample());
+    for (trace, reason) in [(&mut left, "partial-timeout"), (&mut right, "max-holding")] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"9","reason":reason,"action":"SELL","target_quantity":"0",
+                "management":{"partial_exit":{"initial_quantity":"3","reduced_quantity":"1"},
+                "time_exit":{"due_reason":(reason == "partial-timeout").then_some(reason)}}}),
+                false,
+            )
+            .unwrap();
+    }
+    let difference = left.compare(&right).unwrap();
+    assert!(difference["partial_exit_ns"].is_null());
+    assert_eq!(difference["signal_ns"], "9");
+    assert_eq!(difference["time_exit_ns"], "9");
+}
+
+#[cfg(test)]
+#[test]
+fn time_checks_differ_before_orders_or_prices_change() {
+    let (mut left, mut right) = (Trace::sample(), Trace::sample());
+    for (trace, remaining) in [(&mut left, "1"), (&mut right, "2")] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"3","reason":"hold",
+            "management":{"time_exit":{"progress":[{"remaining_bars":remaining}]}}}),
+                false,
+            )
+            .unwrap();
+    }
+    let difference = left.compare(&right).unwrap();
+    assert_eq!(difference["time_exit_ns"], "3");
+    assert!(difference["signal_ns"].is_null() && difference["protection_ns"].is_null());
+    assert!(left.compare(&left).unwrap()["time_exit_ns"].is_null());
 }
 
 #[cfg(test)]

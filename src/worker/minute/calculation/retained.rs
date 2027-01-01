@@ -184,7 +184,6 @@ fn decimal(record: &Value, key: &str) -> Result<OnlyDecimal> {
 struct CallbackBook<'a> {
     pending: Option<&'a Value>,
     pending_at: usize,
-    held_since: Option<usize>,
     cancelling: bool,
     long: Option<&'a Value>,
     // 档位随受理单记录，只有同一张委托的实际成交才能推进持仓。
@@ -560,7 +559,7 @@ fn check_observations(
     let contract_mean = run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY;
     let blend = run.model.get("weights_q18").is_some();
     let mut entry_atr = None;
-    let mut peak: Option<OnlyDecimal> = None;
+    let mut holding = onlyalpha_strategy::timing::HoldingClock::default();
     let mut deferred_exit = None;
     let mut cooldown = 0;
     let mut previous = None;
@@ -772,11 +771,15 @@ fn check_observations(
         let mut pending_partial = false;
         if let Some(fill) = book.long {
             let visible = bar.bar().close().value();
-            if management.needs_peak() && peak.as_ref().is_none_or(|p| visible > p) {
-                peak = Some(visible.clone());
-            }
-            let held = index - *book.held_since.get_or_insert(index);
             let cost = decimal(&fill["price"], "value")?;
+            checked(holding.advance(
+                management,
+                at,
+                Some(visible),
+                Some(&cost),
+                entry_atr.as_ref(),
+                book.filled_stage,
+            ))?;
             let original = decimal(&fill["quantity"], "value")?;
             let held_quantity = book.remaining.as_ref().unwrap_or(&original);
             if let Some(pending) = book.pending {
@@ -785,9 +788,8 @@ fn check_observations(
                     && decimal(&pending["request"]["quantity"], "value")? < *held_quantity;
             }
             let exit = checked(management.for_position(book.filled_stage).exit_reason(
-                checked(i64::try_from(held))?,
+                &holding,
                 Some((&cost, visible)),
-                peak.as_ref(),
                 entry_atr.as_ref(),
             ))?;
             if pending_partial {
@@ -833,8 +835,8 @@ fn check_observations(
             }
         } else {
             deferred_exit = None;
-            peak = None;
-            if book.held_since.take().is_some() {
+            if holding.held.is_some() {
+                holding = Default::default();
                 cooldown = management.cooldown_bars.unwrap_or_default();
             }
             if cooldown > 0 && book.pending.is_none() {

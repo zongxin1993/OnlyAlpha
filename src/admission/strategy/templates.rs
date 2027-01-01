@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 26] = [
+const CATALOG: [(&str, &str); 30] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -29,6 +29,10 @@ const CATALOG: [(&str, &str); 26] = [
     ("risk_trailing", "2R 后按 1R 距离移动保护"),
     ("risk_step_lock", "1R 保本与两档减仓后锁盈"),
     ("risk_giveback", "2R 后浮盈回吐四成退出"),
+    ("risk_progress", "限时未达到 3R 退出"),
+    ("risk_progress_staged", "分阶段检查 1R 和 3R"),
+    ("risk_stagnation", "2R 后连续两根未创新高退出"),
+    ("risk_partial_timeout", "分档减仓后余仓限时退出"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -55,9 +59,21 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         "macd_protected" | "macd_session" => "macd_trend",
         "reentry_atr" => "reentry",
         "breakout_risk" => "breakout",
-        "partial_ladder" | "partial_staged" | "partial_trailing" | "fixed_risk_reward"
-        | "atr_risk_reward" | "risk_ladder" | "risk_staged" | "risk_profit_lock"
-        | "risk_trailing" | "risk_step_lock" | "risk_giveback" => "partial_profit",
+        "partial_ladder"
+        | "partial_staged"
+        | "partial_trailing"
+        | "fixed_risk_reward"
+        | "atr_risk_reward"
+        | "risk_ladder"
+        | "risk_staged"
+        | "risk_profit_lock"
+        | "risk_trailing"
+        | "risk_step_lock"
+        | "risk_giveback"
+        | "risk_progress"
+        | "risk_progress_staged"
+        | "risk_stagnation"
+        | "risk_partial_timeout" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -169,6 +185,22 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         params["max_daily_entries"] = integer(1);
         params["cooldown_bars"] = integer(2);
         match variant {
+            "risk_progress" | "risk_progress_staged" => {
+                params["stop_loss_bps"] = integer(6);
+                params["progress_check_bars"] = integer(2);
+                if variant == "risk_progress" {
+                    params["progress_min_r_milli"] = integer(3000);
+                } else {
+                    params["progress_min_r_milli"] = integer(1000);
+                    params["second_progress_check_bars"] = integer(4);
+                    params["second_progress_min_r_milli"] = integer(3000);
+                }
+            }
+            "risk_stagnation" => {
+                params["stop_loss_bps"] = integer(6);
+                params["stagnation_trigger_r_milli"] = integer(2000);
+                params["stagnation_bars"] = integer(2);
+            }
             "risk_profit_lock" => {
                 params["conditions"]["entry"]["confirm_bars"] = json!(3);
                 params["stop_loss_bps"] = integer(3);
@@ -184,17 +216,22 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
                     params["trailing_giveback_bps"] = integer(4000);
                 }
             }
-            "risk_step_lock" => {
+            "risk_step_lock" | "risk_partial_timeout" => {
                 params["stop_loss_bps"] = integer(6);
-                params["breakeven_trigger_r_milli"] = integer(1000);
                 params["partial_take_profit_r_milli"] = integer(2000);
                 params["partial_close_bps"] = integer(3500);
                 params["second_partial_take_profit_r_milli"] = integer(3000);
                 params["second_partial_close_bps"] = integer(3500);
-                params["profit_lock_after_partial"] = integer(1);
-                params["profit_lock_r_milli"] = integer(500);
-                params["second_profit_lock_after_partial"] = integer(2);
-                params["second_profit_lock_r_milli"] = integer(1500);
+                if variant == "risk_step_lock" {
+                    params["breakeven_trigger_r_milli"] = integer(1000);
+                    params["profit_lock_after_partial"] = integer(1);
+                    params["profit_lock_r_milli"] = integer(500);
+                    params["second_profit_lock_after_partial"] = integer(2);
+                    params["second_profit_lock_r_milli"] = integer(1500);
+                } else {
+                    params["partial_timeout_bars"] = integer(5);
+                    params["second_partial_timeout_bars"] = integer(1);
+                }
             }
             "fixed_risk_reward" => {
                 params["stop_loss_bps"] = integer(5);

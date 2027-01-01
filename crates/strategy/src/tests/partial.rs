@@ -6,6 +6,7 @@ use crate::{
     },
     limits::LimitBasis,
     management::{Management, OrderClock},
+    timing::HoldingClock,
     weighted::long_when,
 };
 use onlyalpha_domain::{
@@ -95,7 +96,11 @@ fn risk_triggers_require_one_initial_stop_and_ordered_prices() {
     ] {
         assert_eq!(
             single
-                .exit_reason(0, Some((&q("100"), &q(price))), None, None)
+                .exit_reason(
+                    &HoldingClock::sample(0, None),
+                    Some((&q("100"), &q(price))),
+                    None
+                )
                 .unwrap(),
             expected
         );
@@ -191,8 +196,12 @@ fn profit_protection_requires_an_ordered_plan_and_one_trailing_distance() {
         assert_eq!(levels.effective_stop(), Some(&q(line)));
     }
     let exit = |p: Management, peak: &str, close: &str| {
-        p.exit_reason(5, Some((&q("100"), &q(close))), Some(&q(peak)), None)
-            .unwrap()
+        p.exit_reason(
+            &HoldingClock::sample(5, Some(&q(peak))),
+            Some((&q("100"), &q(close))),
+            None,
+        )
+        .unwrap()
     };
     assert_eq!(exit(policy, "106", "103.001"), None);
     assert_eq!(exit(policy, "106", "103"), Some("profit-lock"));
@@ -406,7 +415,11 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
     let exit = |reduced: bool, price: &str| {
         rules
             .for_position(reduced.then_some(PartialStage::First))
-            .exit_reason(1, Some((&cost, &price.parse().unwrap())), Some(&peak), None)
+            .exit_reason(
+                &HoldingClock::sample(1, Some(&peak)),
+                Some((&cost, &price.parse().unwrap())),
+                None,
+            )
             .unwrap()
     };
     assert_eq!(exit(false, "99"), None);
@@ -416,9 +429,8 @@ fn partial_parameters_require_ordered_targets_and_valid_activation() {
     assert_eq!(
         rules
             .exit_reason(
-                3,
+                &HoldingClock::sample(3, Some(&"105".parse().unwrap())),
                 Some((&cost, &"105".parse().unwrap())),
-                Some(&"105".parse().unwrap()),
                 None
             )
             .unwrap(),
@@ -765,6 +777,86 @@ fn a_staged_entry_cannot_submit_a_second_buy_before_the_first_fill() {
                 assert!(risk_clock.apply(risk, &next, more()).is_err());
             }
         }
+    });
+}
+
+#[test]
+fn time_checks_wait_for_final_opening_cost_and_keep_each_deadline_peak() {
+    with_pending_partial(|ctx, _| {
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let buy = OpenOrder {
+            side: OnlyOrderSide::Buy,
+            reduces_exposure: false,
+            status: OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled),
+            filled_quantity: q("1"),
+            remaining_quantity: Some(q("1")),
+            ..ctx.open_orders[0].clone()
+        };
+        let initial =
+            ReadonlyPosition::new(ctx.instrument.clone(), q("1"), Some(q("100"))).unwrap();
+        // 同一买单先以 100 成交一份，余下一份以 102 成交。最终 1R 目标为 103.02。
+        let complete =
+            ReadonlyPosition::new(ctx.instrument.clone(), q("2"), Some(q("101"))).unwrap();
+        let run = |prices: &[&str], stagnation: bool| {
+            let params = if stagnation {
+                [("stagnation_trigger_r_milli", 1000), ("stagnation_bars", 1)]
+            } else {
+                [("progress_min_r_milli", 1000), ("progress_check_bars", 1)]
+            };
+            let rules = Management::parse(
+                &params
+                    .into_iter()
+                    .chain([("stop_loss_bps", 200)])
+                    .map(|(k, n)| (k.to_string(), StrategyParameter::Integer(n)))
+                    .collect(),
+            )
+            .unwrap();
+            let mut clock = OrderClock::new(ExitMode::SpotTarget);
+            let mut reason = String::new();
+            for (i, price) in prices.iter().enumerate() {
+                let done = i + 1 == prices.len();
+                let close = q(price);
+                let now = OnlyTimestamp::from_unix_nanos(((i as i64 + 1) * 60_000_000_000).into());
+                let view = InstrumentContext {
+                    time: DecisionTime {
+                        as_of: &now,
+                        visible_until: &now,
+                        ..ctx.time.clone()
+                    },
+                    account: AccountSummary {
+                        timestamp: &now,
+                        ..ctx.account
+                    },
+                    open_orders: if done {
+                        &[]
+                    } else {
+                        std::slice::from_ref(&buy)
+                    },
+                    position: Some(if done { &complete } else { &initial }),
+                    limit_basis: Some(LimitBasis {
+                        close: &close,
+                        ..ctx.limit_basis.unwrap()
+                    }),
+                    ..ctx
+                };
+                let result = clock
+                    .apply(rules, &view, InstrumentDecision::hold("idle").unwrap())
+                    .unwrap();
+                if !done {
+                    assert_eq!(result.reason(), "idle");
+                }
+                reason = result.reason().to_owned();
+            }
+            reason
+        };
+        assert_eq!(run(&["102", "102"], false), "progress-timeout");
+        assert_eq!(run(&["102", "102"], true), "idle");
+        assert_eq!(run(&["103.02", "102", "102"], false), "idle");
+        assert_eq!(
+            run(&["101", "102", "104", "104"], false),
+            "progress-timeout"
+        );
+        assert_eq!(run(&["104", "102", "102"], true), "profit-stagnation");
     });
 }
 
@@ -1275,6 +1367,56 @@ fn partial_timeout_remembers_the_first_exit_while_waiting() {
         let exit = clock.apply(policy, &ctx, hold()).unwrap();
         assert_eq!(exit.reason(), "signal-exit");
         assert!(exit.quantity().unwrap().is_zero());
+    });
+}
+
+#[test]
+fn progress_deadline_cancels_once_and_keeps_the_first_exit_through_a_rebound() {
+    with_pending_partial(|mut ctx, _| {
+        let mut params = ctx.params.clone();
+        for (k, n) in [
+            ("stop_loss_bps", 200),
+            ("progress_check_bars", 1),
+            ("progress_min_r_milli", 1000),
+        ] {
+            params.insert(k.into(), StrategyParameter::Integer(n));
+        }
+        let policy = Management::parse(&params).unwrap();
+        let mut clock = OrderClock::new(ExitMode::SpotTarget);
+        let hold = || InstrumentDecision::hold("hold").unwrap();
+        assert_eq!(
+            clock.apply(policy, &ctx, hold()).unwrap().reason(),
+            "partial-pending"
+        );
+        assert_eq!(
+            clock.apply(policy, &ctx, hold()).unwrap().cancel_reason(),
+            Some("partial-exit-cancel")
+        );
+        let rebound = "105".parse().unwrap();
+        let mut up = InstrumentContext {
+            time: ctx.time.clone(),
+            limit_basis: Some(LimitBasis {
+                close: &rebound,
+                ..ctx.limit_basis.unwrap()
+            }),
+            ..ctx
+        };
+        assert_eq!(
+            clock.apply(policy, &up, hold()).unwrap().reason(),
+            "cancel-pending"
+        );
+        up.open_orders = &[];
+        let exit = clock.apply(policy, &up, hold()).unwrap();
+        assert_eq!(exit.reason(), "progress-timeout");
+        assert!(exit.quantity().unwrap().is_zero());
+        ctx.open_orders = &[];
+        let flat = InstrumentContext {
+            position: None,
+            time: ctx.time.clone(),
+            ..ctx
+        };
+        clock.apply(policy, &flat, hold()).unwrap();
+        assert_eq!(clock.apply(policy, &ctx, hold()).unwrap().reason(), "hold");
     });
 }
 
