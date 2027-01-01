@@ -37,6 +37,142 @@ fn tick(
 }
 
 #[test]
+fn exit_sizes_persist_until_an_actual_new_position_and_never_multiply() {
+    let rules = policy(&[
+        ("stop_size_bps", 3000),
+        ("take_profit_size_bps", 8000),
+        ("time_size_bps", 5000),
+        ("protection_size_bps", 9000),
+        ("signal_size_bps", 7000),
+        ("loss_size_after", 1),
+        ("loss_size_bps", 6000),
+    ])
+    .unwrap();
+    for (reason, bps) in [
+        ("stop-loss", 3000),
+        ("take-profit", 8000),
+        ("profit-lock", 9000),
+        ("progress-timeout", 5000),
+        ("condition-close", 7000),
+    ] {
+        let mut c = ReentryClock::default();
+        let mut entries = crate::entry::EntryClock::default();
+        entries.advance(rules, 0, &q("100"), false).unwrap();
+        tick(&mut c, rules, 0, "100", true, None).unwrap();
+        entries.advance(rules, 1, &q("100"), true).unwrap();
+        for i in 1..=4 {
+            tick(
+                &mut c,
+                rules,
+                i,
+                "101",
+                false,
+                (i == 1).then_some((reason, "99")),
+            )
+            .unwrap();
+            let status = entries.advance(rules, i + 1, &q("99"), false).unwrap();
+            assert!(c.state().is_none(), "缩量本身没有冷却或解除事件");
+            let control = status.size_control(rules, &c);
+            assert_eq!(control.exit_bps, Some(bps));
+            assert_eq!(control.effective_bps(), bps.min(6000));
+        }
+        tick(&mut c, rules, 5, "101", true, None).unwrap();
+        assert!(c.state().is_none());
+        assert_eq!(c.size_bps, None);
+    }
+}
+
+#[test]
+fn loss_sizes_persist_across_midnight_and_only_profit_restores_them() {
+    for staged in [0, 1] {
+        let rules = policy(&[
+            ("loss_size_after", 1),
+            ("loss_size_bps", 7000),
+            ("second_loss_size_after", 2),
+            ("second_loss_size_bps", 3000),
+            ("staged_size_restore", staged),
+            ("max_consecutive_losses", 2),
+            ("loss_cooldown_bars", 2),
+        ])
+        .unwrap();
+        let mut clock = crate::entry::EntryClock::default();
+        // 模拟分钟时钟。跨日、减仓浮盈及空仓等待均不得重置上一轮。
+        let mut at = 1434;
+        let mut observe = |cash: &str, held| {
+            at += 1;
+            let status = clock
+                .advance(rules, at * 60_000_000_000, &q(cash), held)
+                .unwrap();
+            (
+                status.consecutive_losses,
+                status
+                    .size_control(rules, &ReentryClock::default())
+                    .effective_bps(),
+                status.size_restored_ns == Some(status.at_ns),
+                status.block(),
+            )
+        };
+        observe("100", false);
+        observe("101", true);
+        assert_eq!(observe("99", false), (1, 7000, false, None));
+        observe("98", true);
+        assert_eq!(observe("102", true), (1, 7000, false, None));
+        assert_eq!(
+            observe("98", false),
+            (2, 3000, false, Some("loss-cooldown"))
+        );
+        assert_eq!(
+            observe("98", false),
+            (2, 3000, false, Some("loss-cooldown"))
+        );
+        assert_eq!(observe("98", false), (2, 3000, false, None));
+        observe("99", true);
+        assert_eq!(observe("98", false), (0, 3000, false, None));
+        observe("99", true);
+        assert_eq!(observe("97", false), (1, 3000, false, None));
+        observe("98", true);
+        assert_eq!(
+            observe("99", false),
+            (0, if staged == 1 { 7000 } else { 10000 }, true, None)
+        );
+        observe("99", true);
+        assert_eq!(observe("100", false), (0, 10000, staged == 1, None));
+        assert_eq!(observe("100", false), (0, 10000, false, None));
+    }
+}
+
+#[test]
+fn invalid_or_increasing_size_ladders_are_rejected() {
+    for bad in [
+        vec![("time_size_bps", 0)],
+        vec![("signal_size_bps", 10001)],
+        vec![("staged_size_restore", 1)],
+        vec![("loss_size_after", 1)],
+        vec![("loss_size_bps", 9000)],
+        vec![("loss_size_after", 1), ("loss_size_bps", 10000)],
+        vec![
+            ("second_loss_size_after", 2),
+            ("second_loss_size_bps", 2000),
+        ],
+        vec![
+            ("loss_size_after", 1),
+            ("loss_size_bps", 5000),
+            ("second_loss_size_after", 1),
+            ("second_loss_size_bps", 4000),
+        ],
+        vec![
+            ("loss_size_after", 1),
+            ("loss_size_bps", 5000),
+            ("second_loss_size_after", 2),
+            ("second_loss_size_bps", 5000),
+        ],
+    ] {
+        assert!(policy(&bad).is_err(), "{bad:?}");
+    }
+    assert!(policy(&[("signal_size_bps", 10000)]).is_ok());
+}
+
+#[test]
 fn category_overrides_fallback_and_only_a_confirmed_flat_close_starts_it() {
     let rules = policy(&[
         ("cooldown_bars", 4),

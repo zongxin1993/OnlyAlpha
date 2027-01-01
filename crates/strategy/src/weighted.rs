@@ -108,7 +108,9 @@ impl LongAction {
                 if let Some(reason) = crate::sizing::opening_hold_reason(&q) {
                     return InstrumentDecision::hold(reason);
                 }
-                InstrumentDecision::target_quantity(q, open)
+                let mut decision = InstrumentDecision::target_quantity(q, open)?;
+                decision.planned_open = true;
+                Ok(decision)
             }
             LongAction::Close(_) => InstrumentDecision::target_quantity("0".parse()?, close),
             LongAction::Hold => InstrumentDecision::hold(hold),
@@ -159,14 +161,16 @@ impl LongAction {
             constraint,
             OnlyPositionMode::Netting,
         )?;
-        InstrumentDecision::contract_order(OrderIntent::contract_limit(
+        let mut decision = InstrumentDecision::contract_order(OrderIntent::contract_limit(
             ctx.instrument.clone(),
             execution,
             quantity,
             price,
             OnlyTimeInForce::Gtc,
             reason,
-        )?)
+        )?)?;
+        decision.planned_open = side == OnlyOrderSide::Buy;
+        Ok(decision)
     }
 }
 

@@ -533,7 +533,11 @@ impl StrategyUniverse {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InstrumentDecision(InstrumentAction);
+pub struct InstrumentDecision {
+    action: InstrumentAction,
+    /// 仅由使用冻结规模计划的开仓入口设置。作者直接指定的手数始终按固定量处理。
+    pub(crate) planned_open: bool,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum InstrumentAction {
@@ -547,31 +551,40 @@ enum InstrumentAction {
 }
 
 impl InstrumentDecision {
+    fn direct(action: InstrumentAction) -> Self {
+        Self {
+            action,
+            planned_open: false,
+        }
+    }
+
     pub fn cancel_entry() -> Self {
-        Self(InstrumentAction::Cancel("reverse-entry"))
+        Self::direct(InstrumentAction::Cancel("reverse-entry"))
     }
     pub(crate) fn cancel_timeout() -> Self {
-        Self(InstrumentAction::Cancel("pending-timeout"))
+        Self::direct(InstrumentAction::Cancel("pending-timeout"))
     }
     pub(crate) fn cancel_risk_entry() -> Self {
-        Self(InstrumentAction::Cancel("risk-entry-cancel"))
+        Self::direct(InstrumentAction::Cancel("risk-entry-cancel"))
     }
     pub(crate) fn cancel_partial() -> Self {
-        Self(InstrumentAction::Cancel("partial-exit-cancel"))
+        Self::direct(InstrumentAction::Cancel("partial-exit-cancel"))
     }
     pub fn cancel_reason(&self) -> Option<&'static str> {
-        if let InstrumentAction::Cancel(reason) = &self.0 {
+        if let InstrumentAction::Cancel(reason) = &self.action {
             Some(reason)
         } else {
             None
         }
     }
     pub fn hold(reason: &str) -> StrategyResult<Self> {
-        Ok(Self(InstrumentAction::Hold(decision_reason(reason)?)))
+        Ok(Self::direct(InstrumentAction::Hold(decision_reason(
+            reason,
+        )?)))
     }
 
     pub fn target_quantity(quantity: OnlyDecimal, reason: &str) -> StrategyResult<Self> {
-        Ok(Self(InstrumentAction::TargetQuantity {
+        Ok(Self::direct(InstrumentAction::TargetQuantity {
             quantity: target_decimal(&quantity, "invalid target quantity")?,
             reason: decision_reason(reason)?,
         }))
@@ -582,26 +595,26 @@ impl InstrumentDecision {
         if intent.contract_quantity().is_none() {
             return Err(StrategyError::InvalidDecision("contract order required"));
         }
-        Ok(Self(InstrumentAction::ContractOrder(intent)))
+        Ok(Self::direct(InstrumentAction::ContractOrder(intent)))
     }
 
     /// 读取现金策略指定的目标数量。
     pub fn quantity(&self) -> Option<&OnlyDecimal> {
-        match &self.0 {
+        match &self.action {
             InstrumentAction::TargetQuantity { quantity, .. } => Some(quantity),
             _ => None,
         }
     }
 
     pub fn order_intent(&self) -> Option<&OrderIntent> {
-        match &self.0 {
+        match &self.action {
             InstrumentAction::ContractOrder(intent) => Some(intent),
             _ => None,
         }
     }
 
     pub fn reason(&self) -> &str {
-        match &self.0 {
+        match &self.action {
             InstrumentAction::Hold(reason) | InstrumentAction::TargetQuantity { reason, .. } => {
                 reason
             }

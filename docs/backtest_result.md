@@ -104,6 +104,12 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `blocked_reason` 依次报告 `cooldown`、`reentry-recovery` 或 `reentry-pullback`。`released_ns` 记录冷却和价格限制均已解除的首根收盘。此时可能仍在等待信号或其他风控解除。`REENTRY_BLOCKED` 筛选受限柱，`REENTRY_RELEASED` 筛选解除当根。`first_divergence.reentry_ns` 定位再入场状态或其信号确认进度的首次差异。
 
+启用调仓时，逐柱 `management.size_control` 记录 `exit_reason`、`exit_bps`、`consecutive_losses`、`loss_stage`、`loss_bps` 和 `effective_bps`。档位 0 表示未降档。单独设置缩量比例不产生再入场解除事件。退出比例省略和显式填写 10000 在调仓行为对比中等价。比例按万分比计，`source` 为 `EXIT`、`LOSS` 或两项同样严格时的 `BOTH`，未受限时为空。仅开仓计算当根填写 `original_quantity`、`adjusted_quantity` 及相应的 `original_budget`、`adjusted_budget`。固定数量没有金额预算。风险模式按止损风险金额报告，`risk_budget` 反映本次可用预算，`planned_risk` 按最终意图数量计算。
+
+`SIZE_REDUCED` 只筛选取整后确实缩量的收盘（`reduced`），`SIZE_RESTORED` 筛选盈利退档当根（`restored`），`SIZE_BELOW_MINIMUM` 筛选缩量后低于交易下限的收盘（`below_minimum`）。`restored_ns` 保留最近一次实际退档的收盘时间。`minimum_reason` 按顺序区分不足数量步长 `BELOW_STEP`、低于最小数量 `MINIMUM_QUANTITY` 和低于最小名义金额 `MINIMUM_NOTIONAL`。缩量可以与低于下限同时出现。计划、受理与成交分别核对，未成交不计入持仓。对比用 `first_divergence.size_control_ns` 给出降仓或恢复状态的首次差异，可能早于下一笔委托。
+
+若缩量后超出目标精度，策略维持空仓，复盘仍保留缩量前后的数量。原计划已超精度时不再缩量。对比时，原计划与调整后的数量、预算差异都计入 `sizing_ns`，即使最终手数相同也能定位原计划的差异。超精度维持不产生委托或成交记录。
+
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 
 对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。

@@ -174,6 +174,13 @@ pub(super) fn run(
         Option<String>,
     );
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
+    // 固定量缩减后，卖出时的名义额可能低于市场下限。逐单合法性仍由留存复演核对。
+    let variable_lots = run.model.get("offsets_bps").is_some()
+        || run.model["quantity"].is_object()
+        || checked(onlyalpha_strategy::management::Management::parse(
+            run.definition.params(),
+        ))?
+        .controls_size();
     let continuous = mean
         || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
         || run.model.get("weights_q18").is_some()
@@ -269,11 +276,7 @@ pub(super) fn run(
                 || bar.intents().len() > 1
                 || bar.decision_block().is_some_and(|reason| match reason {
                     "CALLBACK_OPEN_ORDER_CONFLICT" => !mean,
-                    "SPOT_LIMIT_RULES" => {
-                        run.policy.is_none()
-                            || (run.model.get("offsets_bps").is_none()
-                                && !run.model["quantity"].is_object())
-                    }
+                    "SPOT_LIMIT_RULES" => run.policy.is_none() || !variable_lots,
                     _ => true,
                 })
             {

@@ -100,18 +100,25 @@ WASM 回调采用 [WIT v2](../contracts/wasm/v2/onlyalpha-strategy.wit)，由确
 
 **清仓后再入场**按上一轮实际清仓原因选择冷却和信号重置方式。两市均由执行端核对订单和成交。清仓分类取宿主实际触发的规则。原生策略主动平仓归为普通信号，作者填写的原因仅作说明。首个看见清仓成交且仓位归零的收盘为第 1 根，首开、部分减仓、仅委托、拒单、撤单和未知回报均不启动。下表冷却参数取非负整数，省略沿用 `cooldown_bars`，指定 0 取消该类冷却。信号重置参数取 0 或 1，缺省为 0。
 
-| 清仓原因 | 冷却柱数 | 要求开仓条件先失效 |
-| --- | --- | --- |
-| 初始止损 | `stop_cooldown_bars` | `rearm_after_stop` |
-| 整仓止盈 | `take_profit_cooldown_bars` | `rearm_after_take_profit` |
-| 保本、锁盈、移动止损、浮盈回吐 | `protection_cooldown_bars` | `rearm_after_protection` |
-| 限时未达标、停滞、余仓到期、最长持仓 | `time_cooldown_bars` | `rearm_after_time` |
-| 普通平仓信号 | `signal_cooldown_bars` | `rearm_after_signal` |
+| 清仓原因 | 冷却柱数 | 要求开仓条件先失效 | 下轮开仓比例 |
+| --- | --- | --- | --- |
+| 初始止损 | `stop_cooldown_bars` | `rearm_after_stop` | `stop_size_bps` |
+| 整仓止盈 | `take_profit_cooldown_bars` | `rearm_after_take_profit` | `take_profit_size_bps` |
+| 保本、锁盈、移动止损、浮盈回吐 | `protection_cooldown_bars` | `rearm_after_protection` | `protection_size_bps` |
+| 限时未达标、停滞、余仓到期、最长持仓 | `time_cooldown_bars` | `rearm_after_time` | `time_size_bps` |
+| 普通平仓信号 | `signal_cooldown_bars` | `rearm_after_signal` | `signal_size_bps` |
 
 - 只有条件策略可提交五个信号重置开关和 `fresh_reentry_confirm`，显式传 0 也遵守这一要求。任一适用的重置开关或原 `rearm_after_close` 开启后，须在归零当根或之后看到开仓条件明确不成立。缺值不能解除等待。可选 `fresh_reentry_confirm=1` 使开仓组从冷却和价格限制均已解除的首根重新累计 `confirm_bars`，受限期间的交叉和确认不补发。设为 0 或省略时沿用原有连续计数。平仓组不受影响。
 - 初始止损清仓后，可选 `recovery_bps` 或 `recovery_r_milli`。收盘大于等于实际清仓成交价加恢复距离时计一次。整仓止盈后，可选 `pullback_bps` 或 `pullback_r_milli`，收盘小于等于成交价减回踩距离时计一次。分别要求有初始止损或整仓止盈。两种单位互斥，基点按清仓成交价计算，R 千分倍率按上一轮的初始风险距离计算。参数均为正整数，回踩基点小于 10000，使用 R 须有初始止损。
 - 可配正整数 `recovery_confirm_bars`、`pullback_confirm_bars`，各自默认 1。自首次可见清仓的收盘开始，与冷却并行，未满足或分钟不连续时重新累计。达到要求后保留确认结果，直到下一次实际开仓。跨 UTC 日界不清零。解除等待后仍须满足当时的开仓信号、日内及连亏限制、开仓时段、资金和市场规则。
 - 冷却或价格限制生效时禁止增险。清仓时若仍有一张已确认可撤的增仓单，按已有风险撤单流程撤回。订单状态未知或撤单未确认时继续观察，不能补单或重复撤单。
+
+**下一轮开仓规模**只影响单标的净多仓从空仓发起的买入。上表五种比例均取 1 至 10000 的整数，按万分比计，省略为 10000。首轮按原计划开仓。清仓成交可见后记住对应比例，直到下一次实际建仓。挂单等待、撤单、到期和拒单都不消耗这项限制。
+
+- `loss_size_after` 与 `loss_size_bps` 成对设置，表示连续净亏损达到指定轮数后采用的比例。第二档用 `second_loss_size_after` 和 `second_loss_size_bps`，必须有第一档。触发轮数为严格递增的正整数，比例在 1 至 9999 之间且严格递减。
+- 以开仓前和清仓后的空仓总权益之差计一轮净盈亏，计入已入账手续费和资金费。持平中断连亏，保留降仓档位。亏损只能维持或加深降仓。盈利默认恢复原计划，配置 `staged_size_restore=1` 后每个盈利轮次退一档。该开关取 0 或 1，须同时设置连亏档位。跨 UTC 日界延续。
+- 退出原因和连亏档位同时命中时取较小比例。例如止损后为 50%，连亏档位为 75%，下轮 200 USDT 的计划按 100 USDT 换算。固定数量直接缩量，名义额、权益预算或风险预算先缩减金额，再按最终买入限价或止损距离、合约乘数和步长向下取整。风险预算仍受原名义上限约束，恢复后最多按原计划开仓。Rust 原生策略通过 `LongAction::Open` 使用声明的规模计划，直接提交的目标数量或合约手数按固定数量缩量。
+- 日内限制、冷却、信号确认与时段规则照常生效。启用调仓后不追加持仓、不改写在途订单或减仓数量。缩量后不足一步、最小数量或最小名义金额时返回 `size-reduced-below-minimum`，当根不下单。
 
 **分批止盈**适用于现货和 USD-M 单标的净多仓。每轮最多两次部分止盈，随后清仓。每张限价单仍按原规则整单撮合。
 

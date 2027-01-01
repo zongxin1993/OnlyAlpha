@@ -75,6 +75,18 @@ fn frozen_prices_must_match_spot_precision_tick_and_bounds() {
         "target_quantity".into(),
         StrategyParameter::Decimal("0.1".parse().unwrap()),
     );
+    // 原计划是固定量，缩量后的最小名义金额仍依赖实际买价。
+    let mut sized = partial.clone();
+    sized.insert("signal_size_bps".into(), StrategyParameter::Integer(5000));
+    policy.check_sizing(&sized).unwrap();
+    assert!(relative.check_sizing(&sized).is_err());
+    sized.insert(
+        "buy_limit".into(),
+        StrategyParameter::Decimal("2".parse().unwrap()),
+    );
+    assert!(policy.check_sizing(&sized).is_err());
+    sized.remove("buy_limit");
+    assert!(policy.check_sizing(&sized).is_err());
     // 固定量、无减仓档位时，ATR 距离也必须按实际买入限价验证。
     let mut atr = partial.clone();
     atr.insert("stop_atr_milli".into(), StrategyParameter::Integer(1000));

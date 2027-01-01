@@ -1258,6 +1258,16 @@ pub(super) mod tests {
             ("recovery_confirm_bars", "2"),
             ("pullback_bps", "10"),
             ("pullback_confirm_bars", "3"),
+            ("stop_size_bps", "5000"),
+            ("take_profit_size_bps", "9000"),
+            ("protection_size_bps", "7000"),
+            ("time_size_bps", "6500"),
+            ("signal_size_bps", "8000"),
+            ("loss_size_after", "1"),
+            ("loss_size_bps", "7500"),
+            ("second_loss_size_after", "3"),
+            ("second_loss_size_bps", "4000"),
+            ("staged_size_restore", "1"),
         ] {
             assert_eq!(rules["optional_parameters"][name], "integer");
             reentry["strategy_parameters"][name] = json!({"integer":value});

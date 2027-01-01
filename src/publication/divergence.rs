@@ -85,6 +85,7 @@ pub(crate) struct Trace {
     risk_progress: Vec<Point>,
     time_exit: Vec<Point>,
     reentry: Vec<Point>,
+    size_control: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -94,7 +95,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(12)
+            .checked_mul(13)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -124,6 +125,7 @@ impl Trace {
             risk_progress: Vec::with_capacity(bars),
             time_exit: Vec::with_capacity(bars),
             reentry: Vec::with_capacity(bars),
+            size_control: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -144,6 +146,29 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        let size = &state["size_control"];
+        // 尚未命中任何缩放限制时，参数差异不应提前成为交易行为首差。
+        if size["effective_bps"]
+            .as_i64()
+            .is_some_and(|bps| bps < 10000)
+            || size["restored"] == true
+        {
+            // 开仓时点、取整手数和预算由 signal_ns、sizing_ns 比较。
+            self.size_control.push(point(
+                at,
+                &json!([
+                    size["loss_stage"],
+                    size["consecutive_losses"],
+                    size["exit_reason"],
+                    size["exit_bps"].as_i64().unwrap_or(10000),
+                    size["loss_bps"],
+                    size["effective_bps"],
+                    size["source"],
+                    size["restored"],
+                    size["restored_ns"]
+                ]),
+            ));
+        }
         if !state["reentry"].is_null() {
             self.reentry.push(point(
                 at,
@@ -204,6 +229,9 @@ impl Trace {
         }
         let opening = if row["action"] == "BUY" {
             row["order_quantity"].clone()
+        } else if size["below_minimum"] == true || row["reason"] == "size-out-of-range" {
+            // 数量计算已完成，但没有可提交的委托。
+            Value::String(text(&size["adjusted_quantity"])?.to_owned())
         } else if !perpetual
             && row["unfilled_reason"] == "SPOT_LIMIT_RULES"
             && state["position_quantity"] == "0"
@@ -214,10 +242,17 @@ impl Trace {
         } else {
             Value::Null
         };
+        // 不同原计划可能缩到同一手数或预算。只在发生变化时补入原值，
+        // 避免因一侧显式设置 100% 而将相同的开仓计划判为不同。
+        let changed_from = |original: &str, adjusted: &str| {
+            (size[original] != size[adjusted]).then_some(&size[original])
+        };
         self.sizing.push(point(
             at,
             &json!([
                 opening,
+                changed_from("original_quantity", "adjusted_quantity"),
+                changed_from("original_budget", "adjusted_budget"),
                 state["target_notional"],
                 state["risk_budget"],
                 state["max_position_bps"]
@@ -293,12 +328,18 @@ impl Trace {
             .get("profile")
             .map(|_| analysis::attribution::RiskSummary::new(members, stats))
             .transpose()?;
-        signals::visit(members, stats, 0..bars, |row| {
-            if let Some(summary) = summary.as_mut() {
-                summary.observe(&row, items)?;
-            }
-            trace.decision(row, perpetual)
-        })?;
+        signals::project(
+            members,
+            stats,
+            0..bars,
+            signals::Projection::Comparison,
+            |row| {
+                if let Some(summary) = summary.as_mut() {
+                    summary.observe(&row, items)?;
+                }
+                trace.decision(row, perpetual)
+            },
+        )?;
         if let Some(summary) = summary {
             trace.risk = summary.finish(fills)?;
         }
@@ -393,6 +434,7 @@ impl Trace {
             "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
             "time_exit_ns":first(&self.time_exit,&other.time_exit),
             "reentry_ns":first(&self.reentry,&other.reentry),
+            "size_control_ns":first(&self.size_control,&other.size_control),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -474,6 +516,165 @@ fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
     assert!(difference["partial_exit_ns"].is_null());
     assert_eq!(difference["signal_ns"], "9");
     assert_eq!(difference["time_exit_ns"], "9");
+}
+
+#[cfg(test)]
+#[test]
+fn below_minimum_compares_quantities_without_inventing_orders() {
+    let trace = |quantity: &str| {
+        let mut t = Trace::sample();
+        t.decision(json!({"timestamp_ns":"13","reason":"size-reduced-below-minimum",
+            "management":{"size_control":{"effective_bps":100,"below_minimum":true,"adjusted_quantity":quantity}}}), false).unwrap();
+        t
+    };
+    let d = trace("0.00003").compare(&trace("0.00006")).unwrap();
+    assert_eq!(d["sizing_ns"], "13");
+    assert!(d["size_control_ns"].is_null());
+    let mut idle = Trace::sample();
+    idle.decision(
+        json!({"timestamp_ns":"13","reason":"condition-hold",
+        "management":{"size_control":{"effective_bps":100}}}),
+        false,
+    )
+    .unwrap();
+    let early = idle.compare(&trace("0.00006")).unwrap();
+    assert_eq!(early["sizing_ns"], "13");
+    assert!(early["size_control_ns"].is_null());
+    assert!(d["signal_ns"].is_null() && d["order_ns"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn precision_holds_compare_scaled_and_unscaled_quantities_without_orders() {
+    let trace = |quantity: &str, budget: Option<&str>, perpetual| {
+        let mut trace = Trace::sample();
+        trace
+            .decision(
+                json!({"timestamp_ns":"11","reason":"size-out-of-range",
+                "management":{"target_notional":budget,"size_control":{
+                    "effective_bps":if budget.is_some() { 10000 } else { 5100 },
+                    "below_minimum":false,"adjusted_quantity":quantity
+                }}}),
+                perpetual,
+            )
+            .unwrap();
+        trace
+    };
+    for (left, right, budget) in [
+        (
+            "509999999999999999999999999.49",
+            "509999999999999999999999998.47",
+            None,
+        ),
+        (
+            "166666666666666666666666.66665",
+            "163934426229508196721311.47539",
+            Some("9999999999999999999999999999"),
+        ),
+    ] {
+        for perpetual in [false, true] {
+            let a = trace(left, budget, perpetual);
+            let diff = a.compare(&trace(right, budget, perpetual)).unwrap();
+            assert_eq!(diff["sizing_ns"], "11");
+            assert!(diff["signal_ns"].is_null() && diff["order_ns"].is_null());
+            assert!(diff["size_control_ns"].is_null());
+            assert!(a.compare(&trace(left, budget, perpetual)).unwrap()["sizing_ns"].is_null());
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn equal_adjusted_sizes_still_compare_original_quantities_and_budgets() {
+    // 两份原计划按不同的比例缩量后数量相同，并且都超过目标精度。
+    let trace =
+        |original: &str, bps: i64, budget: Option<&str>| {
+            let mut t = Trace::sample();
+            let adjusted = budget.map(|_| "255000000000000000000000002.55");
+            t.decision(json!({"timestamp_ns":"11","reason":"size-out-of-range",
+            "management":{"target_notional":adjusted,"size_control":{
+                "effective_bps":bps,"reduced":true,
+                "original_quantity":original,"adjusted_quantity":"255000000000000000000000002.55",
+                "original_budget":budget,"adjusted_budget":adjusted
+            }}}), false).unwrap();
+            t
+        };
+    let (left, right) = ("500000000000000000000000005", "300000000000000000000000003");
+    for (a, b) in [(None, None), (Some(left), Some(right))] {
+        let diff = trace(left, 5100, a)
+            .compare(&trace(right, 8500, b))
+            .unwrap();
+        assert_eq!(diff["sizing_ns"], "11");
+        assert_eq!(diff["size_control_ns"], "11");
+        assert!(diff["signal_ns"].is_null() && diff["order_ns"].is_null());
+    }
+    // 永续限价 50000、步长 0.001。原数量均为 0.002，缩至 44 后均不足一手。
+    let budget_only = |amount: &str, bps: i64| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"12","reason":"size-reduced-below-minimum",
+            "management":{"target_notional":"44","size_control":{
+                "effective_bps":bps,"reduced":true,"below_minimum":true,
+                "original_quantity":"0.002","adjusted_quantity":"0",
+                "original_budget":amount,"adjusted_budget":"44"
+            }}}),
+            true,
+        )
+        .unwrap();
+        t
+    };
+    let diff = budget_only("100", 4400)
+        .compare(&budget_only("110", 4000))
+        .unwrap();
+    assert_eq!(diff["sizing_ns"], "12");
+    assert!(diff["signal_ns"].is_null() && diff["order_ns"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn no_exit_reduction_and_explicit_full_size_have_the_same_behavior() {
+    let trace = |exit: Option<i64>| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"4","reason":"cooldown","management":{"size_control":{
+                "exit_reason":"stop-loss","exit_bps":exit,"loss_bps":7500,"effective_bps":7500,
+                "loss_stage":1,"source":"LOSS","restored":false
+            }}}),
+            false,
+        )
+        .unwrap();
+        t
+    };
+    let a = trace(None);
+    assert!(a.compare(&trace(Some(10000))).unwrap()["size_control_ns"].is_null());
+    assert_eq!(
+        a.compare(&trace(Some(9000))).unwrap()["size_control_ns"],
+        "4"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn size_control_identifies_a_change_while_reentry_is_blocked() {
+    let trace = |bps: i64, restored: bool| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"4","reason":"cooldown",
+            "management":{"size_control":{"effective_bps":bps,"restored":restored}}}),
+            false,
+        )
+        .unwrap();
+        t
+    };
+    let a = trace(5000, false);
+    let d = a.compare(&trace(7500, false)).unwrap();
+    assert_eq!(d["size_control_ns"], "4");
+    assert!(d["signal_ns"].is_null() && d["order_ns"].is_null());
+    assert!(a.compare(&a).unwrap()["size_control_ns"].is_null());
+    assert_eq!(
+        trace(10000, true).compare(&trace(10000, false)).unwrap()["size_control_ns"],
+        "4"
+    );
 }
 
 #[cfg(test)]

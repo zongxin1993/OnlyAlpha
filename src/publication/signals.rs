@@ -5,7 +5,7 @@ use super::{
 };
 use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
 use bigdecimal::{BigDecimal, RoundingMode};
-use onlyalpha_domain::numeric::OnlyDecimal;
+use onlyalpha_domain::{base::OnlyDomainModel, numeric::OnlyDecimal};
 use onlyalpha_json::{Value, json, record_fields};
 use onlyalpha_strategy::{
     management::LockActivation,
@@ -17,6 +17,7 @@ use std::{collections::BTreeMap, ops::Range};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Projection {
     Detail,
+    Comparison,
     Joint,
 }
 
@@ -44,7 +45,7 @@ pub(super) fn visit(
     project(members, stats, range, Projection::Detail, output)
 }
 
-fn project(
+pub(super) fn project(
     members: &[Member],
     stats: &Value,
     range: Range<usize>,
@@ -202,6 +203,9 @@ impl Totals {
             "PROGRESS_TIMEOUT" => row["reason"] == "progress-timeout",
             "PROFIT_STAGNATION" => row["reason"] == "profit-stagnation",
             "PARTIAL_TIMEOUT" => row["reason"] == "partial-timeout",
+            "SIZE_REDUCED" => row["management"]["size_control"]["reduced"] == true,
+            "SIZE_RESTORED" => row["management"]["size_control"]["restored"] == true,
+            "SIZE_BELOW_MINIMUM" => row["management"]["size_control"]["below_minimum"] == true,
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
             "REENTRY_RELEASED" => {
                 !row["timestamp_ns"].is_null()
@@ -489,6 +493,7 @@ pub(super) fn price_r(
 struct HoldingTrace {
     reentry: onlyalpha_strategy::reentry::ReentryClock,
     closing: Option<(i64, onlyalpha_strategy::reentry::ClosingFill)>,
+    size_exit: Option<String>,
     lock_times: [Option<i64>; 2],
     initial_quantity: Option<OnlyDecimal>,
     first_at: Option<i64>,
@@ -543,6 +548,7 @@ impl HoldingTrace {
         definition: &onlyalpha_strategy::definition::StrategyDefinition,
         rules: onlyalpha_strategy::management::Management,
         spot: bool,
+        grid: Option<&onlyalpha_domain::market_rules::OnlyStaticLimitRules>,
     ) -> Result<Value> {
         let equity = decimal(&row["account"]["total_equity"])?;
         let close = decimal(&row["close"])?;
@@ -582,11 +588,19 @@ impl HoldingTrace {
         // 成交按原单关联，只在入账当根使用。分页仍从首柱推进，禁止从下单时刻预知成交价。
         let exit = if self.closing.as_ref().is_some_and(|(ns, _)| *ns <= at) {
             let (ns, sale) = self.closing.take().ok_or(Error::Integrity)?;
-            ensure(ns == at)?;
+            ensure(ns == at && cost.is_none())?;
             Some(sale)
         } else {
             None
         };
+        // 仅配置连亏档位时也保留清仓原因，不额外启用再入场等待。
+        if rules.controls_size() {
+            if cost.is_some() {
+                self.size_exit = None;
+            } else if let Some(fill) = &exit {
+                self.size_exit = Some(fill.reason.clone());
+            }
+        }
         self.reentry
             .advance(
                 rules,
@@ -718,6 +732,8 @@ impl HoldingTrace {
         } else {
             Value::Null
         };
+        let mut size_control = Value::Null;
+        let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let state = self
@@ -725,6 +741,28 @@ impl HoldingTrace {
                 .advance(rules, at, &equity, cost.is_some())
                 .map_err(|_| Error::Integrity)?;
             let reason = text(&row["decision"]["reason"])?;
+            if rules.controls_size() {
+                let control = state.size_control(rules, &self.reentry);
+                bps = control.effective_bps();
+                let source = match (
+                    control.exit_bps.unwrap_or(10000),
+                    control.loss_bps.unwrap_or(10000),
+                ) {
+                    (10000, 10000) => None,
+                    (a, b) if a == b => Some("BOTH"),
+                    (a, b) if a < b => Some("EXIT"),
+                    _ => Some("LOSS"),
+                };
+                size_control = json!({
+                    "loss_stage":state.loss_stage,"consecutive_losses":state.consecutive_losses.to_string(),
+                    "exit_reason":self.size_exit,
+                    "exit_bps":control.exit_bps,"loss_bps":control.loss_bps,"effective_bps":bps,
+                    "source":source,"restored":state.size_restored_ns == Some(at),
+                    "restored_ns":state.size_restored_ns.map(|ns|ns.to_string()),
+                    "reduced":false,"below_minimum":false,"minimum_reason":null,
+                    "original_budget":null,"adjusted_budget":null,"original_quantity":null,"adjusted_quantity":null
+                });
+            }
             json!({
                 "daily_entries":state.daily_entries.to_string(),
                 "day_open_equity":show(&state.day_open),"day_high_equity":show(&state.day_high),
@@ -776,12 +814,13 @@ impl HoldingTrace {
                 row["decision"]["reason"].as_str(),
                 Some(
                     "size-below-step"
+                        | "size-reduced-below-minimum"
                         | "size-out-of-range"
                         | "atr-not-ready"
                         | "invalid-stop-distance"
                 )
             ) || (row["decision"]["blocked"] == "SPOT_LIMIT_RULES" && positions.is_empty());
-        let risk_budget = if sizing {
+        let mut risk_budget = if sizing {
             size.risk_budget(&equity).map_err(|_| Error::Integrity)?
         } else {
             None
@@ -815,7 +854,7 @@ impl HoldingTrace {
         } else {
             (None, None)
         };
-        let budget = if sizing {
+        let mut budget = if sizing {
             let requested = if risk_budget.is_some() {
                 None
             } else {
@@ -834,8 +873,96 @@ impl HoldingTrace {
         } else {
             None
         };
+        let below = row["decision"]["reason"] == "size-reduced-below-minimum";
+        let out_of_range = row["decision"]["reason"] == "size-out-of-range";
+        if let Some(grid) = grid
+            && (buy
+                || below
+                || out_of_range
+                || (row["decision"]["blocked"] == "SPOT_LIMIT_RULES" && positions.is_empty()))
+        {
+            use onlyalpha_strategy::{
+                callback::StrategyParameter,
+                limits::{CloseOffsets, LimitBasis},
+            };
+            let price = if let Some(offsets) =
+                CloseOffsets::from_params(definition.params()).map_err(|_| Error::Integrity)?
+            {
+                offsets
+                    .price(
+                        onlyalpha_domain::enums::OnlyOrderSide::Buy,
+                        LimitBasis {
+                            close: &close,
+                            tick: grid.price_tick(),
+                            rules: Some(grid),
+                        },
+                    )
+                    .map_err(|_| Error::Integrity)?
+            } else if let Some(StrategyParameter::Decimal(limit)) =
+                definition.params().get("buy_limit")
+            {
+                limit.clone()
+            } else {
+                return Err(Error::Integrity);
+            };
+            let atr = rules
+                .uses_atr()
+                .then(|| decimal(&row["factors"]["atr"]))
+                .transpose()?;
+            let original = size
+                .managed_size(
+                    &equity,
+                    &price,
+                    grid.quantity_step(),
+                    grid.multiplier(),
+                    rules,
+                    atr.as_ref(),
+                )
+                .map_err(|_| Error::Integrity)?;
+
+            let original_budget = risk_budget
+                .as_ref()
+                .map(show)
+                .or_else(|| size.dynamic_size().then(|| budget.clone()).flatten());
+            let mut adjusted_budget = original_budget.clone();
+            // 原计划超精度时回调直接维持。只有缩量后才超精度的，才计入实际降仓。
+            let original_hold = onlyalpha_strategy::sizing::opening_hold_reason(&original);
+            let quantity = if bps < 10000 && original_hold.is_none() {
+                let plan = size
+                    .adjusted_size(bps, &equity, &price, grid, rules, atr.as_ref())
+                    .map_err(|_| Error::Integrity)?;
+                ensure(
+                    plan.minimum_reason.is_some() == below
+                        && (plan.hold_reason() == Some("size-out-of-range")) == out_of_range
+                        && plan.quantity <= original,
+                )?;
+                size_control["minimum_reason"] = json!(plan.minimum_reason);
+                adjusted_budget = plan.budget.as_ref().map(show);
+                if risk_budget.is_some() {
+                    risk_budget = plan.budget;
+                } else if size.dynamic_size() {
+                    budget = adjusted_budget.clone();
+                }
+                plan.quantity
+            } else {
+                ensure(!below && (original_hold == Some("size-out-of-range")) == out_of_range)?;
+                original.clone()
+            };
+            if buy {
+                ensure(
+                    price == decimal(&intent["price"])?
+                        && quantity == decimal(&intent["quantity"])?,
+                )?;
+            }
+            size_control["original_budget"] = json!(original_budget);
+            size_control["adjusted_budget"] = json!(adjusted_budget);
+            size_control["original_quantity"] = json!(show(&original));
+            size_control["adjusted_quantity"] = json!(show(&quantity));
+            size_control["reduced"] = json!(quantity < original);
+            size_control["below_minimum"] = json!(below);
+        }
         Ok(
-            json!({"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
+            json!({"size_control":size_control,"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.holding.held,"reentry":reentry,"time_exit":time_exit,"peak_close":self.holding.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "profit_lock":profit_lock,"trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
@@ -870,6 +997,14 @@ fn minute(
         .transpose()
         .map_err(|_| Error::Integrity)?
         .unwrap_or_default();
+    let read_grid = || {
+        let minute =
+            record_fields(required(&original, "minute")?, 4).map_err(|_| Error::Integrity)?;
+        let model = parse(required(&minute, "model")?)?;
+        onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(&model["limit_rules"])
+            .map_err(|_| Error::Integrity)
+    };
+    let mut grid = management.controls_size().then(read_grid).transpose()?;
     let mut history = HoldingTrace::default();
     let plan = definition
         .as_ref()
@@ -895,7 +1030,7 @@ fn minute(
         ensure(by_time.insert(time, snapshot).is_none())?;
     }
     // 联合研究只按页取原始因子和成交。详细复盘须从起点推进确认、冷却和持仓。
-    let detail = projection == Projection::Detail;
+    let detail = projection != Projection::Joint;
     let mut timelines = BTreeMap::new();
     if detail {
         let mut cycle = 0;
@@ -933,7 +1068,18 @@ fn minute(
             };
             let mut signal = Signal::new(at, factors, &row["decision"])?;
             if detail && let Some(d) = &definition {
-                signal.row["management"] = history.observe(&row, d, management, spot)?;
+                // 对比时两侧都要能还原超精度的原计划，省略比例与显式 100% 不应产生假差异。
+                // 未启用调仓的普通报告仍保持 size_control 为空。
+                let compare_precision = projection == Projection::Comparison
+                    && row["decision"]["reason"] == "size-out-of-range";
+                if compare_precision && grid.is_none() {
+                    grid = Some(read_grid()?);
+                }
+                let sizing_grid = grid
+                    .as_ref()
+                    .filter(|_| management.controls_size() || compare_precision);
+                signal.row["management"] =
+                    history.observe(&row, d, management, spot, sizing_grid)?;
             }
             if detail && let Some(rules) = plan {
                 let values = condition_values(&signal.row["factors"])?;
@@ -972,6 +1118,7 @@ fn minute(
                     Some("atr-not-ready") => json!("ATR_NOT_READY"),
                     Some("invalid-stop-distance") => json!("INVALID_STOP_DISTANCE"),
                     Some("size-below-step") => json!("SIZE_BELOW_STEP"),
+                    Some("size-reduced-below-minimum") => json!("SIZE_BELOW_MINIMUM"),
                     Some("size-out-of-range") => json!("SIZE_OUT_OF_RANGE"),
                     Some("condition-hold") if !holding && evidence["waiting_for_reset"] == true => {
                         json!("WAITING_FOR_RESET")
@@ -1059,7 +1206,7 @@ fn minute(
             if order["status"] == "FILLED" {
                 signal.fill(id, &order["last_trade_id"]["value"], &intent["quantity"])?;
                 if detail
-                    && management.reentry.enabled()
+                    && (management.reentry.enabled() || management.controls_size())
                     && intent["side"] == "SELL"
                     && decimal(&intent["quantity"])?
                         == decimal(&signal.row["management"]["position_quantity"])?
@@ -1201,6 +1348,147 @@ mod tests {
             descriptor: String::new(),
             content: compact_text(value),
         }
+    }
+
+    fn precision_fixture() -> (
+        onlyalpha_strategy::definition::StrategyDefinition,
+        onlyalpha_domain::market_rules::OnlyStaticLimitRules,
+    ) {
+        use onlyalpha_domain::market_rules::{OnlyStaticLimitRules, OnlyStaticLimitRulesInput};
+        use onlyalpha_strategy::{
+            callback::{
+                StrategyParameter::{Decimal, Integer},
+                StrategySchedule,
+            },
+            definition::{StrategyDefinition, StrategyInputBinding},
+        };
+        // 受控限价和步长，仅供模拟分钟时钟下的复盘用例。
+        let n = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let original = "999999999999999999999999999";
+        let definition = StrategyDefinition::new(
+            StrategySchedule::InstrumentBarClose,
+            "1".repeat(64),
+            BTreeMap::new(),
+            [
+                ("target_quantity".into(), Decimal(n(original))),
+                ("buy_limit".into(), Decimal(n("100"))),
+                ("sell_limit".into(), Decimal(n("100"))),
+                ("loss_size_after".into(), Integer(1)),
+                ("loss_size_bps".into(), Integer(5100)),
+            ]
+            .into(),
+            StrategyInputBinding {
+                universe_sha256: "2".repeat(64),
+                bar_semantic_sha256: "3".repeat(64),
+                calendar_version: "4".repeat(64),
+                visibility_policy_sha256: "5".repeat(64),
+            },
+        )
+        .unwrap();
+        let grid = OnlyStaticLimitRules::new(OnlyStaticLimitRulesInput {
+            instrument_id: "A.X".parse().unwrap(),
+            binding: "6".repeat(64),
+            policy: "7".repeat(64),
+            tradable: true,
+            effective_from: "2025-01-01T00:00:00Z".parse().unwrap(),
+            effective_to: None,
+            price_tick: n("0.01"),
+            quantity_step: n("0.01"),
+            minimum_price: None,
+            maximum_price: None,
+            minimum_quantity: None,
+            maximum_quantity: None,
+            minimum_notional: None,
+            maximum_notional: None,
+            multiplier: n("1"),
+        })
+        .unwrap();
+        (definition, grid)
+    }
+
+    #[test]
+    fn original_precision_comparison_matches_an_omitted_or_full_ratio() {
+        let (definition, grid) = precision_fixture();
+        let project_size = |full: bool, projection| {
+            let mut frozen = definition.to_record();
+            frozen["params"] = json!({"target_quantity":{"notional":"9999999999999999999999999999"},
+                "buy_limit":{"decimal":"2"},"sell_limit":{"decimal":"2"}});
+            if full {
+                frozen["params"]["signal_size_bps"] = json!({"integer":10000});
+            }
+            let row = json!({"timestamp_ns":1_767_225_600_000_000_000_i64,"close":"2",
+                "account":{"total_equity":"100","positions":[]},"intent":null,
+                "decision":{"reason":"size-out-of-range","target_quantity":null}});
+            let observations = EconomicPages::encode([row]);
+            let cause = json!({"contract":"ONLYALPHA_MINUTE_CAUSAL_V2",
+                "input":{"definition":frozen,"factors":{"close":{}},
+                    "minute":{"model":{"limit_rules":grid.to_record()}}},
+                "evidence":{"observations":observations["pages"]}});
+            let members = [
+                member(
+                    "causal_evidence",
+                    &json!({"body":cause,"v":1,"a":2,"b":3,"c":4}),
+                ),
+                member("economic_result", &json!({"orders":[],"trades":[]})),
+            ];
+            let mut size = None;
+            minute(
+                &members,
+                1,
+                0..1,
+                true,
+                projection,
+                &BTreeMap::new(),
+                |signal| {
+                    size = Some(signal.row["management"]["size_control"].clone());
+                    Ok(())
+                },
+            )
+            .unwrap();
+            size.unwrap()
+        };
+        assert!(project_size(false, Projection::Detail).is_null());
+        for full in [false, true] {
+            let size = project_size(full, Projection::Comparison);
+            assert_eq!(size["adjusted_quantity"], "4999999999999999999999999999.5");
+            assert_eq!(size["original_quantity"], size["adjusted_quantity"]);
+            assert_eq!(size["reduced"], false);
+        }
+    }
+
+    #[test]
+    fn reduced_size_over_precision_keeps_both_quantities_without_an_order() {
+        // 原计划可表达，缩量后多出两位小数，超出目标精度。
+        let (definition, grid) = precision_fixture();
+        let original = "999999999999999999999999999";
+        let n = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let mut trace = HoldingTrace::default();
+        let rules = onlyalpha_strategy::management::Management::parse(definition.params()).unwrap();
+        let start = 1_767_225_600_000_000_000_i64;
+        let minute = 60_000_000_000_i64;
+        trace
+            .entries
+            .advance(rules, start, &n("100"), false)
+            .unwrap();
+        trace
+            .entries
+            .advance(rules, start + minute, &n("100"), true)
+            .unwrap();
+        let row = json!({"timestamp_ns":start + 2 * minute,"close":"100",
+            "account":{"total_equity":"99","positions":[]},"intent":null,
+            "decision":{"reason":"size-out-of-range"}});
+        let management = trace
+            .observe(&row, &definition, rules, true, Some(&grid))
+            .unwrap();
+        let size = &management["size_control"];
+        assert_eq!(size["original_quantity"], original);
+        assert_eq!(size["adjusted_quantity"], "509999999999999999999999999.49");
+        assert_eq!(size["below_minimum"], false);
+        assert!(
+            Totals::default()
+                .observe(&json!({"management":management}), "SIZE_REDUCED")
+                .unwrap()
+        );
     }
 
     // 受控分钟原件，模拟时钟每纳秒一个收盘。仅核对冷读投影，不模拟交易撮合。

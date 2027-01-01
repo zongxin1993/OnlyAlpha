@@ -15,6 +15,7 @@ impl InstrumentStrategy for MovingAverageStrategy {
         };
         if fast > slow {
             if ctx.params.contains_key("partial_close_bps")
+                || onlyalpha_strategy::management::Management::parse(ctx.params)?.controls_size()
                 || ctx
                     .params
                     .get("target_quantity")

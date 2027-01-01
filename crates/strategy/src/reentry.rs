@@ -12,6 +12,7 @@ mod tests;
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AfterExit {
     pub cooldown: Option<i64>,
+    pub size_bps: Option<i64>,
     pub rearm: bool,
 }
 
@@ -34,8 +35,34 @@ pub struct Reentry {
 }
 
 impl Reentry {
+    fn exits(self) -> [AfterExit; 5] {
+        [
+            self.stop,
+            self.take_profit,
+            self.protection,
+            self.time,
+            self.signal,
+        ]
+    }
+
+    /// 仅调整下一轮数量时，不创建等待或解除事件。
     pub fn enabled(self) -> bool {
-        self != Self::default()
+        self.fresh_confirm
+            || self.recovery.is_some()
+            || self.pullback.is_some()
+            || self
+                .exits()
+                .iter()
+                .any(|rule| rule.cooldown.is_some() || rule.rearm)
+    }
+
+    pub(crate) fn controls_size(self) -> bool {
+        self.exits().iter().any(|rule| rule.size_bps.is_some())
+    }
+
+    /// 需要按实际清仓成交归因的策略，包括只设置了开仓比例的策略。
+    pub fn tracks_exit(self) -> bool {
+        self.enabled() || self.controls_size()
     }
 
     pub(crate) fn needs_r(self) -> bool {
@@ -69,6 +96,7 @@ pub struct ClosingFill {
 pub struct ReentryState {
     pub exit: ClosingFill,
     pub exit_ns: i64,
+
     pub cooldown_bars: i64,
     pub remaining: i64,
     pub rearm: bool,
@@ -104,6 +132,8 @@ pub struct ReentryClock {
     risk: Option<OnlyDecimal>,
     last: Option<i64>,
     state: Option<ReentryState>,
+    /// 保留到下一次实际建仓，挂单、撤单和到期都不会消耗。
+    pub(crate) size_bps: Option<i64>,
 }
 
 impl ReentryClock {
@@ -125,7 +155,7 @@ impl ReentryClock {
         exit: Option<ClosingFill>,
     ) -> StrategyResult<()> {
         let policy = rules.reentry;
-        if !policy.enabled() {
+        if !policy.tracks_exit() {
             return Ok(());
         }
         if close.is_zero()
@@ -141,6 +171,7 @@ impl ReentryClock {
             if policy.needs_r() {
                 self.risk = rules.distance(cost, atr)?;
             }
+            self.size_bps = None;
             self.state = None;
         } else if let Some(exit) = exit {
             if exit.price.is_zero() || exit.price.is_negative() || exit.reason.is_empty() {
@@ -158,7 +189,8 @@ impl ReentryClock {
                     })
                 })
                 .transpose()?;
-            self.state = Some(ReentryState {
+            self.size_bps = after.size_bps;
+            self.state = policy.enabled().then_some(ReentryState {
                 exit,
                 exit_ns: at,
                 cooldown_bars: bars,

@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 34] = [
+const CATALOG: [(&str, &str); 38] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -37,6 +37,10 @@ const CATALOG: [(&str, &str); 34] = [
     ("reentry_confirm", "时间退出后重新确认开仓"),
     ("reentry_recovery", "止损后等待价格恢复"),
     ("reentry_pullback", "止盈后回踩再入场"),
+    ("size_after_stop", "止损后下轮减半开仓"),
+    ("size_loss_ladder", "连亏两档缩减开仓金额"),
+    ("size_win_restore", "盈利后逐档恢复权益仓位"),
+    ("size_reentry_risk", "止损后等待价格恢复并缩减风险预算"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -81,7 +85,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "reentry_cooldown"
         | "reentry_confirm"
         | "reentry_recovery"
-        | "reentry_pullback" => "partial_profit",
+        | "reentry_pullback"
+        | "size_after_stop"
+        | "size_loss_ladder"
+        | "size_win_restore"
+        | "size_reentry_risk" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -196,7 +204,49 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             1
         });
         params["cooldown_bars"] = integer(2);
+        if variant.starts_with("size_") {
+            params["max_daily_entries"] = integer(3);
+            params["entry_start_minute"] = integer(1);
+            params["entry_end_minute"] = integer(1440);
+            if variant != "size_after_stop" {
+                params["loss_size_after"] = integer(1);
+                params["loss_size_bps"] = integer(7500);
+                params["second_loss_size_after"] = integer(2);
+                params["second_loss_size_bps"] = integer(4000);
+            }
+        }
         match variant {
+            "size_after_stop" | "size_win_restore" => {
+                params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                params["stop_loss_bps"] = integer(5);
+                if variant == "size_after_stop" {
+                    params[key] = json!({"decimal":"0.003"});
+                    params["stop_size_bps"] = integer(5000);
+                } else {
+                    params[key] = json!({"equity_bps":"2000"});
+                    params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                    params["take_profit_bps"] = integer(25);
+                    params["staged_size_restore"] = integer(1);
+                }
+            }
+            "size_loss_ladder" => {
+                params["max_holding_bars"] = integer(1);
+                params["sell_offset_bps"] = integer(-20);
+            }
+            "size_reentry_risk" => {
+                params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                params[key] = json!({"risk_bps":"1"});
+                params["max_position_bps"] = integer(2000);
+                params["stop_loss_bps"] = integer(5);
+                params["stop_size_bps"] = integer(5000);
+                params["recovery_r_milli"] = integer(500);
+                params["recovery_confirm_bars"] = integer(2);
+                params["max_consecutive_losses"] = integer(2);
+                params["loss_cooldown_bars"] = integer(6);
+                params["second_loss_size_bps"] = integer(2000);
+            }
             "reentry_cooldown" => {
                 params["stop_loss_bps"] = integer(6);
                 params["take_profit_bps"] = integer(9);

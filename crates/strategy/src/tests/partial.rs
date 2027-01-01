@@ -473,7 +473,10 @@ fn partial_exit_rounds_down_by_lot_and_keeps_remainder() {
 }
 
 fn limit_rules() -> OnlyStaticLimitRules {
-    // 受控规则，最小 2 手，名义额至少为 5。
+    limit_rules_with_notional(Some("5"))
+}
+fn limit_rules_with_notional(minimum: Option<&str>) -> OnlyStaticLimitRules {
+    // 受控规则，最小 2 手，名义额下限按用例指定。
     use onlyalpha_domain::market_rules::OnlyStaticLimitRulesInput;
     let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
     OnlyStaticLimitRules::new(OnlyStaticLimitRulesInput {
@@ -489,12 +492,124 @@ fn limit_rules() -> OnlyStaticLimitRules {
         maximum_price: None,
         minimum_quantity: Some(q("0.02")),
         maximum_quantity: None,
-        minimum_notional: Some(q("5")),
+        minimum_notional: minimum.map(q),
         maximum_notional: None,
         multiplier: q("1"),
     })
     .unwrap()
 }
+#[test]
+fn opening_size_source_is_explicit_even_when_original_quantities_match() {
+    with_pending_partial(|ctx, _| {
+        let grid = limit_rules();
+        let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+        let close = q("100");
+        let mut params = ctx.params.clone();
+        for key in ["target_quantity", "quantity"] {
+            params.insert(key.into(), StrategyParameter::Notional(q("19.8")));
+        }
+        let active = InstrumentContext {
+            params: &params,
+            position: None,
+            open_orders: &[],
+            limit_basis: Some(LimitBasis {
+                close: &close,
+                tick: grid.price_tick(),
+                rules: Some(&grid),
+            }),
+            ..ctx
+        };
+        let reduce = |d: InstrumentDecision| {
+            active
+                .reduce_opening(&d, 5100, Management::parse(&params).unwrap(), None)
+                .unwrap()
+        };
+        let planned = LongAction::Open
+            .spot_decision(&active, ["open"; 3])
+            .unwrap();
+        let explicit = InstrumentDecision::target_quantity(q("0.19"), "open").unwrap();
+        assert_eq!(planned.quantity(), explicit.quantity());
+        assert_eq!(reduce(explicit).quantity(), Some(&q("0.09")));
+        assert_eq!(reduce(planned).quantity(), Some(&q("0.10")));
+        let planned = LongAction::Open
+            .contract_decision(&active, ["open"; 3])
+            .unwrap();
+        let explicit =
+            InstrumentDecision::contract_order(planned.order_intent().unwrap().clone()).unwrap();
+        assert_eq!(
+            reduce(explicit).order_intent().unwrap().contract_quantity(),
+            Some(&q("0.09"))
+        );
+        assert_eq!(
+            reduce(planned).order_intent().unwrap().contract_quantity(),
+            Some(&q("0.10"))
+        );
+    });
+}
+
+#[test]
+fn reduced_size_scales_before_rounding_and_respects_both_minimums() {
+    let rules = limit_rules();
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let policy = Management {
+        stop_loss_bps: Some(1000),
+        ..Default::default()
+    };
+    let adjust = |size: StrategyParameter, price: &str, bps, policy| {
+        size.adjusted_size(bps, &q("100"), &q(price), &rules, policy, None)
+            .unwrap()
+    };
+    use StrategyParameter::*;
+    for grid in [&rules, &limit_rules_with_notional(None)] {
+        for price in ["0", "-100"] {
+            assert!(
+                Decimal(q("1"))
+                    .adjusted_size(5000, &q("100"), &q(price), grid, policy, None)
+                    .is_err()
+            );
+        }
+    }
+    // 19.8 × 51% / 100 = 0.10098，向下取整到 0.10。先将原计划取整到 0.19 会少一手。
+    for size in [Notional(q("19.8")), EquityBps(1980), RiskBps(198)] {
+        let plan = adjust(size, "100", 5100, policy);
+        assert_eq!(plan.quantity, q("0.10"));
+        assert_eq!(plan.hold_reason(), None);
+    }
+    let capped = adjust(
+        RiskBps(198),
+        "100",
+        5100,
+        Management {
+            max_position_bps: Some(600),
+            ..policy
+        },
+    );
+    assert_eq!(capped.quantity, q("0.06"));
+    assert_eq!(capped.budget.unwrap(), q("1.0098"));
+    // 缩量后新增的小数位超出目标精度也不得生成意图。
+    let oversized = adjust(
+        Decimal(q("999999999999999999999999999")),
+        "100",
+        5100,
+        policy,
+    );
+    assert_eq!(oversized.hold_reason(), Some("size-out-of-range"));
+    for (price, bps, reason) in [
+        ("100", 5000, None),
+        ("99", 5000, Some("MINIMUM_NOTIONAL")),
+        ("600", 1000, Some("MINIMUM_QUANTITY")),
+        ("600", 1, Some("BELOW_STEP")),
+    ] {
+        let plan = adjust(Decimal(q("0.1")), price, bps, policy);
+        assert_eq!(plan.minimum_reason, reason);
+        assert_eq!(
+            plan.hold_reason(),
+            reason.map(|_| "size-reduced-below-minimum")
+        );
+        assert!(plan.budget.is_none());
+    }
+}
+
 #[test]
 fn both_sides_of_a_split_must_be_tradable() {
     let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();

@@ -767,6 +767,12 @@
               "null"
             ]
           },
+          "size_control_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "sizing_ns": {
             "type": [
               "string",
@@ -808,6 +814,7 @@
           "risk_progress_ns",
           "signal",
           "signal_ns",
+          "size_control_ns",
           "sizing_ns",
           "terminal_ns",
           "time_exit_ns",
@@ -4440,6 +4447,16 @@
               }
             ]
           },
+          "size_control": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/SizeControl"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stop_loss": {
             "type": [
               "string",
@@ -4495,6 +4512,7 @@
           "reentry",
           "risk_budget",
           "risk_progress",
+          "size_control",
           "stop_loss",
           "take_profit",
           "target_notional",
@@ -6307,6 +6325,9 @@
           "PARTIAL_TIMEOUT",
           "REENTRY_BLOCKED",
           "REENTRY_RELEASED",
+          "SIZE_REDUCED",
+          "SIZE_RESTORED",
+          "SIZE_BELOW_MINIMUM",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",
@@ -6453,6 +6474,113 @@
           "order_count",
           "trigger_count",
           "unfilled_reasons"
+        ],
+        "type": "object"
+      },
+      "SizeControl": {
+        "additionalProperties": false,
+        "properties": {
+          "adjusted_budget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "adjusted_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "below_minimum": {
+            "type": "boolean"
+          },
+          "consecutive_losses": {
+            "type": "string"
+          },
+          "effective_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "exit_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "exit_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "loss_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "loss_stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "minimum_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_budget": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reduced": {
+            "type": "boolean"
+          },
+          "restored": {
+            "type": "boolean"
+          },
+          "restored_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "adjusted_budget",
+          "adjusted_quantity",
+          "below_minimum",
+          "consecutive_losses",
+          "effective_bps",
+          "exit_bps",
+          "exit_reason",
+          "loss_bps",
+          "loss_stage",
+          "minimum_reason",
+          "original_budget",
+          "original_quantity",
+          "reduced",
+          "restored",
+          "restored_ns",
+          "source"
         ],
         "type": "object"
       },

@@ -1267,6 +1267,48 @@ mod tests {
     }
 
     #[test]
+    fn reduced_fixed_spot_position_can_be_blocked_at_a_lower_sell_limit() {
+        use crate::worker::minute::{calculation, pages};
+        // 受控限价和时钟。首轮清仓后下轮从 0.003 缩到 0.00010，
+        // 按买价名义额 5.99 可建仓，按卖价仅 4.90，须保留原持仓并记录拒绝。
+        let (mut request, dataset) = mean_window(132, "59900", "49000");
+        request["definition"]["params"]["signal_size_bps"] = json!({"integer":350});
+        request["model"] = calculation::run_model(
+            MINUTE_SPOT_PROFILE,
+            &dataset["source_rules"],
+            &request["definition"],
+            Some(&json!("2500.25")),
+            request["start_ns"].as_i64().unwrap(),
+            request["end_ns"].as_i64().unwrap(),
+        )
+        .unwrap();
+        let result = calculation::compute_in_segments(&request, 20).unwrap();
+        calculation::validate_result(&request, &result).unwrap();
+        let rows = pages::rows(
+            result["causal_evidence"]["observations"]
+                .as_array()
+                .unwrap(),
+            132,
+            None,
+        )
+        .unwrap()
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .unwrap();
+        assert!(rows.iter().any(|r| {
+            r["decision"]["blocked"] == "SPOT_LIMIT_RULES"
+                && r["decision"]["target_quantity"] == "0"
+                && r["intent"].is_null()
+                && r["account"]["positions"][0]["quantity"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<onlyalpha_domain::numeric::OnlyDecimal>()
+                    .unwrap()
+                    == "0.0001".parse().unwrap()
+        }));
+        assert_eq!(result["economic_result"]["execution"]["trade_count"], 3);
+    }
+
+    #[test]
     fn dynamic_spot_mean_holds_pending_size_and_replays_non_fills() {
         use crate::worker::minute::{calculation, pages};
         let (original, dataset) = mean_window(132, "60000", "59000");
