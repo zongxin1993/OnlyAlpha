@@ -87,6 +87,8 @@ pub(crate) struct Trace {
     reentry: Vec<Point>,
     size_control: Vec<Point>,
     drawdown_control: Vec<Point>,
+    drawdown_pause: Vec<Point>,
+    drawdown_probe: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -96,7 +98,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(14)
+            .checked_mul(16)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -128,6 +130,8 @@ impl Trace {
             reentry: Vec::with_capacity(bars),
             size_control: Vec::with_capacity(bars),
             drawdown_control: Vec::with_capacity(bars),
+            drawdown_pause: Vec::with_capacity(bars),
+            drawdown_probe: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -150,6 +154,35 @@ impl Trace {
         let state = &row["management"];
         let size = &state["size_control"];
         let drawdown = &state["drawdown_control"];
+        let pause = &drawdown["pause"];
+        if !pause.is_null() {
+            if pause["phase"] == "PAUSED" || pause["resumed_ns"] == row["timestamp_ns"] {
+                self.drawdown_pause.push(point(
+                    at,
+                    &json!([
+                        pause["phase"],
+                        pause["paused_ns"],
+                        pause["remaining_bars"],
+                        pause["repaused_ns"]
+                    ]),
+                ));
+            }
+            if !pause["probe_size_bps"].is_null() || pause["probe_closed_ns"] == row["timestamp_ns"]
+            {
+                self.drawdown_probe.push(point(
+                    at,
+                    &json!([
+                        pause["phase"],
+                        pause["probe_size_bps"],
+                        pause["probe_binding"],
+                        pause["probe_count"],
+                        pause["probe_opened_ns"],
+                        pause["probe_closed_ns"],
+                        pause["probe_pnl"]
+                    ]),
+                ));
+            }
+        }
         // 高点和权益由曲线比较。只对实际生效的回撤档位、确认进度及恢复事件报首差。
         if drawdown["stage"].as_u64().is_some_and(|v| v > 0) || drawdown["restored"] == true {
             self.drawdown_control.push(point(
@@ -452,6 +485,8 @@ impl Trace {
             "reentry_ns":first(&self.reentry,&other.reentry),
             "size_control_ns":first(&self.size_control,&other.size_control),
             "drawdown_control_ns":first(&self.drawdown_control,&other.drawdown_control),
+            "drawdown_pause_ns":first(&self.drawdown_pause,&other.drawdown_pause),
+            "drawdown_probe_ns":first(&self.drawdown_probe,&other.drawdown_probe),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -533,6 +568,43 @@ fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
     assert!(difference["partial_exit_ns"].is_null());
     assert_eq!(difference["signal_ns"], "9");
     assert_eq!(difference["time_exit_ns"], "9");
+}
+
+#[cfg(test)]
+#[test]
+fn drawdown_pause_and_probe_compare_only_observed_transitions() {
+    let trace = |phase: &str, remaining: &str, size: Option<i64>, binding: bool| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"9","reason":"cooldown","management":{
+                "drawdown_control":{"stage":2,"pause":{"phase":phase,
+                    "remaining_bars":remaining,"probe_size_bps":size,"probe_binding":binding}}
+            }}),
+            true,
+        )
+        .unwrap();
+        t
+    };
+    let d = trace("PAUSED", "2", None, false)
+        .compare(&trace("PAUSED", "1", None, false))
+        .unwrap();
+    assert_eq!(d["drawdown_pause_ns"], "9");
+    assert!(d["drawdown_probe_ns"].is_null());
+    let tied = trace("PROBE", "0", Some(2500), true);
+    let covered = trace("PROBE", "0", Some(2500), false);
+    assert_eq!(tied.compare(&covered).unwrap()["drawdown_probe_ns"], "9");
+    let d = tied
+        .compare(&trace("PROBE", "0", Some(2000), true))
+        .unwrap();
+    assert_eq!(d["drawdown_probe_ns"], "9");
+    for key in [
+        "drawdown_pause_ns",
+        "drawdown_control_ns",
+        "sizing_ns",
+        "order_ns",
+    ] {
+        assert!(d[key].is_null());
+    }
 }
 
 #[cfg(test)]

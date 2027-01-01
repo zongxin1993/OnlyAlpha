@@ -57,9 +57,9 @@ fn exit_sizes_persist_until_an_actual_new_position_and_never_multiply() {
     ] {
         let mut c = ReentryClock::default();
         let mut entries = crate::entry::EntryClock::default();
-        entries.advance(rules, 0, &q("100"), false).unwrap();
+        entries.advance(rules, 0, &q("100"), false, false).unwrap();
         tick(&mut c, rules, 0, "100", true, None).unwrap();
-        entries.advance(rules, 1, &q("100"), true).unwrap();
+        entries.advance(rules, 1, &q("100"), true, false).unwrap();
         for i in 1..=4 {
             tick(
                 &mut c,
@@ -70,7 +70,9 @@ fn exit_sizes_persist_until_an_actual_new_position_and_never_multiply() {
                 (i == 1).then_some((reason, "99")),
             )
             .unwrap();
-            let status = entries.advance(rules, i + 1, &q("99"), false).unwrap();
+            let status = entries
+                .advance(rules, i + 1, &q("99"), false, false)
+                .unwrap();
             assert!(c.state().is_none(), "缩量本身没有冷却或解除事件");
             let control = status.size_control(rules, &c);
             assert_eq!(control.exit_bps, Some(bps));
@@ -108,7 +110,7 @@ fn exit_loss_and_drawdown_sizes_use_the_strictest_active_limit() {
         ] {
             tick(&mut c, rules, n, "97", held, sale).unwrap();
             let s = entries
-                .advance(rules, (1438 + n) * 60_000_000_000, &q(eq), held)
+                .advance(rules, (1438 + n) * 60_000_000_000, &q(eq), held, false)
                 .unwrap();
             let control = s.size_control(rules, &c);
             if n >= 2 {
@@ -142,7 +144,7 @@ fn loss_sizes_persist_across_midnight_and_only_profit_restores_them() {
         let mut observe = |cash: &str, held| {
             at += 1;
             let status = clock
-                .advance(rules, at * 60_000_000_000, &q(cash), held)
+                .advance(rules, at * 60_000_000_000, &q(cash), held, false)
                 .unwrap();
             (
                 status.consecutive_losses,

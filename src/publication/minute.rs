@@ -995,6 +995,7 @@ fn check_drawdown_control(
     let ladder = params.get("second_drawdown_trigger_bps").is_some();
     let restore = params.get("drawdown_restore_confirm_bars").is_some();
     let risk = params.get("loss_size_bps").is_some();
+    let guarded = params.get("drawdown_pause_bps").is_some();
     let step = q(if perpetual { "0.001" } else { "0.00001" });
     // 账户曲线按事件更新，策略只看到逐分钟收盘。独立从账户原件和收盘 NAV 核算两条高水位。
     let mut events: Box<dyn Iterator<Item = Value> + '_> = if perpetual {
@@ -1125,9 +1126,12 @@ fn check_drawdown_control(
                 10000
             };
             let exit = if risk && stopped { 5000 } else { 10000 };
-            let bps = dd.min(loss).min(exit);
+            let probe = d["pause"]["probe_size_bps"].as_i64().unwrap_or(10000);
+            let bps = dd.min(loss).min(exit).min(probe);
             assert_eq!(size["effective_bps"], bps, "bar {i}");
-            if dd < loss.min(exit) {
+            if probe < dd.min(loss).min(exit) {
+                assert_eq!(size["source"], "PROBE");
+            } else if dd < loss.min(exit) {
                 assert_eq!(size["source"], "DRAWDOWN");
             }
             if row["action"] == "BUY" {
@@ -1152,7 +1156,12 @@ fn check_drawdown_control(
                     let basis = if risk { &price * q("0.0005") } else { price };
                     assert!(&qty * &basis <= adjusted && (&qty + &step) * basis > adjusted);
                 } else {
-                    assert_eq!(qty, q("0.01") * ratio);
+                    let adjusted = q("0.01") * ratio;
+                    if guarded {
+                        assert!(qty <= adjusted && &qty + &step > adjusted);
+                    } else {
+                        assert_eq!(qty, adjusted);
+                    }
                 }
                 if bps < 10000 {
                     assert!(qty < n(&size["original_quantity"]));
@@ -1167,6 +1176,10 @@ fn check_drawdown_control(
     assert_eq!(index, 4320);
     assert!(smaller > 0 && equity_before.is_none());
     assert_eq!(deepest, if ladder { 2 } else { 1 });
+    if guarded {
+        check_pause_cycles(rows, members, stats, ladder, risk, restore);
+        return;
+    }
     if perpetual && !ladder && !risk {
         assert!(intrabar_high, "固定量和权益模板应覆盖分钟内短暂的账户新高");
     }
@@ -1191,6 +1204,154 @@ fn check_drawdown_control(
         assert_eq!(
             page["items"][0]["timestamp_ns"].as_str(),
             expected.and_then(|r| r["timestamp_ns"].as_str())
+        );
+    }
+}
+
+#[cfg(test)]
+fn check_pause_cycles(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    ladder: bool,
+    risk: bool,
+    restore: bool,
+) {
+    // 按四份独立的演示计划、收盘 NAV 和实际成交时间核算。用释放柱下标验证倒计时。
+    let (trigger, wait, resume, cap, limit, retry) = if ladder {
+        (3, 6, 1, 3000, 2, 6)
+    } else if risk {
+        (2, 4, 1, 3500, 2, 12)
+    } else if restore {
+        (3, 4, 2, 5000, 3, 8)
+    } else {
+        (2, 12, 1, 2500, 1, 12)
+    };
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let mut peak = BigDecimal::from(0);
+    let mut release = 0_usize;
+    let mut phase = "";
+    let mut count = 0;
+    let mut first = [None; 4];
+    let mut initial = None;
+    let mut paused = None;
+    let mut opened = None;
+    let mut closed = None;
+    let mut net = None;
+    let mut repeated = None;
+    let mut resumed = None;
+    let time = |i: usize| rows[i]["timestamp_ns"].as_str().unwrap();
+    for (i, row) in rows.iter().enumerate() {
+        let m = &row["management"];
+        let p = &m["drawdown_control"]["pause"];
+        let nav = n(&m["equity"]);
+        peak = peak.max(nav.clone());
+        let drop = (&peak - &nav) * BigDecimal::from(10000);
+        let recovered = drop <= &peak * BigDecimal::from(resume);
+        let held = m["position_quantity"] != "0";
+        if phase.is_empty() || phase == "RESUMED" {
+            if drop >= &peak * BigDecimal::from(trigger) {
+                release = i + wait;
+                paused = Some(i);
+                phase = "PAUSED";
+                count = 0;
+                (opened, closed, net, repeated, resumed) = (None, None, None, None, None);
+                first[0].get_or_insert(i);
+            }
+        } else if phase == "PAUSED" {
+            if i >= release && recovered {
+                phase = "RESUMED";
+            } else if i >= release && !held {
+                phase = "PROBE";
+                count = 0;
+            }
+        } else if rows[i - 1]["action"] == "BUY" {
+            assert!(held && count < limit);
+            first[1].get_or_insert(i);
+            opened = Some(i);
+            count += 1;
+            initial = Some(n(&rows[i - 1]["management"]["equity"]));
+        } else if rows[i - 1]["action"] == "SELL" {
+            assert!(!held);
+            assert_eq!(rows[i - 1]["trades"][0]["applied_ns"], time(i));
+            let pnl = &nav - initial.take().unwrap();
+            closed = Some(i);
+            if pnl > 0 && recovered {
+                phase = "RESUMED";
+            } else if pnl < 0 || count == limit {
+                phase = "PAUSED";
+                release = i + retry;
+                paused = Some(i);
+                repeated = Some(i);
+                first[2].get_or_insert(i);
+            } else if pnl > 0 {
+                phase = "RECOVERING";
+            }
+            net = Some(pnl);
+        }
+        let Some(start) = paused else {
+            assert!(p.is_null());
+            continue;
+        };
+        if phase == "RESUMED" {
+            resumed.get_or_insert(i);
+            first[3].get_or_insert(i);
+        }
+        let probing = matches!(phase, "PROBE" | "RECOVERING");
+        let blocked = phase == "PAUSED";
+        if blocked {
+            assert_ne!(row["action"], "BUY");
+        }
+        assert_eq!(
+            m["entry_control"]["active_rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r == "drawdown-pause"),
+            blocked
+        );
+        assert_eq!(p["phase"], phase, "bar {i}");
+        assert_eq!(p["paused_ns"], time(start));
+        assert_eq!(
+            n(&p["pause_equity"]),
+            n(&rows[start]["management"]["equity"])
+        );
+        assert_eq!(p["remaining_bars"], release.saturating_sub(i).to_string());
+        assert_eq!(p["probe_count"], count.to_string());
+        assert_eq!(p["probe_size_bps"].as_i64(), probing.then_some(cap));
+        assert_eq!(
+            p["probe_binding"],
+            probing && m["size_control"]["effective_bps"] == cap
+        );
+        assert_eq!(p["probe_opened_ns"].as_str(), opened.map(time));
+        assert_eq!(p["probe_closed_ns"].as_str(), closed.map(time));
+        assert_eq!(p["repaused_ns"].as_str(), repeated.map(time));
+        assert_eq!(p["resumed_ns"].as_str(), resumed.map(time));
+        assert_eq!(p["probe_pnl"].as_str().map(|_| n(&p["probe_pnl"])), net);
+    }
+    assert!(
+        first[0].is_some() && first[1].is_some(),
+        "pause/probe {first:?}"
+    );
+    if risk {
+        assert!(first[2].is_some(), "repause {first:?}");
+    }
+    if restore {
+        assert!(first[3].is_some(), "resume {first:?}");
+    }
+    for (filter, expected) in [
+        "DRAWDOWN_PAUSED",
+        "DRAWDOWN_PROBE",
+        "DRAWDOWN_REPAUSED",
+        "DRAWDOWN_RESUMED",
+    ]
+    .into_iter()
+    .zip(first)
+    {
+        let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(
+            page["items"][0]["timestamp_ns"].as_str(),
+            expected.map(time)
         );
     }
 }

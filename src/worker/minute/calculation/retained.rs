@@ -668,6 +668,7 @@ fn check_observations(
                 at,
                 &decimal(&snapshot["snapshot"], "equity")?,
                 book.long.is_some(),
+                book.pending.is_some_and(|p| p["request"]["side"] == "BUY"),
             ))?;
             (
                 status.block(),

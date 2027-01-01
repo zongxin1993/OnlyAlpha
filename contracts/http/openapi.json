@@ -693,6 +693,18 @@
               "null"
             ]
           },
+          "drawdown_pause_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "drawdown_probe_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "entry_control_ns": {
             "type": [
               "string",
@@ -809,6 +821,8 @@
           "condition_ns",
           "cycle",
           "drawdown_control_ns",
+          "drawdown_pause_ns",
+          "drawdown_probe_ns",
           "entry_control_ns",
           "fee_ns",
           "nav_ns",
@@ -2759,6 +2773,16 @@
           "new_high": {
             "type": "boolean"
           },
+          "pause": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DrawdownPause"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reduced": {
             "type": "boolean"
           },
@@ -2809,6 +2833,7 @@
           "high_ns",
           "high_water_mark",
           "new_high",
+          "pause",
           "reduced",
           "reduced_ns",
           "required_bars",
@@ -2818,6 +2843,81 @@
           "size_bps",
           "stage",
           "underwater_bars"
+        ],
+        "type": "object"
+      },
+      "DrawdownPause": {
+        "additionalProperties": false,
+        "properties": {
+          "pause_equity": {
+            "type": "string"
+          },
+          "paused_ns": {
+            "type": "string"
+          },
+          "phase": {
+            "type": "string"
+          },
+          "probe_binding": {
+            "type": "boolean"
+          },
+          "probe_closed_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probe_count": {
+            "type": "string"
+          },
+          "probe_opened_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probe_pnl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "probe_size_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "remaining_bars": {
+            "type": "string"
+          },
+          "repaused_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "resumed_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pause_equity",
+          "paused_ns",
+          "phase",
+          "probe_binding",
+          "probe_closed_ns",
+          "probe_count",
+          "probe_opened_ns",
+          "probe_pnl",
+          "probe_size_bps",
+          "remaining_bars",
+          "repaused_ns",
+          "resumed_ns"
         ],
         "type": "object"
       },
@@ -6430,6 +6530,10 @@
           "DRAWDOWN_RESTORED",
           "DRAWDOWN_ACTIVE",
           "EQUITY_NEW_HIGH",
+          "DRAWDOWN_PAUSED",
+          "DRAWDOWN_PROBE",
+          "DRAWDOWN_REPAUSED",
+          "DRAWDOWN_RESUMED",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",

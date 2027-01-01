@@ -22,7 +22,7 @@ impl InstrumentStrategy for ConditionalSpotStrategy {
         // 例如 stop_loss_bps=200、profit_lock_trigger_r_milli=2000、profit_lock_r_milli=500，达到 2R 后锁定 0.5R。
         // 配置初始止损后，progress_check_bars=10、progress_min_r_milli=500 表示第 10 根仍未达到 0.5R 时退出。
         // 配有初始止损时，stop_cooldown_bars=10、recovery_r_milli=500 表示止损清仓后等待 10 根且收盘恢复 0.5R。
-        // stop_size_bps=5000 时，宿主将止损后的下一轮开仓规模降至 50%，再与连亏和权益回撤限制取最小比例。
+        // stop_size_bps=5000 时，宿主将止损后的下一轮开仓规模降至 50%，再与连亏、权益回撤和试探上限取最小比例。
         conditions::action(ctx)?
             .spot_decision(ctx, ["condition-open", "condition-close", "condition-hold"])
     }

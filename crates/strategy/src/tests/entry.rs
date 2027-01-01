@@ -1,5 +1,52 @@
 use super::*;
 
+fn pause_rules() -> Management {
+    Management::parse(
+        &[
+            ("drawdown_trigger_bps", 300),
+            ("drawdown_size_bps", 5000),
+            ("drawdown_pause_bps", 600),
+            ("drawdown_resume_bps", 200),
+            ("drawdown_pause_bars", 1),
+            ("drawdown_probe_size_bps", 2500),
+        ]
+        .map(|(key, n)| {
+            (
+                key.to_owned(),
+                crate::callback::StrategyParameter::Integer(n),
+            )
+        })
+        .into(),
+    )
+    .unwrap()
+}
+
+#[test]
+fn paused_order_must_end_before_probe_and_late_fills_never_consume_a_probe() {
+    let mut clock = EntryClock::default();
+    let rules = pause_rules();
+    // 模拟时钟。原买单先未知，随后迟到成交，完全清仓后才开始真正的试探。
+    for (at, nav, held, pending, blocked, entries) in [
+        (0, "100", false, false, false, 0),
+        (1, "94", false, true, true, 0),
+        (2, "94", false, true, true, 0),
+        (3, "99", true, true, true, 0),
+        (4, "93", true, false, true, 0),
+        (5, "93", false, false, false, 0),
+        (6, "93", false, true, false, 0),
+        (7, "93", true, true, false, 1),
+        (8, "93", true, false, false, 1),
+    ] {
+        let s = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), held, pending)
+            .unwrap();
+        let p = s.drawdown.as_ref().unwrap().pause.as_ref();
+        assert_eq!(s.block().is_some(), blocked, "minute {at}");
+        assert_eq!(p.map_or(0, |p| p.entries), entries);
+        assert!(p.is_none_or(|v| v.probe_closed_ns.is_none()));
+    }
+}
+
 #[test]
 fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
     use crate::{
@@ -73,6 +120,7 @@ fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
             remaining_quantity: Some("1".parse().unwrap()),
         };
         let at = OnlyTimestamp::from_unix_nanos(MINUTE.into());
+        let mut cover;
         let mut ctx = InstrumentContext {
             time: DecisionTime {
                 as_of: &at,
@@ -100,6 +148,31 @@ fn contract_entry_guard_uses_effect_not_side_for_new_and_pending_orders() {
             assert_eq!(actual, decision);
         } else {
             assert_eq!(actual.reason(), "outside-entry-window");
+        }
+        // 显式启用净多试探时拒绝反向增险，已有空头的平仓仍可执行。
+        let mut guarded = OrderClock::new(ExitMode::ContractOrder);
+        let restricted = guarded
+            .apply(pause_rules(), &ctx, decision.clone())
+            .unwrap();
+        if reduces {
+            assert_eq!(restricted, decision);
+        } else {
+            assert_eq!(restricted.reason(), "risk-no-increase");
+            let original = OrderClock::new(ExitMode::ContractOrder)
+                .apply(Management::default(), &ctx, decision.clone())
+                .unwrap();
+            assert_eq!(original, decision);
+            // 平空单还在途时提交新的开空意图，也不能从挂单分支直接放行。
+            cover = order.clone();
+            cover.side = Buy;
+            cover.reduces_exposure = true;
+            ctx.open_orders = std::slice::from_ref(&cover);
+            ctx.position = Some(&short);
+            let concurrent = OrderClock::new(ExitMode::ContractOrder)
+                .apply(pause_rules(), &ctx, decision.clone())
+                .unwrap();
+            assert_eq!(concurrent.reason(), "risk-no-increase");
+            ctx.position = None;
         }
         ctx.open_orders = std::slice::from_ref(&order);
         let hold = InstrumentDecision::hold("wait").unwrap();
@@ -134,7 +207,9 @@ fn windows_include_the_start_exclude_the_end_and_combine_with_daily_caps() {
         (1380, false, vec!["daily-entry-limit"]),
         (1440, false, vec![]),
     ] {
-        let status = clock.advance(rules, at * MINUTE, &equity, held).unwrap();
+        let status = clock
+            .advance(rules, at * MINUTE, &equity, held, false)
+            .unwrap();
         assert_eq!(status.active, expected);
         assert_eq!(
             status.paused_since_ns,
@@ -143,6 +218,139 @@ fn windows_include_the_start_exclude_the_end_and_combine_with_daily_caps() {
         assert_eq!(status.resumed, at == 1440);
         if at == 1380 {
             assert_eq!(status.ended, ["outside-entry-window"]);
+        }
+    }
+}
+
+#[test]
+fn pause_requires_a_deeper_limit_and_a_bounded_probe() {
+    let valid = [
+        ("drawdown_trigger_bps", 300),
+        ("drawdown_size_bps", 5000),
+        ("drawdown_pause_bps", 600),
+        ("drawdown_resume_bps", 200),
+        ("drawdown_pause_bars", 2),
+        ("drawdown_probe_size_bps", 2500),
+    ];
+    let parse = |params: &[(&str, i64)]| {
+        Management::parse(
+            &params
+                .iter()
+                .map(|(k, v)| {
+                    (
+                        k.to_string(),
+                        crate::callback::StrategyParameter::Integer(*v),
+                    )
+                })
+                .collect(),
+        )
+    };
+    let p = parse(&valid).unwrap().drawdown.unwrap().pause.unwrap();
+    assert_eq!((p.repause_bars, p.max_entries), (2, 1));
+    for i in 0..valid.len() {
+        let mut v = valid.to_vec();
+        v.remove(i);
+        assert!(parse(&v).is_err());
+    }
+    for invalid in [
+        ("drawdown_pause_bps", 300),
+        ("drawdown_pause_bps", 10001),
+        ("drawdown_resume_bps", 600),
+        ("drawdown_resume_bps", -1),
+        ("drawdown_pause_bars", 0),
+        ("drawdown_probe_size_bps", 0),
+        ("drawdown_probe_size_bps", 10000),
+        ("drawdown_probe_max_entries", 0),
+        ("drawdown_repause_bars", -1),
+    ] {
+        let mut v = valid.to_vec();
+        v.push(invalid);
+        assert!(parse(&v).is_err(), "{invalid:?}");
+    }
+    let mut v = valid.to_vec();
+    v.extend([
+        ("second_drawdown_trigger_bps", 600),
+        ("second_drawdown_size_bps", 4000),
+    ]);
+    assert!(parse(&v).is_err());
+}
+
+#[test]
+fn cross_day_pause_counts_only_filled_probes_and_settles_on_flat_equity() {
+    use PausePhase::*;
+    let rules = Management::parse(
+        &[
+            ("drawdown_trigger_bps", 300),
+            ("drawdown_size_bps", 5000),
+            ("drawdown_pause_bps", 600),
+            ("drawdown_resume_bps", 200),
+            ("drawdown_pause_bars", 2),
+            ("drawdown_probe_size_bps", 2500),
+            ("drawdown_probe_max_entries", 2),
+            ("drawdown_repause_bars", 3),
+            ("max_daily_drawdown_bps", 500),
+        ]
+        .map(|(k, v)| (k.to_owned(), crate::callback::StrategyParameter::Integer(v)))
+        .into(),
+    )
+    .unwrap();
+    let mut clock = EntryClock::default();
+    // 模拟分钟时钟。跨日不解除暂停，浮盈越过恢复线后仍须实际清仓。
+    for (minute, nav, held, phase, remaining, entries, pnl) in [
+        (1438, "100", false, None, 0, 0, None),
+        (1439, "94", true, Some(Paused), 2, 0, None),
+        (1440, "93", true, Some(Paused), 1, 0, None),
+        (1441, "92", true, Some(Paused), 0, 0, None),
+        (1442, "93", false, Some(Probe), 0, 0, None),
+        (1443, "93", false, Some(Probe), 0, 0, None),
+        (1444, "94", true, Some(Probe), 0, 1, None),
+        (1445, "101", true, Some(Probe), 0, 1, None),
+        (1446, "92.99", false, Some(Paused), 3, 1, Some("-0.01")),
+        (1447, "92.99", false, Some(Paused), 2, 1, None),
+        (1448, "92.99", false, Some(Paused), 1, 1, None),
+        (1449, "92.99", false, Some(Probe), 0, 0, None),
+        (1450, "93", true, Some(Probe), 0, 1, None),
+        (1451, "92.99", false, Some(Probe), 0, 1, Some("0")),
+        (1452, "93", true, Some(Probe), 0, 2, None),
+        (1453, "92.99", false, Some(Paused), 3, 2, Some("0")),
+        (1454, "92.99", false, Some(Paused), 2, 2, None),
+        (1455, "92.99", false, Some(Paused), 1, 2, None),
+        (1456, "92.99", false, Some(Probe), 0, 0, None),
+        (1457, "93", true, Some(Probe), 0, 1, None),
+        (1458, "96", false, Some(Recovering), 0, 1, Some("3.01")),
+        (1459, "97", true, Some(Recovering), 0, 2, None),
+        (1460, "98.98", false, Some(Resumed), 0, 2, Some("2.98")),
+        (1461, "94", true, Some(Paused), 2, 0, None),
+        (1462, "101", true, Some(Paused), 1, 0, None),
+        (1463, "101", true, Some(Resumed), 0, 0, None),
+    ] {
+        let status = clock
+            .advance(rules, minute * MINUTE, &nav.parse().unwrap(), held, false)
+            .unwrap();
+        let pause = status.drawdown.as_ref().unwrap().pause.as_ref();
+        assert_eq!(pause.map(|s| s.phase), phase, "minute {minute}");
+        assert_eq!(
+            status.active.contains(&"drawdown-pause"),
+            phase == Some(Paused)
+        );
+        assert_eq!(
+            status.size_control(rules, &Default::default()).probe_bps,
+            phase.filter(|s| s.probing()).map(|_| 2500)
+        );
+        if let Some(s) = pause {
+            assert_eq!((s.remaining, s.entries), (remaining, entries));
+            assert_eq!(s.probe_closed_ns == Some(minute * MINUTE), pnl.is_some());
+            if let Some(net) = pnl {
+                assert_eq!(
+                    s.probe_pnl.as_ref().unwrap(),
+                    &net.parse::<OnlyDecimal>().unwrap()
+                );
+            }
+            if minute == 1439 {
+                assert_eq!(status.active, ["daily-drawdown-limit", "drawdown-pause"]);
+            } else if minute == 1440 {
+                assert_eq!(status.block(), Some("drawdown-pause"));
+            }
         }
     }
 }
@@ -184,7 +392,7 @@ fn drawdown_tiers_follow_visible_equity_across_midnight_and_confirm_recovery() {
         (1452, "101", 0, 0, 0, true, false),
     ] {
         let status = clock
-            .advance(rules, at * MINUTE, &nav.parse().unwrap(), at > 1436)
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), at > 1436, false)
             .unwrap();
         let d = status.drawdown.as_ref().unwrap();
         assert_eq!(
@@ -259,7 +467,7 @@ fn drawdown_parameters_and_default_recovery_are_bound_to_their_tier() {
     let mut clock = EntryClock::default();
     assert!(
         clock
-            .advance(rules, 0, &"0".parse().unwrap(), false)
+            .advance(rules, 0, &"0".parse().unwrap(), false, false)
             .is_err()
     );
     for (at, nav, stage) in [
@@ -270,7 +478,7 @@ fn drawdown_parameters_and_default_recovery_are_bound_to_their_tier() {
         (4, "100", 0),
     ] {
         let s = clock
-            .advance(rules, at * MINUTE, &nav.parse().unwrap(), false)
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), false, false)
             .unwrap();
         assert_eq!(s.drawdown.as_ref().unwrap().stage, stage);
     }
@@ -280,6 +488,7 @@ fn drawdown_parameters_and_default_recovery_are_bound_to_their_tier() {
                 Management::default(),
                 5 * MINUTE,
                 &"50".parse().unwrap(),
+                false,
                 false
             )
             .unwrap()
@@ -347,7 +556,7 @@ fn realised_losses_survive_midnight_and_pause_once_per_losing_exit() {
         (1445, false, "100", 0, 0),
     ] {
         let state = clock
-            .advance(rules, at * MINUTE, &value.parse().unwrap(), long)
+            .advance(rules, at * MINUTE, &value.parse().unwrap(), long, false)
             .unwrap();
         assert_eq!(
             (state.consecutive_losses, state.loss_cooldown_remaining),
@@ -380,7 +589,13 @@ fn losses_use_open_and_high_separately_latch_until_midnight_and_reset() {
         (1441, "95.06", vec!["daily-loss-limit"]),
     ] {
         let status = clock
-            .advance(rules, at * MINUTE, &value.parse().unwrap(), at != 1434)
+            .advance(
+                rules,
+                at * MINUTE,
+                &value.parse().unwrap(),
+                at != 1434,
+                false,
+            )
             .unwrap();
         assert_eq!(status.active, expected);
         if at >= 1440 {
@@ -409,7 +624,7 @@ fn counts_only_new_positions_and_does_not_recount_across_midnight() {
         (1443, false, 1),
     ] {
         let state = clock
-            .advance(rules, minute * MINUTE, &equity, long)
+            .advance(rules, minute * MINUTE, &equity, long, false)
             .unwrap();
         assert_eq!(state.daily_entries, expected);
         assert_eq!(
@@ -417,5 +632,9 @@ fn counts_only_new_positions_and_does_not_recount_across_midnight() {
             (expected == 1).then_some("daily-entry-limit")
         );
     }
-    assert!(clock.advance(rules, 1443 * MINUTE, &equity, false).is_err());
+    assert!(
+        clock
+            .advance(rules, 1443 * MINUTE, &equity, false, false)
+            .is_err()
+    );
 }

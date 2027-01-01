@@ -114,6 +114,10 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `stage` 为 0、1 或 2，正常档的 `size_bps` 和 `restore_bps` 为空。`confirmed_bars`、`required_bars` 记录当前确认进度和所需根数，退档后从零重新累计。`reduced` 和 `restored` 标识当根加深和解除档位，`reduced_ns`、`restored_ns` 保留各自最近一次发生时刻。回撤档位与实际缩量可以发生在不同收盘。`size_control.source` 增加单独生效的 `DRAWDOWN` 和并列最严格的 `EXIT_DRAWDOWN`、`LOSS_DRAWDOWN`、`ALL`。`BOTH` 仍仅指退出和连亏两项并列。
 
+`management.drawdown_control.pause` 在首次触发深度回撤前为空。触发后 `phase` 依次可取 `PAUSED`（暂停）、`PROBE`（允许试探）、`RECOVERING`（盈利后仍受试探比例限制）或 `RESUMED`（已解除本项限制）。`paused_ns`、`pause_equity`、`remaining_bars` 记录最近一次暂停的时刻、当时总权益和含当根的剩余柱数。计时归零后，原增险单尚未终结，或原仓尚未清空且未达到解除线时仍暂停。重新暂停和解除分别记录 `repaused_ns`、`resumed_ns`。
+
+`probe_count` 为本轮实际试探建仓次数，进入下一轮试探时归零。`probe_opened_ns` 为最近一次建仓可见的收盘，`probe_closed_ns` 和 `probe_pnl` 对应最近一次已清仓试探及其净盈亏。可试探时 `probe_size_bps` 为额外开仓上限，`probe_binding` 表示它是否为当前最小值（含并列）。试探独自最严时 `size_control.source` 为 `PROBE`，并列时保留其他限制的来源。实际开仓的数量、预算及成交仍从对应买入信号读取。
+
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 
 对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。
