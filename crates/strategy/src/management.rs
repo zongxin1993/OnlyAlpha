@@ -5,6 +5,7 @@ use crate::{
         StrategyResult,
     },
     partial::{PartialExit, PartialStage},
+    timing::{HoldingClock, ProgressTarget, Stagnation, TimeExits},
     weighted::LongAction,
 };
 use onlyalpha_domain::{
@@ -15,7 +16,16 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 39] = [
+pub const PARAMETERS: [&str; 48] = [
+    "progress_check_bars",
+    "progress_min_r_milli",
+    "second_progress_check_bars",
+    "second_progress_min_r_milli",
+    "stagnation_trigger_r_milli",
+    "stagnation_after_partial",
+    "stagnation_bars",
+    "partial_timeout_bars",
+    "second_partial_timeout_bars",
     "profit_lock_trigger_r_milli",
     "profit_lock_after_partial",
     "profit_lock_r_milli",
@@ -93,7 +103,7 @@ impl ProfitTrigger {
     }
 }
 
-/// 一档锁盈只选一种启动方式。按成交启动时只认实际减仓档位。
+/// 锁盈或停滞检查只选一种启动方式。按成交启动时只认实际减仓档位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockActivation {
     PeakRiskMilli(i64),
@@ -108,6 +118,7 @@ pub struct ProfitLock {
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub time_exits: TimeExits,
     pub profit_locks: [Option<ProfitLock>; 2],
     pub trailing_stop_r_milli: Option<i64>,
     pub trailing_giveback_bps: Option<i64>,
@@ -156,6 +167,7 @@ impl Management {
                 if match name {
                     "cancel_on_reverse" => matches!(value, 0 | 1),
                     "breakeven_after_partial"
+                    | "stagnation_after_partial"
                     | "trailing_after_partial"
                     | "profit_lock_after_partial"
                     | "second_profit_lock_after_partial" => matches!(value, 0..=2),
@@ -286,7 +298,57 @@ impl Management {
                 return Err(StrategyError::InvalidDefinition("unordered profit locks"));
             }
         }
+        let progress = |bars, target| -> StrategyResult<_> {
+            match (read(bars)?, read(target)?) {
+                (None, None) => Ok(None),
+                (Some(bars), Some(min_r_milli)) => Ok(Some(ProgressTarget { bars, min_r_milli })),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "incomplete progress target",
+                )),
+            }
+        };
+        let first_check = progress("progress_check_bars", "progress_min_r_milli")?;
+        let second_check = progress("second_progress_check_bars", "second_progress_min_r_milli")?;
+        if let Some(b) = second_check
+            && !first_check.is_some_and(|a| a.bars < b.bars && a.min_r_milli < b.min_r_milli)
+        {
+            return Err(StrategyError::InvalidDefinition(
+                "unordered progress targets",
+            ));
+        }
+        let stagnation = match (
+            read("stagnation_bars")?,
+            read("stagnation_trigger_r_milli")?,
+            activation("stagnation_after_partial")?,
+        ) {
+            (None, None, None) => None,
+            (Some(bars), Some(n), None) => Some(Stagnation {
+                bars,
+                activation: LockActivation::PeakRiskMilli(n),
+            }),
+            (Some(bars), None, Some(stage)) => Some(Stagnation {
+                bars,
+                activation: LockActivation::AfterPartial(stage),
+            }),
+            _ => return Err(StrategyError::InvalidDefinition("invalid stagnation rule")),
+        };
+        let partial_bars = [
+            read("partial_timeout_bars")?,
+            read("second_partial_timeout_bars")?,
+        ];
+        if (partial_bars[0].is_some() && partial.is_none())
+            || (partial_bars[1].is_some() && second_partial.is_none())
+        {
+            return Err(StrategyError::InvalidDefinition(
+                "missing partial timeout stage",
+            ));
+        }
         let policy = Self {
+            time_exits: TimeExits {
+                progress: [first_check, second_check],
+                stagnation,
+                partial_bars,
+            },
             profit_locks: [first, second],
             trailing_stop_r_milli: read("trailing_stop_r_milli")?,
             trailing_giveback_bps: read("trailing_giveback_bps")?,
@@ -416,7 +478,8 @@ impl Management {
     }
     /// 任一价格触发条件按本轮初始风险计量时，需要固定原开仓单的实际成本。
     pub fn uses_r(self) -> bool {
-        self.profit_locks.iter().any(Option::is_some)
+        self.time_exits.needs_opening_high(0)
+            || self.profit_locks.iter().any(Option::is_some)
             || self.trailing_stop_r_milli.is_some()
             || self.trailing_giveback_bps.is_some()
             || [
@@ -442,6 +505,7 @@ impl Management {
     }
     pub fn needs_peak(self) -> bool {
         self.trails()
+            || self.time_exits.enabled()
             || self.profit_locks.iter().any(Option::is_some)
             || self.breakeven_trigger.is_some()
             || self.breakeven_after_partial.is_some()
@@ -567,11 +631,14 @@ impl Management {
     /// 成交可见当根为 0。保护价同时触及时，先初始止损，再保本、锁盈和移动止损。
     pub fn exit_reason(
         self,
-        held: i64,
+        clock: &HoldingClock,
         prices: Option<(&OnlyDecimal, &OnlyDecimal)>,
-        peak: Option<&OnlyDecimal>,
         atr: Option<&OnlyDecimal>,
     ) -> StrategyResult<Option<&'static str>> {
+        let held = clock
+            .held
+            .ok_or(StrategyError::InvalidInput("missing holding bar"))?;
+        let peak = clock.peak.as_ref();
         if self.needs_price() {
             let (cost, close) = prices.ok_or(BAD_PRICE)?;
             if close.is_zero()
@@ -601,6 +668,9 @@ impl Management {
             if levels.take.as_ref().is_some_and(|v| close >= v) {
                 return Ok(Some("take-profit"));
             }
+        }
+        if let Some(reason) = clock.timeout(self.time_exits) {
+            return Ok(Some(reason));
         }
         Ok(self
             .max_holding_bars
@@ -743,8 +813,7 @@ pub struct OrderClock {
     entries: crate::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     pending: Option<PendingOrder>,
-    held: Option<i64>,
-    peak: Option<OnlyDecimal>,
+    holding: HoldingClock,
     cooldown: i64,
 }
 impl OrderClock {
@@ -756,8 +825,7 @@ impl OrderClock {
             entries: Default::default(),
             entry_atr: None,
             pending: None,
-            held: None,
-            peak: None,
+            holding: HoldingClock::default(),
             cooldown: 0,
         }
     }
@@ -813,13 +881,15 @@ impl OrderClock {
                     .clone(),
             );
         }
+        let minute_time = || {
+            i64::try_from(ctx.time.as_of.unix_nanos())
+                .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))
+        };
         let entry_block = if rules.manages_entries() {
-            let at = i64::try_from(ctx.time.as_of.unix_nanos())
-                .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))?;
             self.entries
                 .advance(
                     rules,
-                    at,
+                    minute_time()?,
                     ctx.account.total_equity,
                     ctx.position.is_some_and(|p| !p.quantity().is_zero()),
                 )?
@@ -828,24 +898,24 @@ impl OrderClock {
             None
         };
         // 只跟随可见持仓变化。卖出意图、撤单和未确认委托都不能启动冷却。
-        if long.is_none() {
-            if self.held.is_some() {
-                self.cooldown = rules.cooldown_bars.unwrap_or_default();
+        let cost = self
+            .risk_cost
+            .as_ref()
+            .or_else(|| long.and_then(|p| p.average_cost()));
+        let close = ctx.limit_basis.map(|b| b.close);
+        if long.is_some() {
+            let at = minute_time()?;
+            if opening.is_some() && uses_r && rules.time_exits.enabled() {
+                self.holding
+                    .observe_opening(rules.time_exits, at, close.ok_or(BAD_PRICE)?)?;
+            } else {
+                self.holding
+                    .advance(rules, at, close, cost, self.entry_atr.as_ref(), filled)?;
             }
-            self.peak = None;
-        } else if rules.needs_peak() {
-            let close = ctx
-                .limit_basis
-                .ok_or(StrategyError::InvalidInput("missing close"))?
-                .close;
-            if close.is_zero() || close.is_negative() {
-                return Err(StrategyError::InvalidInput("invalid close"));
-            }
-            if self.peak.as_ref().is_none_or(|p| close > p) {
-                self.peak = Some(close.clone());
-            }
+        } else if self.holding.held.is_some() {
+            self.cooldown = rules.cooldown_bars.unwrap_or_default();
+            self.holding = HoldingClock::default();
         }
-        self.held = long.map(|_| self.held.map_or(0, |n| n.saturating_add(1)));
         let order = match ctx.open_orders {
             [] => None,
             [order] => Some(order),
@@ -857,16 +927,10 @@ impl OrderClock {
             }
         };
         let watch_partial = ctx.should_observe_exit();
-        let exit = if let Some(p) = long
-            && (order.is_none() || watch_partial)
-        {
+        let exit = if long.is_some() && (order.is_none() || watch_partial) {
             rules.for_position(filled).exit_reason(
-                self.held.unwrap_or_default(),
-                self.risk_cost
-                    .as_ref()
-                    .or_else(|| p.average_cost())
-                    .zip(ctx.limit_basis.map(|b| b.close)),
-                self.peak.as_ref(),
+                &self.holding,
+                cost.zip(close),
                 self.entry_atr.as_ref(),
             )?
         } else {
@@ -1263,9 +1327,8 @@ mod tests {
         assert_eq!(levels("105").effective_stop(), Some(&d("103")));
         let exit = |last: &str| {
             p.exit_reason(
-                1,
+                &HoldingClock::sample(1, Some(&d("105"))),
                 Some((&d("100"), &d(last))),
-                Some(&d("105")),
                 Some(&d("2")),
             )
             .unwrap()
@@ -1333,14 +1396,18 @@ mod tests {
         ] {
             assert_eq!(
                 policy
-                    .exit_reason(0, Some((&cost, &close.parse().unwrap())), Some(&peak), None)
+                    .exit_reason(
+                        &HoldingClock::sample(0, Some(&peak)),
+                        Some((&cost, &close.parse().unwrap())),
+                        None
+                    )
                     .unwrap(),
                 Some(reason)
             );
         }
         assert!(
             policy
-                .exit_reason(1, Some((&cost, &peak)), None, None)
+                .exit_reason(&HoldingClock::sample(1, None), Some((&cost, &peak)), None)
                 .is_err()
         );
     }
@@ -1361,12 +1428,20 @@ mod tests {
         ] {
             assert_eq!(
                 policy
-                    .exit_reason(age, Some((&cost, &close.parse().unwrap())), None, None)
+                    .exit_reason(
+                        &HoldingClock::sample(age, None),
+                        Some((&cost, &close.parse().unwrap())),
+                        None
+                    )
                     .unwrap(),
                 expected
             );
         }
-        assert!(policy.exit_reason(0, None, None, None).is_err());
+        assert!(
+            policy
+                .exit_reason(&HoldingClock::sample(0, None), None, None)
+                .is_err()
+        );
         for (key, value) in [
             ("cancel_on_reverse", 2),
             ("max_pending_bars", 0),

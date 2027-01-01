@@ -773,6 +773,12 @@
               "null"
             ]
           },
+          "time_exit_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "trade_ns": {
             "type": [
               "string",
@@ -797,6 +803,7 @@
           "signal_ns",
           "sizing_ns",
           "terminal_ns",
+          "time_exit_ns",
           "trade_ns"
         ],
         "type": "object"
@@ -4175,6 +4182,38 @@
           }
         ]
       },
+      "PartialDeadline": {
+        "additionalProperties": false,
+        "properties": {
+          "bars": {
+            "type": "string"
+          },
+          "remaining_bars": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "started_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "bars",
+          "remaining_bars",
+          "stage",
+          "started_ns"
+        ],
+        "type": "object"
+      },
       "PartialExitStage": {
         "additionalProperties": false,
         "properties": {
@@ -4402,6 +4441,16 @@
               "null"
             ]
           },
+          "time_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeExitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "trailing_stop": {
             "type": [
               "string",
@@ -4431,6 +4480,7 @@
           "stop_loss",
           "take_profit",
           "target_notional",
+          "time_exit",
           "trailing_stop"
         ],
         "type": "object"
@@ -4494,6 +4544,42 @@
           "second_activated_ns",
           "stage",
           "stop"
+        ],
+        "type": "object"
+      },
+      "ProgressCheck": {
+        "additionalProperties": false,
+        "properties": {
+          "check_bars": {
+            "type": "string"
+          },
+          "min_r_milli": {
+            "type": "string"
+          },
+          "reached_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_bars": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "check_bars",
+          "min_r_milli",
+          "reached_ns",
+          "remaining_bars",
+          "stage"
         ],
         "type": "object"
       },
@@ -5647,6 +5733,16 @@
               }
             ]
           },
+          "time_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TimeExitState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "trailing_activated_ns": {
             "type": [
               "string",
@@ -5673,6 +5769,7 @@
           "risk_budget",
           "risk_multiple",
           "risk_progress",
+          "time_exit",
           "trailing_activated_ns",
           "trailing_stop"
         ],
@@ -6108,6 +6205,9 @@
           "BREAKEVEN_STOP",
           "PROFIT_LOCK",
           "PROFIT_GIVEBACK",
+          "PROGRESS_TIMEOUT",
+          "PROFIT_STAGNATION",
+          "PARTIAL_TIMEOUT",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",
@@ -6345,6 +6445,55 @@
           "expected_proposal_fingerprint",
           "expected_revision_fingerprint",
           "origin"
+        ],
+        "type": "object"
+      },
+      "StagnationState": {
+        "additionalProperties": false,
+        "properties": {
+          "after_partial": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "bars": {
+            "type": "string"
+          },
+          "elapsed_bars": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "remaining_bars": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "started_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_r_milli": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "after_partial",
+          "bars",
+          "elapsed_bars",
+          "remaining_bars",
+          "started_ns",
+          "trigger_r_milli"
         ],
         "type": "object"
       },
@@ -7735,6 +7884,66 @@
         ],
         "type": "object"
       },
+      "TimeExitState": {
+        "additionalProperties": false,
+        "properties": {
+          "due_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "held_bars": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_high_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "max_holding_remaining": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "partial": {
+            "items": {
+              "$ref": "#/components/schemas/PartialDeadline"
+            },
+            "type": "array"
+          },
+          "progress": {
+            "items": {
+              "$ref": "#/components/schemas/ProgressCheck"
+            },
+            "type": "array"
+          },
+          "stagnation": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StagnationState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "due_reason",
+          "held_bars",
+          "last_high_ns",
+          "max_holding_remaining",
+          "partial",
+          "progress",
+          "stagnation"
+        ],
+        "type": "object"
+      },
       "TradeLeg": {
         "additionalProperties": false,
         "properties": {
@@ -7749,6 +7958,12 @@
           },
           "signal": {
             "$ref": "#/components/schemas/TradeSignal"
+          },
+          "time_trigger_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "trade": {
             "$ref": "#/components/schemas/BacktestTrade"
@@ -7770,6 +7985,7 @@
           "amount",
           "fill_r",
           "signal",
+          "time_trigger_ns",
           "trade",
           "trigger_price",
           "trigger_r"

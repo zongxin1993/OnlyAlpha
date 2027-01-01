@@ -978,6 +978,22 @@ mod tests {
         check_protected_usdm("risk_giveback")
     }
     #[test]
+    fn official_three_day_risk_progress_usdm() {
+        check_protected_usdm("risk_progress")
+    }
+    #[test]
+    fn official_three_day_risk_progress_staged_usdm() {
+        check_protected_usdm("risk_progress_staged")
+    }
+    #[test]
+    fn official_three_day_risk_stagnation_usdm() {
+        check_protected_usdm("risk_stagnation")
+    }
+    #[test]
+    fn official_three_day_risk_partial_timeout_usdm() {
+        check_protected_usdm("risk_partial_timeout")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }

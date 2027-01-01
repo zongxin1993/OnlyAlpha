@@ -176,6 +176,15 @@ pub(crate) fn check_signal_page(
     };
     let params = &input["definition"]["params"];
     if [
+        "progress_check_bars",
+        "stagnation_bars",
+        "partial_timeout_bars",
+    ]
+    .iter()
+    .any(|k| params.get(*k).is_some())
+    {
+        check_time_exit(&rows, &members, &verified_stats(), params, perpetual);
+    } else if [
         "profit_lock_r_milli",
         "trailing_stop_r_milli",
         "trailing_giveback_bps",
@@ -948,6 +957,105 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_time_exit(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    use analysis::decimal as amount;
+    // 12 月 3 日官方分钟柱。第 2 根发单，第 3 根成交可见，收盘依次在第 4、5、8 根达到 1、2、3R。
+    let time = |i: usize| &rows[i]["management"]["time_exit"];
+    let q = |v: &str| v.parse::<BigDecimal>().unwrap();
+    let cost = amount(&rows[1]["trades"][0]["price"]).unwrap();
+    let gap = &cost * q("0.0006");
+    assert_eq!(rows[1]["action"], "BUY");
+    assert!(time(1).is_null());
+    assert_eq!(time(2)["held_bars"], 0);
+    for (multiple, at) in [(1, 3), (2, 4), (3, 7)] {
+        let price = &cost + &gap * BigDecimal::from(multiple);
+        assert!(
+            rows[2..at]
+                .iter()
+                .all(|r| amount(&r["management"]["close"]).unwrap() < price)
+        );
+        assert!(amount(&rows[at]["management"]["close"]).unwrap() >= price);
+    }
+    let partial = params.get("partial_timeout_bars").is_some();
+    let (exit, reason, filter) = if partial {
+        assert_eq!(rows[4]["reason"], "partial-take-profit");
+        assert!(time(4)["partial"][0]["started_ns"].is_null());
+        assert_eq!(time(5)["partial"][0]["started_ns"], rows[5]["timestamp_ns"]);
+        assert_eq!(rows[7]["reason"], "partial-take-profit-2");
+        assert!(time(7)["partial"][1]["remaining_bars"].is_null());
+        assert_eq!(time(8)["partial"][1]["started_ns"], rows[8]["timestamp_ns"]);
+        assert_eq!(time(9)["partial"][0]["remaining_bars"], "1");
+        assert_eq!(time(9)["partial"][1]["remaining_bars"], "0");
+        assert_eq!(
+            amount(&rows[9]["order_quantity"]).unwrap(),
+            q(if perpetual { "0.001" } else { "0.00102" })
+        );
+        (9, "partial-timeout", "PARTIAL_TIMEOUT")
+    } else if params.get("stagnation_bars").is_some() {
+        assert!(time(3)["stagnation"]["started_ns"].is_null());
+        assert_eq!(time(4)["stagnation"]["started_ns"], rows[4]["timestamp_ns"]);
+        assert_eq!(time(6)["stagnation"]["elapsed_bars"], "1");
+        assert_eq!(time(7)["stagnation"]["elapsed_bars"], "0");
+        assert_eq!(time(9)["last_high_ns"], rows[7]["timestamp_ns"]);
+        assert_eq!(time(9)["stagnation"]["elapsed_bars"], "2");
+        (9, "profit-stagnation", "PROFIT_STAGNATION")
+    } else if params.get("second_progress_check_bars").is_some() {
+        assert_eq!(
+            time(6)["progress"][0]["reached_ns"],
+            rows[3]["timestamp_ns"]
+        );
+        assert!(time(6)["progress"][0]["remaining_bars"].is_null());
+        assert_eq!(time(6)["progress"][1]["remaining_bars"], "0");
+        assert!(time(6)["progress"][1]["reached_ns"].is_null());
+        (6, "progress-timeout", "PROGRESS_TIMEOUT")
+    } else {
+        assert_eq!(time(3)["progress"][0]["remaining_bars"], "1");
+        assert_eq!(time(4)["progress"][0]["remaining_bars"], "0");
+        assert!(time(4)["progress"][0]["reached_ns"].is_null());
+        (4, "progress-timeout", "PROGRESS_TIMEOUT")
+    };
+    assert!(time(exit - 1)["due_reason"].is_null());
+    assert_eq!(time(exit)["due_reason"], reason);
+    assert_eq!(time(exit)["max_holding_remaining"], (32 - exit).to_string());
+    let sale = &rows[exit];
+    assert_eq!(sale["reason"], reason);
+    assert_eq!(
+        sale["trades"][0]["applied_ns"],
+        rows[exit + 1]["timestamp_ns"]
+    );
+    assert!(time(exit + 1).is_null());
+    crate::http::assert_signal_row(sale);
+    let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+    assert_eq!(page["items"][0]["timestamp_ns"], sale["timestamp_ns"]);
+    let report = analysis::analyze(test_projection(), members, stats, 0, 1).unwrap();
+    let legs = &report["items"][0]["attribution"];
+    assert_eq!(legs["risk"]["time_exit"], *time(exit));
+    assert_eq!(legs["exit"]["time_trigger_ns"], sale["timestamp_ns"]);
+    assert_eq!(
+        legs["partial_exits"].as_array().unwrap().len(),
+        if partial { 2 } else { 0 }
+    );
+    assert!(legs["exit"]["trigger_price"].is_null() && legs["exit"]["trigger_r"].is_null());
+    let round = |n: BigDecimal| n.with_scale_round(12, RoundingMode::HalfEven);
+    let fill = amount(&sale["trades"][0]["price"]).unwrap();
+    assert_eq!(
+        amount(&legs["exit"]["fill_r"]).unwrap(),
+        round((fill - cost) / &gap)
+    );
+    let risk = gap * amount(&rows[1]["trades"][0]["quantity"]).unwrap();
+    assert_eq!(
+        amount(&legs["risk"]["risk_multiple"]).unwrap(),
+        round(amount(&legs["pnl_after_funding"]).unwrap() / risk)
+    );
 }
 
 #[cfg(test)]

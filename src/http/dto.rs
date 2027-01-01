@@ -1219,7 +1219,22 @@ record!(ProfitLockState {
     first_activated_ns: Option<String>,
     second_activated_ns: Option<String>,
 });
+record!(ProgressCheck {
+    stage:u8,check_bars:String,min_r_milli:String,reached_ns:Option<String>,remaining_bars:Option<String>,
+});
+record!(StagnationState {
+    bars:String,trigger_r_milli:Option<String>,after_partial:Option<u8>,
+    started_ns:Option<String>,elapsed_bars:Option<String>,remaining_bars:Option<String>,
+});
+record!(PartialDeadline {
+    stage:u8,bars:String,started_ns:Option<String>,remaining_bars:Option<String>,
+});
+record!(TimeExitState {
+    held_bars:u64,max_holding_remaining:Option<String>,last_high_ns:Option<String>,
+    progress:Vec<ProgressCheck>,stagnation:Option<StagnationState>,partial:Vec<PartialDeadline>,due_reason:Option<String>,
+});
 record!(PositionManagement{
+    time_exit:Option<TimeExitState>,
     profit_lock:Option<ProfitLockState>,
     risk_progress:Option<RiskProgress>,
     partial_exit:Option<PartialExitState>,
@@ -1272,6 +1287,9 @@ pub(super) enum SignalFilter {
     BreakevenStop,
     ProfitLock,
     ProfitGiveback,
+    ProgressTimeout,
+    ProfitStagnation,
+    PartialTimeout,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1343,7 +1361,7 @@ record!(RoundSummary {
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
     entry_control_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
-    sizing_ns:Option<String>,protection_ns:Option<String>,
+    sizing_ns:Option<String>,protection_ns:Option<String>,time_exit_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,
@@ -1412,6 +1430,7 @@ record!(BacktestHistory {
 });
 report_page_query!(BacktestAnalysisQuery);
 record!(RoundRisk{
+    time_exit:Option<TimeExitState>,
     profit_lock:Option<ProfitLockState>,
     risk_progress:Option<RiskProgress>,
     entry_atr:Option<String>,risk_budget:Option<String>,planned_stop:Option<String>,planned_risk:Option<String>,
@@ -1429,6 +1448,7 @@ record!(TradeSignal{signal_ns:String,reason:String,conditions:Option<ConditionEv
 record!(TradeLeg {
     signal: TradeSignal,
     trade: BacktestTrade,
+    time_trigger_ns: Option<String>,
     trigger_price: Option<String>,
     trigger_r: Option<String>,
     fill_r: Option<String>,

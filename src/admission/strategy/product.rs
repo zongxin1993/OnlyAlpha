@@ -1226,6 +1226,33 @@ pub(super) mod tests {
         let (subject, _, _) = crate::admission::strategy_view::tests::strategy_fixture();
         let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
         assert_eq!(observed["strategy_parameters"], plan["strategy_parameters"]);
+        let mut timed = plan.clone();
+        for (name, value) in [
+            ("progress_check_bars", "10"),
+            ("progress_min_r_milli", "500"),
+            ("second_progress_check_bars", "20"),
+            ("second_progress_min_r_milli", "1500"),
+            ("stagnation_bars", "8"),
+            ("stagnation_after_partial", "1"),
+            ("partial_timeout_bars", "15"),
+            ("second_partial_timeout_bars", "5"),
+        ] {
+            assert_eq!(rules["optional_parameters"][name], "integer");
+            timed["strategy_parameters"][name] = json!({"integer":value});
+        }
+        let preview = freeze(&timed);
+        assert_ne!(preview["definition"], frozen["definition"]);
+        assert_eq!(save_request(&body, preview.clone()), Err(Error::Conflict));
+        let mut request = body.clone();
+        request["preview_fingerprint"] = json!(canonical(&preview).unwrap().1);
+        let saved = save_request(&request, preview).unwrap();
+        let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
+        assert_eq!(
+            observed["strategy_parameters"],
+            timed["strategy_parameters"]
+        );
+        timed["strategy_parameters"]["stagnation_trigger_r_milli"] = json!({"integer":"2000"});
+        assert!(validate_strategy_plan(&timed).is_err());
         let mut protected = plan.clone();
         protected["strategy_parameters"]
             .as_object_mut()

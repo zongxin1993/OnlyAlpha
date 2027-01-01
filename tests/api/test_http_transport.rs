@@ -920,7 +920,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert_eq!(schemas["SignalFilter"]["enum"], json!([
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
-                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","PROFIT_LOCK","PROFIT_GIVEBACK","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
+                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","PROFIT_LOCK","PROFIT_GIVEBACK","PROGRESS_TIMEOUT","PROFIT_STAGNATION","PARTIAL_TIMEOUT","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
                     "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED","PARTIAL_TAKE_PROFIT","SECOND_PARTIAL_TAKE_PROFIT","PARTIAL_EXIT_CANCEL"
                 ]));
             fields("SignalSummary", &[
@@ -1264,9 +1264,13 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     fields("PartialExitStage",&["stage","trigger_price","cumulative_close_bps","filled_ns"]);
     fields("RiskProgress", &["initial_risk_distance","current_r","max_favorable_r","max_adverse_r","giveback_r","giveback_rate"]);
     fields("ProfitLockState", &["stage","stop","first_activated_ns","second_activated_ns"]);
-    fields("TradeLeg", &["signal","trade","amount","trigger_price","trigger_r","fill_r"]);
-    fields("RoundRisk", &["profit_lock","risk_progress","entry_atr","risk_budget","planned_stop","planned_risk","initial_stop","effective_stop","breakeven_stop","trailing_stop","breakeven_activated_ns","trailing_activated_ns","risk_multiple","excess_loss"]);
-    fields("PositionManagement",&["profit_lock","risk_progress","partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
+    fields("TradeLeg", &["signal","trade","amount","time_trigger_ns","trigger_price","trigger_r","fill_r"]);
+    fields("ProgressCheck", &["stage","check_bars","min_r_milli","reached_ns","remaining_bars"]);
+    fields("StagnationState", &["bars","trigger_r_milli","after_partial","started_ns","elapsed_bars","remaining_bars"]);
+    fields("PartialDeadline", &["stage","bars","started_ns","remaining_bars"]);
+    fields("TimeExitState", &["held_bars","max_holding_remaining","last_high_ns","progress","stagnation","partial","due_reason"]);
+    fields("RoundRisk", &["time_exit","profit_lock","risk_progress","entry_atr","risk_budget","planned_stop","planned_risk","initial_stop","effective_stop","breakeven_stop","trailing_stop","breakeven_activated_ns","trailing_activated_ns","risk_multiple","excess_loss"]);
+    fields("PositionManagement",&["time_exit","profit_lock","risk_progress","partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
     fields("EntryControl", &["daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
         "active_rules","started_rules","ended_rules","paused_since_ns","resumed","blocked","cancel_requested"]);
     fields("EntryControlTotals", &["pauses","paused_bars","resumptions","blocked_entries","cancel_requests"]);
@@ -1277,7 +1281,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
-        "entry_control_ns","partial_exit_ns","risk_progress_ns","sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+        "entry_control_ns","partial_exit_ns","risk_progress_ns","time_exit_ns","sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
     ]);
     fields(
         "BacktestSignalRow",&["conditions","management","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);

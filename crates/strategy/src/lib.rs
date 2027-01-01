@@ -9,6 +9,7 @@ pub mod management;
 pub mod partial;
 mod record;
 pub mod sizing;
+pub mod timing;
 pub mod weekly_momentum_top10;
 pub mod weighted;
 pub use record::record_fingerprint;

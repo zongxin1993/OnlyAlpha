@@ -689,21 +689,29 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
 
 pub(crate) fn compound_check(name: &str) -> fn(&[&Value]) {
     match name {
-        "risk_step_lock" => check_step_lock,
+        "risk_step_lock" | "risk_partial_timeout" => check_two_reductions,
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
-        "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward"
-        | "risk_profit_lock" | "risk_trailing" | "risk_giveback" => check_daily,
+        "ema_daily"
+        | "macd_session"
+        | "fixed_risk_reward"
+        | "atr_risk_reward"
+        | "risk_profit_lock"
+        | "risk_trailing"
+        | "risk_giveback"
+        | "risk_progress"
+        | "risk_progress_staged"
+        | "risk_stagnation" => check_daily,
         _ => check_compound,
     }
 }
 
-fn check_step_lock(events: &[&Value]) {
+fn check_two_reductions(events: &[&Value]) {
     let start = (DECEMBER + 2 * DAY_MS) * 1_000_000;
     let mut orders = events.iter().filter(|e| e["op"] == "ADMIT");
     let mut fills = events.iter().filter(|e| e["op"] == "FILL");
     let mut position = bigdecimal::BigDecimal::from(0);
-    // 两地同一段原始分钟行情，首轮在 2R、3R 各减一次，最后按锁盈线退出。
+    // 两市场同一段原始分钟行情，首轮在 2R、3R 各减一次，随后锁盈或到期退出。
     for minute in [2, 5, 8, 10] {
         let order = orders.next().unwrap();
         let fill = fills.next().unwrap();
@@ -1058,6 +1066,8 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "profit_lock_r_milli",
         "trailing_stop_r_milli",
         "trailing_giveback_bps",
+        "progress_check_bars",
+        "stagnation_bars",
     ]
     .iter()
     .any(|k| request["definition"]["params"].get(*k).is_some())

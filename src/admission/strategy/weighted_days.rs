@@ -301,6 +301,22 @@ fn official_three_day_risk_giveback_spot() {
     check_compound_spot("risk_giveback")
 }
 #[test]
+fn official_three_day_risk_progress_spot() {
+    check_compound_spot("risk_progress")
+}
+#[test]
+fn official_three_day_risk_progress_staged_spot() {
+    check_compound_spot("risk_progress_staged")
+}
+#[test]
+fn official_three_day_risk_stagnation_spot() {
+    check_compound_spot("risk_stagnation")
+}
+#[test]
+fn official_three_day_risk_partial_timeout_spot() {
+    check_compound_spot("risk_partial_timeout")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }

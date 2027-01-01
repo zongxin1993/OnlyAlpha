@@ -215,6 +215,9 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "BREAKEVEN_STOP"
                         | "PROFIT_LOCK"
                         | "PROFIT_GIVEBACK"
+                        | "PROGRESS_TIMEOUT"
+                        | "PROFIT_STAGNATION"
+                        | "PARTIAL_TIMEOUT"
                         | "COOLDOWN"
                         | "MAX_HOLDING"
                         | "SIGNAL_EXIT"
@@ -760,6 +763,9 @@ mod tests {
             "BREAKEVEN_STOP",
             "PROFIT_LOCK",
             "PROFIT_GIVEBACK",
+            "PROGRESS_TIMEOUT",
+            "PROFIT_STAGNATION",
+            "PARTIAL_TIMEOUT",
             "COOLDOWN",
             "SIGNAL_EXIT",
             "ENTRY_RISK",

@@ -254,6 +254,7 @@ async fn negotiates_and_filters_the_actual_catalog() {
         let tool = catalog.iter().find(|t| t.name == name).unwrap();
         assert!(tool.description.as_deref().unwrap().contains(term));
         assert!(tool.description.as_deref().unwrap().contains("浮盈回吐"));
+        assert!(tool.description.as_deref().unwrap().contains("时间退出"));
     }
     check_runtime_discovery(&mut host, &read).await;
     assert_eq!(
@@ -441,6 +442,9 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "BREAKEVEN_STOP",
                     "PROFIT_LOCK",
                     "PROFIT_GIVEBACK",
+                    "PROGRESS_TIMEOUT",
+                    "PROFIT_STAGNATION",
+                    "PARTIAL_TIMEOUT",
                     "COOLDOWN",
                     "MAX_HOLDING",
                     "SIGNAL_EXIT",

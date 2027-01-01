@@ -7,7 +7,11 @@ use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
 use bigdecimal::{BigDecimal, RoundingMode};
 use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_json::{Value, json, record_fields};
-use onlyalpha_strategy::partial::PartialStage;
+use onlyalpha_strategy::{
+    management::LockActivation,
+    partial::PartialStage,
+    timing::{HoldingClock, TimeExits},
+};
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -192,6 +196,9 @@ impl Totals {
             "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
             "PROFIT_LOCK" => row["reason"] == "profit-lock",
             "PROFIT_GIVEBACK" => row["reason"] == "profit-giveback",
+            "PROGRESS_TIMEOUT" => row["reason"] == "progress-timeout",
+            "PROFIT_STAGNATION" => row["reason"] == "profit-stagnation",
+            "PARTIAL_TIMEOUT" => row["reason"] == "partial-timeout",
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
             "COOLDOWN" => row["reason"] == "cooldown",
             "ENTRY_RISK" => {
@@ -223,6 +230,9 @@ impl Totals {
                                 | "profit-lock"
                                 | "profit-giveback"
                                 | "trailing-stop"
+                                | "progress-timeout"
+                                | "profit-stagnation"
+                                | "partial-timeout"
                                 | "max-holding"
                         )
                     )
@@ -476,11 +486,46 @@ struct HoldingTrace {
     pending_reduction: Option<(PartialStage, OnlyDecimal)>,
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
-    peak: Option<OnlyDecimal>,
+    holding: HoldingClock,
     trough: Option<OnlyDecimal>,
-    held: Option<u64>,
     remaining: i64,
 }
+fn time_report(clock: &HoldingClock, plan: TimeExits, maximum: Option<i64>) -> Value {
+    let Some(held) = clock.held.filter(|_| plan.enabled()) else {
+        return Value::Null;
+    };
+    let mut progress = Vec::new();
+    let mut partial = Vec::new();
+    for i in 0..2 {
+        if let Some(t) = plan.progress[i] {
+            let reached = clock.reached[i];
+            progress.push(json!({"stage":i+1,"check_bars":t.bars.to_string(),"min_r_milli":t.min_r_milli.to_string(),
+                "reached_ns":reached.map(|b|b.at_ns.to_string()),
+                "remaining_bars":reached.is_none().then(||(t.bars-held).max(0).to_string())}));
+        }
+        if let Some(limit) = plan.partial_bars[i] {
+            let start = clock.partial_at[i];
+            partial.push(json!({"stage":i+1,"bars":limit.to_string(),
+                "started_ns":start.map(|b|b.at_ns.to_string()),
+                "remaining_bars":start.map(|b|(limit-(held-b.index)).max(0).to_string())}));
+        }
+    }
+    let stagnation = plan.stagnation.map(|s| {
+        let (trigger, stage) = match s.activation {
+            LockActivation::PeakRiskMilli(n) => (Some(n.to_string()), None),
+            LockActivation::AfterPartial(PartialStage::First) => (None, Some(1)),
+            LockActivation::AfterPartial(PartialStage::Second) => (None, Some(2)),
+        };
+        let age = clock.stagnant_bars();
+        json!({"bars":s.bars.to_string(),"trigger_r_milli":trigger,"after_partial":stage,
+            "started_ns":clock.stagnation_start.map(|b|b.at_ns.to_string()),
+            "elapsed_bars":age.map(|n|n.to_string()),"remaining_bars":age.map(|n|(s.bars-n).max(0).to_string())})
+    });
+    json!({"held_bars":held,"max_holding_remaining":maximum.map(|n|(n-held).max(0).to_string()),
+        "last_high_ns":clock.last_high.map(|b|b.at_ns.to_string()),"progress":progress,
+        "stagnation":stagnation,"partial":partial,"due_reason":clock.timeout(plan)})
+}
+
 impl HoldingTrace {
     fn observe(
         &mut self,
@@ -498,11 +543,11 @@ impl HoldingTrace {
                 self.first_at = None;
                 self.second_at = None;
                 self.pending_reduction = None;
-                if self.held.take().is_some() {
+                if self.holding.held.is_some() {
                     self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
                 }
-                self.peak = None;
+                self.holding = HoldingClock::default();
                 self.trough = None;
                 self.lock_times = [None; 2];
                 if row["decision"]["reason"] == "cooldown" {
@@ -512,10 +557,6 @@ impl HoldingTrace {
                 ("0", None)
             }
             [position] => {
-                self.held = Some(self.held.map_or(0, |n| n + 1));
-                if self.peak.as_ref().is_none_or(|v| v < &close) {
-                    self.peak = Some(close.clone())
-                }
                 if self.trough.as_ref().is_none_or(|v| v > &close) {
                     self.trough = Some(close.clone())
                 }
@@ -533,35 +574,7 @@ impl HoldingTrace {
             .transpose()
             .map_err(|_| Error::Integrity)?
             .flatten();
-        let risk_progress = if let (Some(cost), Some(gap)) = (cost.as_ref(), distance.as_ref()) {
-            let relative = |price: &OnlyDecimal| {
-                price_r(
-                    price.as_big_decimal(),
-                    cost.as_big_decimal(),
-                    gap.as_big_decimal(),
-                )
-            };
-            let high = self.peak.as_ref().filter(|p| *p > cost).unwrap_or(cost);
-            let low = self.trough.as_ref().filter(|p| *p < cost).unwrap_or(cost);
-            // 浮盈最多回吐到零，跌破成本的部分属于亏损。先用原价相减，再对比值取整。
-            let retained = if close > *cost { &close } else { cost };
-            let peak_profit = high.as_big_decimal() - cost.as_big_decimal();
-            let giveback_rate = if high > cost {
-                Some(price_r(
-                    high.as_big_decimal(),
-                    retained.as_big_decimal(),
-                    &peak_profit,
-                )?)
-            } else {
-                None
-            };
-            json!({"initial_risk_distance":show(gap),"current_r":relative(&close)?,
-                "giveback_r":price_r(high.as_big_decimal(),retained.as_big_decimal(),gap.as_big_decimal())?,
-                "giveback_rate":giveback_rate,
-                "max_favorable_r":relative(high)?,"max_adverse_r":relative(low)?})
-        } else {
-            Value::Null
-        };
+
         let partial_exit = if let (Some(plan), Some(cost)) = (rules.partial, cost.as_ref()) {
             let held = decimal(&positions[0]["quantity"])?;
             let initial = self.initial_quantity.get_or_insert_with(|| held.clone());
@@ -613,6 +626,57 @@ impl HoldingTrace {
         } else {
             Value::Null
         };
+        let filled = self
+            .second_at
+            .map(|_| PartialStage::Second)
+            .or(self.first_at.map(|_| PartialStage::First));
+        if let Some(cost) = cost.as_ref() {
+            self.holding
+                .advance(
+                    rules,
+                    row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?,
+                    Some(&close),
+                    Some(cost),
+                    self.entry_atr.as_ref(),
+                    filled,
+                )
+                .map_err(|_| Error::Integrity)?;
+        }
+        let time_exit = time_report(&self.holding, rules.time_exits, rules.max_holding_bars);
+        let risk_progress = if let (Some(cost), Some(gap)) = (cost.as_ref(), distance.as_ref()) {
+            let relative = |price: &OnlyDecimal| {
+                price_r(
+                    price.as_big_decimal(),
+                    cost.as_big_decimal(),
+                    gap.as_big_decimal(),
+                )
+            };
+            let high = self
+                .holding
+                .peak
+                .as_ref()
+                .filter(|p| *p > cost)
+                .unwrap_or(cost);
+            let low = self.trough.as_ref().filter(|p| *p < cost).unwrap_or(cost);
+            // 浮盈最多回吐到零，跌破成本的部分属于亏损。先用原价相减，再对比值取整。
+            let retained = if close > *cost { &close } else { cost };
+            let peak_profit = high.as_big_decimal() - cost.as_big_decimal();
+            let giveback_rate = if high > cost {
+                Some(price_r(
+                    high.as_big_decimal(),
+                    retained.as_big_decimal(),
+                    &peak_profit,
+                )?)
+            } else {
+                None
+            };
+            json!({"initial_risk_distance":show(gap),"current_r":relative(&close)?,
+                "giveback_r":price_r(high.as_big_decimal(),retained.as_big_decimal(),gap.as_big_decimal())?,
+                "giveback_rate":giveback_rate,
+                "max_favorable_r":relative(high)?,"max_adverse_r":relative(low)?})
+        } else {
+            Value::Null
+        };
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
             let state = self
@@ -644,13 +708,9 @@ impl HoldingTrace {
         let levels = cost
             .as_ref()
             .map(|v| {
-                let filled = self
-                    .second_at
-                    .map(|_| PartialStage::Second)
-                    .or(self.first_at.map(|_| PartialStage::First));
                 rules.for_position(filled).protection(
                     v,
-                    self.peak.as_ref(),
+                    self.holding.peak.as_ref(),
                     self.entry_atr.as_ref(),
                 )
             })
@@ -735,7 +795,7 @@ impl HoldingTrace {
         };
         Ok(
             json!({"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
-        "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
+        "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.holding.held,"time_exit":time_exit,"peak_close":self.holding.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "profit_lock":profit_lock,"trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
         "effective_stop":levels.effective_stop().map(show),"entry_atr":self.entry_atr.as_ref().filter(|_|buy||cost.is_some()||row["open_orders"][0]["side"]=="BUY").map(show),
