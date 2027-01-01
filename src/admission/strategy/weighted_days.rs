@@ -285,6 +285,22 @@ fn official_three_day_risk_staged_spot() {
     check_compound_spot("risk_staged")
 }
 #[test]
+fn official_three_day_risk_profit_lock_spot() {
+    check_compound_spot("risk_profit_lock")
+}
+#[test]
+fn official_three_day_risk_trailing_spot() {
+    check_compound_spot("risk_trailing")
+}
+#[test]
+fn official_three_day_risk_step_lock_spot() {
+    check_compound_spot("risk_step_lock")
+}
+#[test]
+fn official_three_day_risk_giveback_spot() {
+    check_compound_spot("risk_giveback")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }
@@ -323,13 +339,7 @@ fn check_compound_spot(example: &str) {
     let (metadata, replay) = retained(&submitted).unwrap();
     official_history::check_weighted_window(&metadata, replay.as_ref());
     let result = calculation::compute(&request).unwrap();
-    let check = if example.starts_with("partial_") || matches!(example, "risk_ladder" | "risk_staged") {
-        official_history::check_partial
-    } else if matches!(example, "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward") {
-        official_history::check_daily
-    } else {
-        official_history::check_compound
-    };
+    let check = official_history::compound_check(example);
     calculation::validate_verified(metadata, &result, replay, check)
         .unwrap();
     crate::publication::check_signal_page(&result, &submitted, false, 3);

@@ -190,6 +190,8 @@ impl Totals {
             "PARTIAL_EXIT_CANCEL" => row["lifecycle"]["terminal_reason"] == "partial-exit-cancel",
             "STOP_LOSS" => row["reason"] == "stop-loss",
             "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
+            "PROFIT_LOCK" => row["reason"] == "profit-lock",
+            "PROFIT_GIVEBACK" => row["reason"] == "profit-giveback",
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
             "COOLDOWN" => row["reason"] == "cooldown",
             "ENTRY_RISK" => {
@@ -218,6 +220,8 @@ impl Totals {
                                 | "partial-take-profit-2"
                                 | "stop-loss"
                                 | "breakeven-stop"
+                                | "profit-lock"
+                                | "profit-giveback"
                                 | "trailing-stop"
                                 | "max-holding"
                         )
@@ -465,6 +469,7 @@ pub(super) fn price_r(
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
+    lock_times: [Option<i64>; 2],
     initial_quantity: Option<OnlyDecimal>,
     first_at: Option<i64>,
     second_at: Option<i64>,
@@ -499,6 +504,7 @@ impl HoldingTrace {
                 }
                 self.peak = None;
                 self.trough = None;
+                self.lock_times = [None; 2];
                 if row["decision"]["reason"] == "cooldown" {
                     ensure(self.remaining > 0)?;
                     self.remaining -= 1;
@@ -537,7 +543,21 @@ impl HoldingTrace {
             };
             let high = self.peak.as_ref().filter(|p| *p > cost).unwrap_or(cost);
             let low = self.trough.as_ref().filter(|p| *p < cost).unwrap_or(cost);
+            // 浮盈最多回吐到零，跌破成本的部分属于亏损。先用原价相减，再对比值取整。
+            let retained = if close > *cost { &close } else { cost };
+            let peak_profit = high.as_big_decimal() - cost.as_big_decimal();
+            let giveback_rate = if high > cost {
+                Some(price_r(
+                    high.as_big_decimal(),
+                    retained.as_big_decimal(),
+                    &peak_profit,
+                )?)
+            } else {
+                None
+            };
             json!({"initial_risk_distance":show(gap),"current_r":relative(&close)?,
+                "giveback_r":price_r(high.as_big_decimal(),retained.as_big_decimal(),gap.as_big_decimal())?,
+                "giveback_rate":giveback_rate,
                 "max_favorable_r":relative(high)?,"max_adverse_r":relative(low)?})
         } else {
             Value::Null
@@ -637,6 +657,19 @@ impl HoldingTrace {
             .transpose()
             .map_err(|_| Error::Integrity)?
             .unwrap_or_default();
+        let profit_lock = if let Some(stop) = levels.profit_lock() {
+            let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+            for (time, line) in self.lock_times.iter_mut().zip(&levels.profit_locks) {
+                if line.is_some() {
+                    time.get_or_insert(at);
+                }
+            }
+            json!({"stage":if levels.profit_locks[1].is_some(){2}else{1},"stop":show(stop),
+                "first_activated_ns":self.lock_times[0].map(|t|t.to_string()),
+                "second_activated_ns":self.lock_times[1].map(|t|t.to_string())})
+        } else {
+            Value::Null
+        };
         let sizing =
             buy || matches!(
                 row["decision"]["reason"].as_str(),
@@ -704,7 +737,7 @@ impl HoldingTrace {
             json!({"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
         "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.held,"peak_close":self.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
-        "trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
+        "profit_lock":profit_lock,"trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
         "effective_stop":levels.effective_stop().map(show),"entry_atr":self.entry_atr.as_ref().filter(|_|buy||cost.is_some()||row["open_orders"][0]["side"]=="BUY").map(show),
         "risk_budget":risk_budget.as_ref().map(show),"max_position_bps":risk_cap,"planned_stop":planned_stop,"planned_risk":planned_risk,
         "cooldown_remaining":self.remaining.to_string(),"target_notional":budget}),

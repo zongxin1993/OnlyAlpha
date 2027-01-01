@@ -284,7 +284,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_signals::CONTRACT,
-            "逐柱查看条件确认、仓位成本、退出线、初始风险距离、浮动 R 和最大有利及不利变动、冷却余量、限价、数量与未成交原因。可按开平方向、成交状态、退出原因和冷却筛选，全窗口汇总不随筛选变化。",
+            "逐柱查看条件确认、仓位成本、退出线、初始风险距离、浮动 R、最大有利及不利变动、锁盈档位与浮盈回吐、冷却余量、限价、数量与未成交原因。可按开平方向、成交状态、退出原因和冷却筛选，全窗口汇总不随筛选变化。",
         ),
         (
             backtest_curve::CONTRACT,
@@ -292,7 +292,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             compare_backtests::CONTRACT,
-            "比较固定发布的条件路径、开仓规模和因子绑定。相同输入提供首次条件、信号、持仓、浮动 R、分档退出及闭仓差异和右侧减左侧的结果差额。",
+            "比较固定发布的条件路径、开仓规模和因子绑定。相同输入提供首次条件、信号、持仓、浮动 R、锁盈线、浮盈回吐、分档退出及闭仓差异和右侧减左侧的结果差额。",
         ),
         (
             backtest_history::CONTRACT,
@@ -300,7 +300,7 @@ fn catalog(schemas: &Value) -> Option<Vec<(Contract, Tool)>> {
         ),
         (
             backtest_analysis::CONTRACT,
-            "分析闭仓周期、胜率、盈亏与未平仓头寸。分钟回测逐轮关联信号、成交、浮动盈亏与资金费。触发 R 和成交 R 按价格计算，整轮净收益倍数包含费用和资金费。首次 cursor 传 null，后续传原 next_cursor。",
+            "分析闭仓周期、胜率、盈亏与未平仓头寸。分钟回测逐轮关联信号、成交、锁盈激活时间、浮盈回吐与资金费。触发 R 和成交 R 按价格计算，整轮净收益倍数包含费用和资金费。首次 cursor 传 null，后续传原 next_cursor。",
         ),
         (
             backtest_comparison::CONTRACT,

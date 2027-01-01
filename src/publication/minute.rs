@@ -174,7 +174,17 @@ pub(crate) fn check_signal_page(
         verified["end_ns"] = rows.last().unwrap()["timestamp_ns"].clone();
         verified
     };
-    if input["definition"]["params"]
+    let params = &input["definition"]["params"];
+    if [
+        "profit_lock_r_milli",
+        "trailing_stop_r_milli",
+        "trailing_giveback_bps",
+    ]
+    .iter()
+    .any(|key| params.get(*key).is_some())
+    {
+        check_profit_protection(&rows, &members, &verified_stats(), params, perpetual);
+    } else if input["definition"]["params"]
         .get("partial_close_bps")
         .is_some()
     {
@@ -938,6 +948,118 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_profit_protection(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    use analysis::decimal as amount;
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let staged = params.get("second_profit_lock_r_milli").is_some();
+    let fixed = params.get("profit_lock_trigger_r_milli").is_some();
+    let ratio = params.get("trailing_giveback_bps").is_some();
+    let entry = if fixed { 3 } else { 1 };
+    let exit = if staged { 9 } else { 8 };
+    let buy = &rows[entry];
+    assert_eq!(buy["action"], "BUY");
+    let cost = amount(&buy["trades"][0]["price"]).unwrap();
+    let gap = &cost * if fixed { q("0.0003") } else { q("0.0006") };
+    let sale = &rows[exit];
+    let state = &sale["management"];
+    let peak = amount(&rows[7]["management"]["close"]).unwrap();
+    let close = amount(&state["close"]).unwrap();
+    let high = &peak - &cost;
+    let lost = &peak - close.max(cost.clone());
+    let progress = &state["risk_progress"];
+    let round = |value: BigDecimal| value.with_scale_round(12, RoundingMode::HalfEven);
+    assert_eq!(amount(&progress["initial_risk_distance"]).unwrap(), gap);
+    assert_eq!(
+        amount(&progress["giveback_r"]).unwrap(),
+        round(&lost / &gap)
+    );
+    assert_eq!(
+        amount(&progress["giveback_rate"]).unwrap(),
+        round(&lost / &high)
+    );
+    assert_eq!(rows[7]["management"]["risk_progress"]["giveback_r"], "0");
+    let (reason, filter, line) = if fixed || staged {
+        let lock = &state["profit_lock"];
+        assert_eq!(rows[4]["management"]["profit_lock"], Value::Null);
+        assert_eq!(lock["first_activated_ns"], rows[5]["timestamp_ns"]);
+        assert_eq!(rows[5]["management"]["profit_lock"]["stage"], 1);
+        assert_eq!(
+            amount(&rows[5]["management"]["profit_lock"]["stop"]).unwrap(),
+            &cost + &gap * q("0.5")
+        );
+        if staged {
+            assert_eq!(rows[4]["reason"], "partial-take-profit");
+            assert_eq!(rows[7]["reason"], "partial-take-profit-2");
+            assert_eq!(rows[7]["management"]["profit_lock"]["stage"], 1);
+            assert_eq!(lock["stage"], 2);
+            assert_eq!(lock["second_activated_ns"], rows[8]["timestamp_ns"]);
+            assert_eq!(amount(&state["breakeven_stop"]).unwrap(), cost);
+            assert_eq!(
+                amount(&sale["order_quantity"]).unwrap(),
+                q(if perpetual { "0.001" } else { "0.00102" })
+            );
+        } else {
+            assert!(lock["second_activated_ns"].is_null());
+        }
+        let line = &cost + &gap * if staged { q("1.5") } else { q("0.5") };
+        assert_eq!(amount(&lock["stop"]).unwrap(), line);
+        ("profit-lock", "PROFIT_LOCK", line)
+    } else {
+        assert!(rows[3]["management"]["trailing_stop"].is_null());
+        assert!(rows[4]["management"]["trailing_stop"].is_string());
+        if ratio {
+            (
+                "profit-giveback",
+                "PROFIT_GIVEBACK",
+                &peak - &high * q("0.4"),
+            )
+        } else {
+            ("trailing-stop", "TRAILING_STOP", &peak - &gap)
+        }
+    };
+    assert_eq!(sale["reason"], reason);
+    assert_eq!(amount(&state["effective_stop"]).unwrap(), line);
+    assert_eq!(
+        sale["trades"][0]["applied_ns"],
+        rows[exit + 1]["timestamp_ns"]
+    );
+    assert!(rows[exit + 1]["management"]["profit_lock"].is_null());
+    assert!(rows[exit + 1]["management"]["risk_progress"].is_null());
+    crate::http::assert_signal_row(sale);
+    let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+    assert_eq!(page["items"][0]["timestamp_ns"], sale["timestamp_ns"]);
+    let report = analysis::analyze(test_projection(), members, stats, 0, 1).unwrap();
+    let legs = &report["items"][0]["attribution"];
+    assert_eq!(legs["risk"]["profit_lock"], state["profit_lock"]);
+    assert_eq!(legs["risk"]["risk_progress"], *progress);
+    assert_eq!(
+        legs["partial_exits"].as_array().unwrap().len(),
+        if staged { 2 } else { 0 }
+    );
+    assert_eq!(amount(&legs["exit"]["trigger_price"]).unwrap(), line);
+    assert_eq!(
+        amount(&legs["exit"]["trigger_r"]).unwrap(),
+        round((&line - &cost) / &gap)
+    );
+    assert_eq!(
+        amount(&legs["exit"]["fill_r"]).unwrap(),
+        round((amount(&sale["trades"][0]["price"]).unwrap() - &cost) / &gap)
+    );
+    let net = amount(&legs["pnl_after_funding"]).unwrap();
+    let risk = &gap * amount(&buy["trades"][0]["quantity"]).unwrap();
+    assert_eq!(
+        amount(&legs["risk"]["risk_multiple"]).unwrap(),
+        round(net / risk)
+    );
 }
 
 #[cfg(test)]

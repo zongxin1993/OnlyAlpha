@@ -1672,7 +1672,16 @@ fn strict_grants_and_exact_protocol_values() {
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
     let items = listing["items"].as_array().unwrap();
-    assert_eq!(items.len(), 22);
+    assert_eq!(items.len(), 26);
+    for (id, key, expected) in [
+        ("risk_profit_lock", "profit_lock_r_milli", "500"),
+        ("risk_trailing", "trailing_stop_r_milli", "1000"),
+        ("risk_step_lock", "second_profit_lock_after_partial", "2"),
+        ("risk_giveback", "trailing_giveback_bps", "4000"),
+    ] {
+        let template = items.iter().find(|item| item["template_id"] == id).unwrap();
+        assert_eq!(template["strategy_parameters"][key]["integer"], expected);
+    }
     for (id, take) in [
         ("fixed_risk_reward", "3000"),
         ("atr_risk_reward", "1500"),

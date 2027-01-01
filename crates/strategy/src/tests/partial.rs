@@ -103,6 +103,160 @@ fn risk_triggers_require_one_initial_stop_and_ordered_prices() {
 }
 
 #[test]
+fn profit_protection_requires_an_ordered_plan_and_one_trailing_distance() {
+    let parse = |pairs: &[(&str, i64)]| {
+        Management::parse(
+            &pairs
+                .iter()
+                .map(|(k, n)| (k.to_string(), StrategyParameter::Integer(*n)))
+                .collect(),
+        )
+    };
+    let stop = ("stop_loss_bps", 200);
+    let arm = ("profit_lock_trigger_r_milli", 2000);
+    let lock = ("profit_lock_r_milli", 500);
+    let next = ("second_profit_lock_trigger_r_milli", 3000);
+    let more = ("second_profit_lock_r_milli", 1500);
+    let after = ("profit_lock_after_partial", 1);
+    let partial = ("partial_take_profit_r_milli", 1000);
+    let size = ("partial_close_bps", 3000);
+    let trigger = ("trailing_trigger_r_milli", 2000);
+    let gap = ("trailing_stop_r_milli", 1000);
+    let giveback = ("trailing_giveback_bps", 2500);
+    // 200 bp 的初始风险下，0.5R 恰为 100 bp。减仓档位必须严格高于锁盈线。
+    let by_bps =
+        |loss, target| parse(&[loss, ("partial_take_profit_bps", target), size, after, lock]);
+    assert!(by_bps(stop, 101).is_ok());
+    assert!(by_bps(stop, 100).is_err());
+    assert!(by_bps(stop, 99).is_err());
+    assert!(by_bps(("stop_atr_milli", 1500), 101).is_err());
+    for invalid in [
+        vec![arm, lock],
+        vec![stop, arm],
+        vec![stop, lock],
+        vec![stop, next, more],
+        vec![stop, arm, ("profit_lock_r_milli", 2000)],
+        vec![stop, arm, lock, next, ("second_profit_lock_r_milli", 500)],
+        vec![
+            stop,
+            arm,
+            lock,
+            ("second_profit_lock_trigger_r_milli", 2000),
+            more,
+        ],
+        vec![stop, after, lock],
+        vec![stop, partial, size, after, arm, lock],
+        vec![stop, partial, size, after, ("profit_lock_r_milli", 1000)],
+        vec![
+            stop,
+            partial,
+            size,
+            after,
+            lock,
+            ("second_profit_lock_after_partial", 1),
+            ("second_profit_lock_r_milli", 700),
+        ],
+        vec![gap],
+        vec![stop, ("trailing_stop_r_milli", 0)],
+        vec![stop, gap, ("trailing_stop_bps", 100)],
+        vec![stop, gap, ("trailing_atr_milli", 750)],
+        vec![stop, trigger, gap, giveback],
+        vec![stop, giveback],
+        vec![stop, trigger, ("trailing_giveback_bps", 10001)],
+    ] {
+        assert!(parse(&invalid).is_err(), "{invalid:?}");
+    }
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let policy = parse(&[
+        stop,
+        arm,
+        lock,
+        next,
+        more,
+        ("breakeven_trigger_r_milli", 1000),
+        ("trailing_trigger_r_milli", 4000),
+        gap,
+    ])
+    .unwrap();
+    for (peak, line) in [
+        ("101.99", "98"),
+        ("102", "100"),
+        ("103.999", "100"),
+        ("104", "101"),
+        ("106", "103"),
+        ("108", "106"),
+        ("110", "108"),
+    ] {
+        let levels = policy.protection(&q("100"), Some(&q(peak)), None).unwrap();
+        assert_eq!(levels.effective_stop(), Some(&q(line)));
+    }
+    let exit = |p: Management, peak: &str, close: &str| {
+        p.exit_reason(5, Some((&q("100"), &q(close))), Some(&q(peak)), None)
+            .unwrap()
+    };
+    assert_eq!(exit(policy, "106", "103.001"), None);
+    assert_eq!(exit(policy, "106", "103"), Some("profit-lock"));
+    assert_eq!(exit(policy, "110", "108"), Some("trailing-stop"));
+    assert_eq!(exit(policy, "110", "98"), Some("stop-loss"));
+    // 25% 只作用于 8 元峰值浮盈，保护价为 106。
+    let ratio = parse(&[stop, trigger, giveback]).unwrap();
+    assert_eq!(exit(ratio, "103.99", "101"), None);
+    assert_eq!(exit(ratio, "108", "106.001"), None);
+    assert_eq!(exit(ratio, "108", "106"), Some("profit-giveback"));
+    let atr = parse(&[("stop_atr_milli", 1500), arm, lock, trigger, gap]).unwrap();
+    let levels = atr
+        .protection(&q("100"), Some(&q("104")), Some(&q("1.2")))
+        .unwrap();
+    assert_eq!(levels.profit_lock(), Some(&q("100.9")));
+    assert_eq!(levels.trailing, Some(q("102.2")));
+}
+
+#[test]
+fn profit_lock_waits_for_actual_reduction_and_never_lowers_the_active_line() {
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let mut params: BTreeMap<_, _> = [
+        ("stop_loss_bps", 200),
+        ("partial_take_profit_r_milli", 1000),
+        ("partial_close_bps", 3000),
+        ("second_partial_take_profit_r_milli", 2000),
+        ("second_partial_close_bps", 3000),
+        ("profit_lock_after_partial", 1),
+        ("profit_lock_r_milli", 500),
+        ("second_profit_lock_after_partial", 2),
+        ("second_profit_lock_r_milli", 1500),
+        ("trailing_after_partial", 2),
+        ("trailing_stop_r_milli", 1000),
+    ]
+    .into_iter()
+    .map(|(k, n)| (k.to_string(), StrategyParameter::Integer(n)))
+    .collect();
+    let levels = |p: Management, stage| {
+        p.for_position(stage)
+            .protection(&q("100"), Some(&q("106")), None)
+            .unwrap()
+    };
+    let policy = Management::parse(&params).unwrap();
+    let no_fill = levels(policy, None);
+    assert_eq!(no_fill.profit_lock(), None);
+    assert_eq!(no_fill.trailing, None);
+    let first = levels(policy, Some(PartialStage::First));
+    assert_eq!(first.profit_lock(), Some(&q("101")));
+    assert_eq!(first.trailing, None);
+    let jump = levels(policy, Some(PartialStage::Second));
+    assert_eq!(jump.profit_locks, [Some(q("101")), Some(q("103"))]);
+    assert_eq!(jump.trailing, Some(q("104")));
+    params.remove("second_profit_lock_after_partial");
+    params.insert(
+        "second_profit_lock_trigger_r_milli".into(),
+        StrategyParameter::Integer(3000),
+    );
+    let mixed = Management::parse(&params).unwrap();
+    for filled in [None, Some(PartialStage::First)] {
+        assert_eq!(levels(mixed, filled).profit_lock(), Some(&q("103")));
+    }
+}
+
+#[test]
 fn risk_ladder_uses_initial_cost_and_quantity_in_both_markets() {
     with_pending_partial(|ctx, _| {
         let grid = limit_rules();
