@@ -93,7 +93,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                suite: [libraries, backend, backend-three-day-odd, backend-three-day-even]
+                suite: [libraries, backend, backend-three-day-1, backend-three-day-2, backend-three-day-3, backend-three-day-4]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
@@ -113,8 +113,7 @@ jobs:
                   suites = {
                       "libraries": ["--libraries-only"],
                       "backend": ["--backend-suite", "ordinary"],
-                      "backend-three-day-odd": ["--backend-suite", "three-day-odd"],
-                      "backend-three-day-even": ["--backend-suite", "three-day-even"],
+                      **{f"backend-three-day-{i}": ["--backend-suite", f"three-day-{i}"] for i in range(1, 5)},
                   }
                   command = [sys.executable, "scripts/unit_tests.py", *suites[os.environ["SUITE"]]]
                   status = subprocess.call(command, close_fds=True)
@@ -129,7 +128,7 @@ jobs:
         if: ${{ !cancelled() && needs.scope.outputs.docs_only != 'true' }}
         runs-on: ubuntu-latest
         steps:
-            - name: 核对静态检查和四组单元测试
+            - name: 核对静态检查和六组单元测试
               env:
                   SCOPE: ${{ needs.scope.result }}
                   STATIC: ${{ needs.rust-checks.result }}
