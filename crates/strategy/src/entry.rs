@@ -28,6 +28,20 @@ pub struct DrawdownPlan {
     pub second: Option<DrawdownTier>,
     pub confirm_bars: i64,
     pub pause: Option<DrawdownPause>,
+    pub reduce: Option<DrawdownReduction>,
+    pub exit_bps: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawdownReduction {
+    pub trigger_bps: i64,
+    pub close_bps: i64,
+}
+
+impl DrawdownPlan {
+    pub fn protects_position(self) -> bool {
+        self.reduce.is_some() || self.exit_bps.is_some()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +97,12 @@ pub struct DrawdownState {
     pub restored_ns: Option<i64>,
     pub pause: Option<PauseStatus>,
     equity: OnlyDecimal,
+}
+
+impl DrawdownState {
+    pub(crate) fn reached(&self, bps: i64) -> bool {
+        self.equity.as_big_decimal() * 10000_i64 <= self.high.as_big_decimal() * (10000 - bps)
+    }
 }
 
 impl DrawdownPlan {
@@ -172,7 +192,7 @@ impl DrawdownPause {
         let value = current.equity.as_big_decimal() * 10000_i64;
         let line = |bps: i64| current.high.as_big_decimal() * (10000 - bps);
         let Some(mut s) = previous.filter(|s| s.phase != PausePhase::Resumed).cloned() else {
-            if value > line(self.trigger_bps) {
+            if !current.reached(self.trigger_bps) {
                 return Ok(previous.cloned());
             }
             return Ok(Some(PauseStatus {

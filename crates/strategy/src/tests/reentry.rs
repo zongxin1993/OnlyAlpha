@@ -37,6 +37,62 @@ fn tick(
 }
 
 #[test]
+fn drawdown_exit_has_its_own_reentry_and_rejects_incomplete_protection() {
+    let base = [("drawdown_trigger_bps", 100), ("drawdown_size_bps", 6000)];
+    let reduce = ("drawdown_reduce_bps", 200);
+    let fraction = ("drawdown_reduce_close_bps", 5000);
+    let exit = ("drawdown_exit_bps", 300);
+    assert!(policy(&[exit]).is_err());
+    for invalid in [
+        vec![reduce],
+        vec![fraction],
+        vec![("drawdown_reduce_bps", 0), fraction],
+        vec![reduce, ("drawdown_reduce_close_bps", 10000)],
+        vec![reduce, fraction, ("drawdown_exit_bps", 200)],
+        vec![("drawdown_exit_bps", 10001)],
+        vec![("drawdown_cooldown_bars", 1)],
+        vec![("rearm_after_drawdown", 0)],
+        vec![("drawdown_reentry_size_bps", 5000)],
+    ] {
+        assert!(
+            policy(&[base.as_slice(), &invalid].concat()).is_err(),
+            "{invalid:?}"
+        );
+    }
+    let rules = policy(&[
+        base[0],
+        base[1],
+        exit,
+        ("signal_cooldown_bars", 7),
+        ("drawdown_cooldown_bars", 2),
+        ("rearm_after_drawdown", 1),
+        ("drawdown_reentry_size_bps", 4000),
+    ])
+    .unwrap();
+    let mut clock = ReentryClock::default();
+    tick(&mut clock, rules, 0, "100", true, None).unwrap();
+    tick(
+        &mut clock,
+        rules,
+        1,
+        "99",
+        false,
+        Some(("drawdown-exit", "98")),
+    )
+    .unwrap();
+    assert_eq!(clock.size_bps, Some(4000));
+    assert!(clock.state().unwrap().rearm);
+    assert_eq!(clock.state().unwrap().cooldown_bars, 2);
+    assert_eq!(clock.state().unwrap().remaining, 1);
+    assert_eq!(clock.state().unwrap().block(), Some("cooldown"));
+    tick(&mut clock, rules, 2, "100", false, None).unwrap();
+    assert_eq!(clock.state().unwrap().remaining, 0);
+    assert_eq!(clock.state().unwrap().block(), Some("cooldown"));
+    tick(&mut clock, rules, 3, "100", false, None).unwrap();
+    assert_eq!(clock.state().unwrap().block(), None);
+}
+
+#[test]
 fn exit_sizes_persist_until_an_actual_new_position_and_never_multiply() {
     let rules = policy(&[
         ("stop_size_bps", 3000),

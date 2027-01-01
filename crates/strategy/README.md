@@ -32,6 +32,8 @@
 
 [深度回撤暂停](src/entry.rs)由 `DrawdownPause` 指定暂停与解除幅度、最短暂停期、试探额度和再次暂停期。`EntryClock::advance` 按实仓及增险委托是否未终结推进，原单仍在途时最短暂停期结束也不启动试探。返回的 `DrawdownState::pause` 在首次触发后提供 `PauseStatus`。`PausePhase::probing` 表示试探或受限恢复期，`EntryStatus::block` 仍先决定是否允许增险。按已入账仓位从零变为多仓计次，清仓后核算净盈亏。缺少空仓基准或金额不合法时返回输入错误。
 
+[回撤持仓保护](src/partial.rs)使用 [DrawdownPlan](src/entry.rs) 的 `reduce` 和 `exit_bps`。`DrawdownReduction` 定义触发线与卖出比例。`DrawdownPosition::observe` 读取收盘开仓状态、已核实多仓、增仓委托状态与市场网格，固定本轮目标，归零重置。`needs_reduction` 表示待减仓，`split` 按实仓和限价计算差额，不足交易下限返回空值，缺少基准或数量异常返回错误。整仓退出由订单时钟执行，按 [Reentry](src/reentry.rs) 的 `drawdown` 选择冷却、重置与下轮比例。
+
 [条件策略](src/conditions.rs)的 `Conditions::from_record` 校验两个独立的非空条件组，`aliases` 列出条件引用，`declared_aliases` 按冻结参数调用 `required_aliases`，补入止损需要的 `atr`，去重后至多八项。`ConditionClock::advance` 读取当前值、前一柱的值和持仓状态，按单标的跟踪两层条件的连续确认、变化触发和归零后重置。`Evaluation::confirming` 表示当前方向已具备触发资格、仍需后续柱确认。按需输出逐项证据。`interrupt_sequence` 在同标的时间缺口处清空连续确认，保留归零后等待状态。缺值返回未就绪，未声明的别名返回错误。`StrategyParameter::Conditions` 仅供原生入口。订单管理在平仓确认后计数冷却期，按持仓内最高可见收盘价判断移动止损。
 
 [独立信号](src/weighted.rs)通过 `DualSignals` 校验两组方向和阈值，按可见因子决定开多或退出。[订单管理](src/management.rs)的 `Management::parse` 校验冻结的整数参数，`validate_plan` 另查规模与止损的组合。`distance` 返回初始止损距离。`protection` 从实际成本、可见峰值和入场 ATR 计算各条保护线，`Protection::effective_stop` 取有效下限中的最高值。价格输入非法时返回错误。`OrderClock::new` 接收执行端口指定的 `ExitMode`，现货用 `SpotTarget`，合约用 `ContractOrder`。`OrderClock::apply` 按单标的有序收盘和实际仓位生成决策。每次回放使用独立计数，未知订单不重复提交。撤回减仓单期间保留首次清仓原因，确认后按实际持仓退出。撤销决策仅表达请求，成交和终态由执行端口确认。

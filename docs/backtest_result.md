@@ -118,9 +118,11 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `probe_count` 为本轮实际试探建仓次数，进入下一轮试探时归零。`probe_opened_ns` 为最近一次建仓可见的收盘，`probe_closed_ns` 和 `probe_pnl` 对应最近一次已清仓试探及其净盈亏。可试探时 `probe_size_bps` 为额外开仓上限，`probe_binding` 表示它是否为当前最小值（含并列）。试探独自最严时 `size_control.source` 为 `PROBE`，并列时保留其他限制的来源。实际开仓的数量、预算及成交仍从对应买入信号读取。
 
+`management.drawdown_control.position` 在本轮实仓首次触发持仓保护前及归零后为空。`reduce_trigger_ns` 和 `exit_trigger_ns` 分别为首次减仓、清仓触线收盘，跨两线直接清仓时只记清仓。`basis_quantity` 是减仓基准，`target_quantity` 是按步长计算的目标余仓，不足一步时为空。`reached_ns` 表示实际余仓达到目标的首个可见收盘。只有回撤减仓单的成交才填写 `filled_ns`、`filled_quantity`。减仓腿按 `drawdown-reduce` 计入 `partial_exits`，不推进止盈档位。回撤清仓归因于 `drawdown-exit`。
+
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 
-对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。
+对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。没有分批止盈档位时仍比较回撤减仓动作，清仓及其等待不计为减仓。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。
 
 两侧的 `entry_control` 按整个窗口的收盘回调独立统计暂停次数、暂停柱数、恢复次数、被拦截的开仓次数和风险撤单请求数。多条限制重叠时连续暂停只计一次，暂停期间发生的平仓照常计入交易。相同输入下，`first_divergence.entry_control_ns` 取有效开仓限制、拦截或风险撤单首次不同的时刻。未生效的阈值差异仅出现在配置对比中。
 

@@ -1252,12 +1252,18 @@ record!(DrawdownPause {
     probe_opened_ns:Option<String>, probe_closed_ns:Option<String>, probe_pnl:Option<String>,
     repaused_ns:Option<String>, resumed_ns:Option<String>,
 });
+record!(DrawdownPosition {
+    reduce_trigger_ns:Option<String>, exit_trigger_ns:Option<String>,
+    basis_quantity:Option<String>, target_quantity:Option<String>, reached_ns:Option<String>,
+    filled_ns:Option<String>, filled_quantity:Option<String>,
+});
 record!(DrawdownControl {
     high_water_mark:String, high_ns:String, new_high:bool, underwater_bars:String,
     drawdown:String, stage:u64, size_bps:Option<i64>, restore_bps:Option<i64>,
     confirmed_bars:String, required_bars:String, reduced:bool, restored:bool,
     reduced_ns:Option<String>, restored_ns:Option<String>,
     pause:Option<DrawdownPause>,
+    position:Option<DrawdownPosition>,
 });
 record!(PositionManagement{
     size_control:Option<SizeControl>,
@@ -1332,6 +1338,9 @@ pub(super) enum SignalFilter {
     DrawdownProbe,
     DrawdownRepaused,
     DrawdownResumed,
+    DrawdownReduce,
+    DrawdownExit,
+    DrawdownBelowMinimum,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1409,6 +1418,7 @@ record!(BacktestDivergence{
     drawdown_control_ns:Option<String>,
     drawdown_pause_ns:Option<String>,
     drawdown_probe_ns:Option<String>,
+    drawdown_position_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,

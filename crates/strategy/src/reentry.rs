@@ -24,6 +24,7 @@ pub struct PriceCheck {
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reentry {
+    pub drawdown: AfterExit,
     pub stop: AfterExit,
     pub take_profit: AfterExit,
     pub protection: AfterExit,
@@ -35,8 +36,9 @@ pub struct Reentry {
 }
 
 impl Reentry {
-    fn exits(self) -> [AfterExit; 5] {
+    fn exits(self) -> [AfterExit; 6] {
         [
+            self.drawdown,
             self.stop,
             self.take_profit,
             self.protection,
@@ -74,6 +76,7 @@ impl Reentry {
 
     fn select(self, reason: &str) -> (AfterExit, Option<PriceCheck>) {
         match reason {
+            "drawdown-exit" => (self.drawdown, None),
             "stop-loss" => (self.stop, self.recovery),
             "take-profit" => (self.take_profit, self.pullback),
             "breakeven-stop" | "profit-lock" | "trailing-stop" | "profit-giveback" => {

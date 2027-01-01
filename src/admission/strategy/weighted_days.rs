@@ -381,6 +381,22 @@ fn official_three_day_drawdown_recovery_spot() {
     check_compound_spot("drawdown_recovery")
 }
 #[test]
+fn official_three_day_drawdown_reduce_spot() {
+    check_compound_spot("drawdown_reduce")
+}
+#[test]
+fn official_three_day_drawdown_exit_spot() {
+    check_compound_spot("drawdown_exit")
+}
+#[test]
+fn official_three_day_drawdown_reduce_exit_spot() {
+    check_compound_spot("drawdown_reduce_exit")
+}
+#[test]
+fn official_three_day_drawdown_exit_recovery_spot() {
+    check_compound_spot("drawdown_exit_recovery")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }

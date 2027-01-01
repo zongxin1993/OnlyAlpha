@@ -1205,6 +1205,7 @@ pub(super) mod tests {
             "rearm_after_protection",
             "rearm_after_time",
             "rearm_after_signal",
+            "rearm_after_drawdown",
             "fresh_reentry_confirm",
         ] {
             assert!(rules["optional_parameters"].get(key).is_none());
@@ -1281,6 +1282,11 @@ pub(super) mod tests {
             ("drawdown_probe_size_bps", "2000"),
             ("drawdown_probe_max_entries", "2"),
             ("drawdown_repause_bars", "60"),
+            ("drawdown_reduce_bps", "700"),
+            ("drawdown_reduce_close_bps", "5000"),
+            ("drawdown_exit_bps", "900"),
+            ("drawdown_cooldown_bars", "5"),
+            ("drawdown_reentry_size_bps", "6000"),
         ] {
             assert_eq!(rules["optional_parameters"][name], "integer");
             reentry["strategy_parameters"][name] = json!({"integer":value});
