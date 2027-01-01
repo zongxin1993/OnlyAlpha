@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 22] = [
+const CATALOG: [(&str, &str); 26] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -25,6 +25,10 @@ const CATALOG: [(&str, &str); 22] = [
     ("atr_risk_reward", "ATR 止损与 1.5R 止盈"),
     ("risk_ladder", "按初始风险分三档止盈"),
     ("risk_staged", "1R 保本与 2R 移动保护"),
+    ("risk_profit_lock", "2R 后锁定 0.5R 浮盈"),
+    ("risk_trailing", "2R 后按 1R 距离移动保护"),
+    ("risk_step_lock", "1R 保本与两档减仓后锁盈"),
+    ("risk_giveback", "2R 后浮盈回吐四成退出"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -52,7 +56,8 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         "reentry_atr" => "reentry",
         "breakout_risk" => "breakout",
         "partial_ladder" | "partial_staged" | "partial_trailing" | "fixed_risk_reward"
-        | "atr_risk_reward" | "risk_ladder" | "risk_staged" => "partial_profit",
+        | "atr_risk_reward" | "risk_ladder" | "risk_staged" | "risk_profit_lock"
+        | "risk_trailing" | "risk_step_lock" | "risk_giveback" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -164,6 +169,33 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         params["max_daily_entries"] = integer(1);
         params["cooldown_bars"] = integer(2);
         match variant {
+            "risk_profit_lock" => {
+                params["conditions"]["entry"]["confirm_bars"] = json!(3);
+                params["stop_loss_bps"] = integer(3);
+                params["profit_lock_trigger_r_milli"] = integer(2000);
+                params["profit_lock_r_milli"] = integer(500);
+            }
+            "risk_trailing" | "risk_giveback" => {
+                params["stop_loss_bps"] = integer(6);
+                params["trailing_trigger_r_milli"] = integer(2000);
+                if variant == "risk_trailing" {
+                    params["trailing_stop_r_milli"] = integer(1000);
+                } else {
+                    params["trailing_giveback_bps"] = integer(4000);
+                }
+            }
+            "risk_step_lock" => {
+                params["stop_loss_bps"] = integer(6);
+                params["breakeven_trigger_r_milli"] = integer(1000);
+                params["partial_take_profit_r_milli"] = integer(2000);
+                params["partial_close_bps"] = integer(3500);
+                params["second_partial_take_profit_r_milli"] = integer(3000);
+                params["second_partial_close_bps"] = integer(3500);
+                params["profit_lock_after_partial"] = integer(1);
+                params["profit_lock_r_milli"] = integer(500);
+                params["second_profit_lock_after_partial"] = integer(2);
+                params["second_profit_lock_r_milli"] = integer(1500);
+            }
             "fixed_risk_reward" => {
                 params["stop_loss_bps"] = integer(5);
                 params["take_profit_r_milli"] = integer(3000);

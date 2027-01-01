@@ -1226,6 +1226,42 @@ pub(super) mod tests {
         let (subject, _, _) = crate::admission::strategy_view::tests::strategy_fixture();
         let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
         assert_eq!(observed["strategy_parameters"], plan["strategy_parameters"]);
+        let mut protected = plan.clone();
+        protected["strategy_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("trailing_stop_bps");
+        for (key, value) in [
+            ("profit_lock_trigger_r_milli", "1000"),
+            ("profit_lock_r_milli", "500"),
+            ("second_profit_lock_after_partial", "2"),
+            ("second_profit_lock_r_milli", "1500"),
+            ("trailing_stop_r_milli", "1000"),
+        ] {
+            assert_eq!(rules["optional_parameters"][key], "integer");
+            protected["strategy_parameters"][key] = json!({"integer":value});
+        }
+        let locked = freeze(&protected);
+        assert_ne!(locked["definition"], frozen["definition"]);
+        assert_eq!(save_request(&body, locked.clone()), Err(Error::Conflict));
+        let mut current = body.clone();
+        current["preview_fingerprint"] = json!(canonical(&locked).unwrap().1);
+        let saved = save_request(&current, locked).unwrap();
+        let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
+        assert_eq!(
+            observed["strategy_parameters"],
+            protected["strategy_parameters"]
+        );
+        protected["strategy_parameters"]["trailing_giveback_bps"] = json!({"integer":"4000"});
+        assert!(validate_strategy_plan(&protected).is_err());
+        protected["strategy_parameters"]
+            .as_object_mut()
+            .unwrap()
+            .remove("trailing_stop_r_milli");
+        assert_eq!(
+            save_request(&current, freeze(&protected)),
+            Err(Error::Conflict)
+        );
         plan["strategy_parameters"]["take_profit_r_milli"] = json!({"integer":"3200"});
         let edited = freeze(&plan);
         assert_ne!(frozen["definition"], edited["definition"]);

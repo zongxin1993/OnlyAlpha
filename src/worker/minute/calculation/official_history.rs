@@ -687,6 +687,46 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
     )
 }
 
+pub(crate) fn compound_check(name: &str) -> fn(&[&Value]) {
+    match name {
+        "risk_step_lock" => check_step_lock,
+        "risk_ladder" | "risk_staged" => check_partial,
+        v if v.starts_with("partial_") => check_partial,
+        "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward"
+        | "risk_profit_lock" | "risk_trailing" | "risk_giveback" => check_daily,
+        _ => check_compound,
+    }
+}
+
+fn check_step_lock(events: &[&Value]) {
+    let start = (DECEMBER + 2 * DAY_MS) * 1_000_000;
+    let mut orders = events.iter().filter(|e| e["op"] == "ADMIT");
+    let mut fills = events.iter().filter(|e| e["op"] == "FILL");
+    let mut position = bigdecimal::BigDecimal::from(0);
+    // 两地同一段原始分钟行情，首轮在 2R、3R 各减一次，最后按锁盈线退出。
+    for minute in [2, 5, 8, 10] {
+        let order = orders.next().unwrap();
+        let fill = fills.next().unwrap();
+        assert_eq!(order["time"], start + minute * super::MINUTE);
+        assert_eq!(fill["payload"]["order"], order["payload"]["order"]);
+        let request = &order["payload"]["request"];
+        let amount = request["quantity"]["value"]
+            .as_str()
+            .unwrap()
+            .parse::<bigdecimal::BigDecimal>()
+            .unwrap();
+        if minute == 2 {
+            assert_eq!(request["side"], "BUY");
+            position = amount;
+        } else {
+            assert_eq!(request["side"], "SELL");
+            assert!(amount > 0 && amount <= position);
+            position -= amount;
+        }
+    }
+    assert_eq!(position, bigdecimal::BigDecimal::from(0));
+}
+
 pub(crate) fn check_compound(events: &[&Value]) {
     check_rounds(events, 2);
 }
@@ -1013,9 +1053,14 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         model,
     )
     .unwrap();
-    if request["definition"]["params"]
-        .get("take_profit_r_milli")
-        .is_some()
+    if [
+        "take_profit_r_milli",
+        "profit_lock_r_milli",
+        "trailing_stop_r_milli",
+        "trailing_giveback_bps",
+    ]
+    .iter()
+    .any(|k| request["definition"]["params"].get(*k).is_some())
     {
         // 动量只回看一根收盘。ATR 使用当前已闭合值，14 个真实波幅需 15 根成交柱。
         if request["definition"]["params"]

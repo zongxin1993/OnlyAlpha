@@ -4358,6 +4358,16 @@
           "position_quantity": {
             "type": "string"
           },
+          "profit_lock": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProfitLockState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "risk_budget": {
             "type": [
               "string",
@@ -4415,6 +4425,7 @@
           "planned_risk",
           "planned_stop",
           "position_quantity",
+          "profit_lock",
           "risk_budget",
           "risk_progress",
           "stop_loss",
@@ -4451,6 +4462,38 @@
           "preparation_fingerprint",
           "run_id",
           "state"
+        ],
+        "type": "object"
+      },
+      "ProfitLockState": {
+        "additionalProperties": false,
+        "properties": {
+          "first_activated_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "second_activated_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "stop": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "first_activated_ns",
+          "second_activated_ns",
+          "stage",
+          "stop"
         ],
         "type": "object"
       },
@@ -5458,6 +5501,15 @@
           "current_r": {
             "type": "string"
           },
+          "giveback_r": {
+            "type": "string"
+          },
+          "giveback_rate": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "initial_risk_distance": {
             "type": "string"
           },
@@ -5470,6 +5522,8 @@
         },
         "required": [
           "current_r",
+          "giveback_r",
+          "giveback_rate",
           "initial_risk_distance",
           "max_adverse_r",
           "max_favorable_r"
@@ -5561,6 +5615,16 @@
               "null"
             ]
           },
+          "profit_lock": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ProfitLockState"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "risk_budget": {
             "type": [
               "string",
@@ -5605,6 +5669,7 @@
           "initial_stop",
           "planned_risk",
           "planned_stop",
+          "profit_lock",
           "risk_budget",
           "risk_multiple",
           "risk_progress",
@@ -6041,6 +6106,8 @@
           "STOP_LOSS",
           "TRAILING_STOP",
           "BREAKEVEN_STOP",
+          "PROFIT_LOCK",
+          "PROFIT_GIVEBACK",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",

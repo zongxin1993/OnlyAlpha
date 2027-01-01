@@ -15,7 +15,15 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 31] = [
+pub const PARAMETERS: [&str; 39] = [
+    "profit_lock_trigger_r_milli",
+    "profit_lock_after_partial",
+    "profit_lock_r_milli",
+    "second_profit_lock_trigger_r_milli",
+    "second_profit_lock_after_partial",
+    "second_profit_lock_r_milli",
+    "trailing_stop_r_milli",
+    "trailing_giveback_bps",
     "take_profit_r_milli",
     "partial_take_profit_r_milli",
     "second_partial_take_profit_r_milli",
@@ -85,8 +93,24 @@ impl ProfitTrigger {
     }
 }
 
+/// 一档锁盈只选一种启动方式。按成交启动时只认实际减仓档位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockActivation {
+    PeakRiskMilli(i64),
+    AfterPartial(PartialStage),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProfitLock {
+    pub activation: LockActivation,
+    pub retained_r_milli: i64,
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub profit_locks: [Option<ProfitLock>; 2],
+    pub trailing_stop_r_milli: Option<i64>,
+    pub trailing_giveback_bps: Option<i64>,
     pub partial: Option<PartialExit>,
     pub second_partial: Option<PartialExit>,
     pub breakeven_after_partial: Option<PartialStage>,
@@ -131,13 +155,17 @@ impl Management {
             Some(StrategyParameter::Integer(value))
                 if match name {
                     "cancel_on_reverse" => matches!(value, 0 | 1),
-                    "breakeven_after_partial" | "trailing_after_partial" => matches!(value, 0..=2),
+                    "breakeven_after_partial"
+                    | "trailing_after_partial"
+                    | "profit_lock_after_partial"
+                    | "second_profit_lock_after_partial" => matches!(value, 0..=2),
                     "entry_start_minute" => (0..1440).contains(value),
                     "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
-                    "max_position_bps" | "max_daily_loss_bps" | "max_daily_drawdown_bps" => {
-                        (1..=10000).contains(value)
-                    }
+                    "trailing_giveback_bps"
+                    | "max_position_bps"
+                    | "max_daily_loss_bps"
+                    | "max_daily_drawdown_bps" => (1..=10000).contains(value),
                     "stop_loss_bps"
                     | "trailing_stop_bps"
                     | "partial_close_bps"
@@ -203,7 +231,65 @@ impl Management {
                 )),
             }
         };
+        let lock = |trigger, after, retained| -> StrategyResult<_> {
+            let (activation, retained_r_milli) =
+                match (read(trigger)?, activation(after)?, read(retained)?) {
+                    (None, None, None) => return Ok(None),
+                    (Some(n), None, Some(r)) if r < n => (LockActivation::PeakRiskMilli(n), r),
+                    (None, Some(stage), Some(r)) => {
+                        let target = match stage {
+                            PartialStage::First => partial,
+                            PartialStage::Second => second_partial,
+                        }
+                        .ok_or(StrategyError::InvalidDefinition("missing lock stage"))?;
+                        // 按固定基点减仓时，只有固定初始止损可在冻结时换算出档位 R。
+                        let below = match target.trigger {
+                            ProfitTrigger::RiskMilli(n) => r < n,
+                            ProfitTrigger::Bps(n) => read("stop_loss_bps")?.is_some_and(|stop| {
+                                i128::from(r) * i128::from(stop) < i128::from(n) * 1000
+                            }),
+                        };
+                        if !below {
+                            return Err(StrategyError::InvalidDefinition(
+                                "lock must be below partial target",
+                            ));
+                        }
+                        (LockActivation::AfterPartial(stage), r)
+                    }
+                    _ => return Err(StrategyError::InvalidDefinition("invalid profit lock")),
+                };
+            Ok(Some(ProfitLock {
+                activation,
+                retained_r_milli,
+            }))
+        };
+        let first = lock(
+            "profit_lock_trigger_r_milli",
+            "profit_lock_after_partial",
+            "profit_lock_r_milli",
+        )?;
+        let second = lock(
+            "second_profit_lock_trigger_r_milli",
+            "second_profit_lock_after_partial",
+            "second_profit_lock_r_milli",
+        )?;
+        if let Some(next) = second {
+            let prior = first.ok_or(StrategyError::InvalidDefinition(
+                "missing first profit lock",
+            ))?;
+            let ordered = match (prior.activation, next.activation) {
+                (LockActivation::PeakRiskMilli(a), LockActivation::PeakRiskMilli(b)) => a < b,
+                (LockActivation::AfterPartial(a), LockActivation::AfterPartial(b)) => a < b,
+                _ => true,
+            };
+            if !ordered || prior.retained_r_milli >= next.retained_r_milli {
+                return Err(StrategyError::InvalidDefinition("unordered profit locks"));
+            }
+        }
         let policy = Self {
+            profit_locks: [first, second],
+            trailing_stop_r_milli: read("trailing_stop_r_milli")?,
+            trailing_giveback_bps: read("trailing_giveback_bps")?,
             partial,
             second_partial,
             breakeven_after_partial: activation("breakeven_after_partial")?,
@@ -263,7 +349,10 @@ impl Management {
             )
         });
         if (policy.stop_loss_bps.is_some() && policy.stop_atr_milli.is_some())
-            || (policy.trailing_stop_bps.is_some() && policy.trailing_atr_milli.is_some())
+            || policy.trail_distances().into_iter().flatten().count() > 1
+            || (policy.trailing_giveback_bps.is_some()
+                && policy.trailing_trigger.is_none()
+                && policy.trailing_after_partial.is_none())
             || (policy.trailing_trigger.is_some() && !policy.trails())
             || policy
                 .breakeven_offset_bps
@@ -327,21 +416,35 @@ impl Management {
     }
     /// 任一价格触发条件按本轮初始风险计量时，需要固定原开仓单的实际成本。
     pub fn uses_r(self) -> bool {
+        self.profit_locks.iter().any(Option::is_some)
+            || self.trailing_stop_r_milli.is_some()
+            || self.trailing_giveback_bps.is_some()
+            || [
+                self.take_profit,
+                self.partial.map(|p| p.trigger),
+                self.second_partial.map(|p| p.trigger),
+                self.breakeven_trigger,
+                self.trailing_trigger,
+            ]
+            .into_iter()
+            .any(|t| matches!(t, Some(ProfitTrigger::RiskMilli(_))))
+    }
+    fn trail_distances(self) -> [Option<i64>; 4] {
         [
-            self.take_profit,
-            self.partial.map(|p| p.trigger),
-            self.second_partial.map(|p| p.trigger),
-            self.breakeven_trigger,
-            self.trailing_trigger,
+            self.trailing_stop_bps,
+            self.trailing_atr_milli,
+            self.trailing_stop_r_milli,
+            self.trailing_giveback_bps,
         ]
-        .into_iter()
-        .any(|t| matches!(t, Some(ProfitTrigger::RiskMilli(_))))
     }
     fn trails(self) -> bool {
-        self.trailing_stop_bps.is_some() || self.trailing_atr_milli.is_some()
+        self.trail_distances().into_iter().any(|n| n.is_some())
     }
     pub fn needs_peak(self) -> bool {
-        self.trails() || self.breakeven_trigger.is_some() || self.breakeven_after_partial.is_some()
+        self.trails()
+            || self.profit_locks.iter().any(Option::is_some)
+            || self.breakeven_trigger.is_some()
+            || self.breakeven_after_partial.is_some()
     }
     pub fn needs_price(self) -> bool {
         self.partial.is_some()
@@ -352,9 +455,18 @@ impl Management {
     }
     /// 根据已入账的减仓启用保护。持仓内的峰值、计时和入场 ATR 不重置。
     pub fn for_position(mut self, filled: Option<PartialStage>) -> Self {
+        for lock in &mut self.profit_locks {
+            if lock.is_some_and(
+                |v| matches!(v.activation, LockActivation::AfterPartial(s) if Some(s) > filled),
+            ) {
+                *lock = None;
+            }
+        }
         if self.trailing_after_partial > filled {
             self.trailing_stop_bps = None;
             self.trailing_atr_milli = None;
+            self.trailing_stop_r_milli = None;
+            self.trailing_giveback_bps = None;
         }
         if self.breakeven_after_partial > filled {
             self.breakeven_after_partial = None;
@@ -417,13 +529,31 @@ impl Management {
                     )?,
                 )?);
             }
+            for (rule, line) in self.profit_locks.into_iter().zip(&mut levels.profit_locks) {
+                if let Some(rule) = rule {
+                    if let LockActivation::PeakRiskMilli(n) = rule.activation
+                        && !reached(ProfitTrigger::RiskMilli(n))?
+                    {
+                        continue;
+                    }
+                    *line =
+                        Some(ProfitTrigger::RiskMilli(rule.retained_r_milli).price(cost, risk)?);
+                }
+            }
             if self.trails()
                 && match self.trailing_trigger {
                     Some(n) => reached(n)?,
                     None => true,
                 }
             {
-                let gap = if let Some(n) = self.trailing_atr_milli {
+                let gap = if let Some(n) = self.trailing_stop_r_milli {
+                    scaled(risk.ok_or(BAD_PRICE)?, n, "0.001")?
+                } else if let Some(n) = self.trailing_giveback_bps {
+                    if peak <= cost {
+                        return Ok(levels);
+                    }
+                    scaled(&only_subtract(peak, cost)?, n, "0.0001")?
+                } else if let Some(n) = self.trailing_atr_milli {
                     atr_gap(atr, n)?
                 } else {
                     scaled(peak, self.trailing_stop_bps.ok_or(BAD_PRICE)?, "0.0001")?
@@ -434,7 +564,7 @@ impl Management {
         Ok(levels)
     }
 
-    /// 成交可见当根为 0。保护价同时触及时，先初始止损，再保本，再移动止损。
+    /// 成交可见当根为 0。保护价同时触及时，先初始止损，再保本、锁盈和移动止损。
     pub fn exit_reason(
         self,
         held: i64,
@@ -452,11 +582,19 @@ impl Management {
             }
             let levels = self.protection(cost, peak, atr)?;
             for (line, why) in [
-                (levels.stop, "stop-loss"),
-                (levels.breakeven, "breakeven-stop"),
-                (levels.trailing, "trailing-stop"),
+                (levels.stop.as_ref(), "stop-loss"),
+                (levels.breakeven.as_ref(), "breakeven-stop"),
+                (levels.profit_lock(), "profit-lock"),
+                (
+                    levels.trailing.as_ref(),
+                    if self.trailing_giveback_bps.is_some() {
+                        "profit-giveback"
+                    } else {
+                        "trailing-stop"
+                    },
+                ),
             ] {
-                if line.as_ref().is_some_and(|v| close <= v) {
+                if line.is_some_and(|v| close <= v) {
                     return Ok(Some(why));
                 }
             }
@@ -486,6 +624,7 @@ fn atr_gap(atr: Option<&OnlyDecimal>, n: i64) -> StrategyResult<OnlyDecimal> {
 }
 #[derive(Default)]
 pub struct Protection {
+    pub profit_locks: [Option<OnlyDecimal>; 2],
     pub initial_risk_distance: Option<OnlyDecimal>,
     pub stop: Option<OnlyDecimal>,
     pub take: Option<OnlyDecimal>,
@@ -493,10 +632,17 @@ pub struct Protection {
     pub trailing: Option<OnlyDecimal>,
 }
 impl Protection {
+    /// 两档可由不同事件启动，后激活的低档不得降低已生效的保护价。
+    pub fn profit_lock(&self) -> Option<&OnlyDecimal> {
+        self.profit_locks[1]
+            .as_ref()
+            .or(self.profit_locks[0].as_ref())
+    }
     pub fn effective_stop(&self) -> Option<&OnlyDecimal> {
         [
             self.stop.as_ref(),
             self.breakeven.as_ref(),
+            self.profit_lock(),
             self.trailing.as_ref(),
         ]
         .into_iter()

@@ -962,6 +962,22 @@ mod tests {
         check_protected_usdm("risk_staged")
     }
     #[test]
+    fn official_three_day_risk_profit_lock_usdm() {
+        check_protected_usdm("risk_profit_lock")
+    }
+    #[test]
+    fn official_three_day_risk_trailing_usdm() {
+        check_protected_usdm("risk_trailing")
+    }
+    #[test]
+    fn official_three_day_risk_step_lock_usdm() {
+        check_protected_usdm("risk_step_lock")
+    }
+    #[test]
+    fn official_three_day_risk_giveback_usdm() {
+        check_protected_usdm("risk_giveback")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }
@@ -994,16 +1010,7 @@ mod tests {
             "59900",
             "59000",
             |r| calculation::official_history::bind_compound(r, name),
-            if name.starts_with("partial_") || matches!(name, "risk_ladder" | "risk_staged") {
-                calculation::official_history::check_partial
-            } else if matches!(
-                name,
-                "ema_daily" | "macd_session" | "fixed_risk_reward" | "atr_risk_reward"
-            ) {
-                calculation::official_history::check_daily
-            } else {
-                calculation::official_history::check_compound
-            },
+            calculation::official_history::compound_check(name),
         );
         crate::publication::check_signal_page(&result, &projected, true, 3);
     }

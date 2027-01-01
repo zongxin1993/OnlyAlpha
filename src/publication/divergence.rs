@@ -203,6 +203,7 @@ impl Trace {
                 state["stop_loss"],
                 state["take_profit"],
                 state["breakeven_stop"],
+                state["profit_lock"],
                 state["trailing_stop"]
             ]),
         ));
@@ -424,6 +425,32 @@ fn partial_signal_compares_price_and_blocked_spot_target_at_submission() {
     assert_eq!(repriced["partial_exit_ns"], "3");
     let rejected = trace(None, "2").compare(&trace(None, "1")).unwrap();
     assert_eq!(rejected["partial_exit_ns"], "3");
+}
+
+#[cfg(test)]
+#[test]
+fn profit_lock_and_peak_giveback_diverge_on_their_own_bars() {
+    let (mut left, mut right) = (Trace::sample(), Trace::sample());
+    for (trace, stop, lost) in [(&mut left, "101", "0.1"), (&mut right, "102", "0.2")] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"5","reason":"hold",
+            "management":{"profit_lock":{"stage":1,"stop":stop}}}),
+                false,
+            )
+            .unwrap();
+        trace
+            .decision(
+                json!({"timestamp_ns":"6","reason":"hold",
+            "management":{"risk_progress":{"giveback_r":lost}}}),
+                false,
+            )
+            .unwrap();
+    }
+    let difference = left.compare(&right).unwrap();
+    assert_eq!(difference["protection_ns"], "5");
+    assert_eq!(difference["risk_progress_ns"], "6");
+    assert!(difference["signal_ns"].is_null());
 }
 
 #[cfg(test)]

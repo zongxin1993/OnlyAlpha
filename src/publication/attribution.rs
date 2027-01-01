@@ -64,7 +64,7 @@ struct Round {
     breakeven_ns: Value,
     trailing_ns: Value,
     partial_cancel_ns: Value,
-    deferred_trailing: Value,
+    deferred_stop: Value,
     high: Decimal,
     low: Decimal,
 }
@@ -142,15 +142,20 @@ impl Round {
         }
         if !self.partial_cancel_ns.is_null() && self.partial_cancel_ns == row["timestamp_ns"] {
             self.partial_cancel_ns = Value::Null;
-            let line = &state["trailing_stop"];
-            if !line.is_null() && close <= decimal(line)? {
-                self.deferred_trailing = line.clone();
+            for line in [&state["profit_lock"]["stop"], &state["trailing_stop"]] {
+                if !line.is_null() && close <= decimal(line)? {
+                    self.deferred_stop = line.clone();
+                    break;
+                }
             }
         } else if row["reason"] != "cancel-pending"
-            && !(row["reason"] == "trailing-stop" && row["order_status"] == "FILLED")
+            && !(matches!(
+                row["reason"].as_str(),
+                Some("trailing-stop" | "profit-lock" | "profit-giveback")
+            ) && row["order_status"] == "FILLED")
         {
             // 延续的全平单若被拒绝或未成交，之后的新单使用自己的触发线。
-            self.deferred_trailing = Value::Null;
+            self.deferred_stop = Value::Null;
         }
         self.latest = state.clone();
         Ok(())
@@ -163,7 +168,7 @@ impl Round {
         Ok(
             json!({"risk_progress":self.latest["risk_progress"],"entry_atr":self.plan["entry_atr"],"risk_budget":self.plan["risk_budget"],
         "planned_stop":self.plan["planned_stop"],"planned_risk":self.plan["planned_risk"],
-        "initial_stop":self.initial_stop,"effective_stop":self.latest["effective_stop"],
+        "initial_stop":self.initial_stop,"effective_stop":self.latest["effective_stop"],"profit_lock":self.latest["profit_lock"],
         "breakeven_stop":self.latest["breakeven_stop"],"trailing_stop":self.latest["trailing_stop"],
         "breakeven_activated_ns":self.breakeven_ns,"trailing_activated_ns":self.trailing_ns,
         "risk_multiple":outcome.as_ref().map(|v|v.0.to_plain_string()),"excess_loss":outcome.as_ref().map(|v|amount(&v.1))}),
@@ -209,10 +214,13 @@ impl Round {
                 Some("take-profit") => &state["take_profit"],
                 Some("stop-loss") => &state["stop_loss"],
                 Some("breakeven-stop") => &state["breakeven_stop"],
-                Some("trailing-stop") if !self.deferred_trailing.is_null() => {
-                    &self.deferred_trailing
+                Some("trailing-stop" | "profit-lock" | "profit-giveback")
+                    if !self.deferred_stop.is_null() =>
+                {
+                    &self.deferred_stop
                 }
-                Some("trailing-stop") => &state["trailing_stop"],
+                Some("profit-lock") => &state["profit_lock"]["stop"],
+                Some("trailing-stop" | "profit-giveback") => &state["trailing_stop"],
                 _ => &Value::Null,
             },
         };
@@ -525,10 +533,14 @@ fn partial_exit_preserves_open_tail_and_accounts_for_both_funding_periods() {
 #[test]
 fn trailing_exit_uses_the_first_breached_line_only_for_the_deferred_order() {
     // 受控分钟回调，初仓成本 100、1R 为 2，挂出部分卖单后触发保护，确认时反弹。
-    for (reason, retry) in [
-        ("partial-exit-cancel", false),
-        ("pending-timeout", false),
-        ("partial-exit-cancel", true),
+    for (reason, retry, cause) in [
+        ("partial-exit-cancel", false, "trailing-stop"),
+        ("pending-timeout", false, "trailing-stop"),
+        ("partial-exit-cancel", true, "trailing-stop"),
+        ("partial-exit-cancel", false, "profit-lock"),
+        ("pending-timeout", true, "profit-lock"),
+        ("pending-timeout", false, "profit-giveback"),
+        ("partial-exit-cancel", true, "profit-giveback"),
     ] {
         let mut round = Round::default();
         round
@@ -539,23 +551,34 @@ fn trailing_exit_uses_the_first_breached_line_only_for_the_deferred_order() {
             .unwrap();
         let held = Decimal::from(2);
         let row = |at: &str, why: &str, close: &str, line: &str| {
-            json!({
+            let mut value = json!({
                 "timestamp_ns":at,"reason":why,
                 "management":{"average_cost":"100","close":close,"trailing_stop":line,
                     "risk_progress":{"initial_risk_distance":"2"}}
-            })
+            });
+            if cause == "profit-lock" {
+                value["management"]["profit_lock"] = json!({"stop":line});
+                value["management"]["trailing_stop"] = Value::Null;
+            }
+            value
         };
-        let mut partial = row("1", "partial-take-profit", "102", "100.98");
+        // 峰值从 102 抬升到 104。分别按浮盈回吐 40%、锁住 0.5R/1.5R 或距峰值 1% 取线。
+        let (first, first_r, raised, raised_r) = match cause {
+            "profit-giveback" => ("101.2", "0.6", "102.4", "1.2"),
+            "profit-lock" => ("101", "0.5", "103", "1.5"),
+            _ => ("100.98", "0.49", "102.96", "1.48"),
+        };
+        let mut partial = row("1", "partial-take-profit", "102", first);
         partial["lifecycle"] = json!({"cancel_requested_ns":"2"});
         round.observe(&partial, &held).unwrap();
         round
-            .observe(&row("2", reason, "100.5", "100.98"), &held)
+            .observe(&row("2", reason, "100.5", first), &held)
             .unwrap();
-        let mut exit = row("3", "trailing-stop", "104", "102.96");
+        let mut exit = row("3", cause, "104", raised);
         if retry {
             exit["order_status"] = json!("REJECTED");
             round.observe(&exit, &held).unwrap();
-            exit = row("4", "trailing-stop", "102", "102.96");
+            exit = row("4", cause, "102", raised);
         }
         exit["order_status"] = json!("FILLED");
         round.observe(&exit, &held).unwrap();
@@ -567,11 +590,18 @@ fn trailing_exit_uses_the_first_breached_line_only_for_the_deferred_order() {
             .unwrap();
         assert_eq!(
             round.exit["trigger_price"],
-            if retry { "102.96" } else { "100.98" }
+            if retry { raised } else { first }
         );
-        assert_eq!(round.exit["trigger_r"], if retry { "1.48" } else { "0.49" });
+        assert_eq!(
+            round.exit["trigger_r"],
+            if retry { raised_r } else { first_r }
+        );
         assert_eq!(round.exit["fill_r"], "4.6");
-        assert_eq!(round.latest["trailing_stop"], "102.96");
+        if cause == "profit-lock" {
+            assert_eq!(round.latest["profit_lock"]["stop"], raised);
+        } else {
+            assert_eq!(round.latest["trailing_stop"], raised);
+        }
     }
 }
 

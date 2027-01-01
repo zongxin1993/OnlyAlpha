@@ -1210,8 +1210,17 @@ record!(RiskProgress {
     current_r: String,
     max_favorable_r: String,
     max_adverse_r: String,
+    giveback_r: String,
+    giveback_rate: Option<String>,
+});
+record!(ProfitLockState {
+    stage: u8,
+    stop: String,
+    first_activated_ns: Option<String>,
+    second_activated_ns: Option<String>,
 });
 record!(PositionManagement{
+    profit_lock:Option<ProfitLockState>,
     risk_progress:Option<RiskProgress>,
     partial_exit:Option<PartialExitState>,
     entry_control:Option<EntryControl>,
@@ -1261,6 +1270,8 @@ pub(super) enum SignalFilter {
     StopLoss,
     TrailingStop,
     BreakevenStop,
+    ProfitLock,
+    ProfitGiveback,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1401,6 +1412,7 @@ record!(BacktestHistory {
 });
 report_page_query!(BacktestAnalysisQuery);
 record!(RoundRisk{
+    profit_lock:Option<ProfitLockState>,
     risk_progress:Option<RiskProgress>,
     entry_atr:Option<String>,risk_budget:Option<String>,planned_stop:Option<String>,planned_risk:Option<String>,
     initial_stop:Option<String>,effective_stop:Option<String>,breakeven_stop:Option<String>,trailing_stop:Option<String>,

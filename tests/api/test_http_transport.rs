@@ -920,7 +920,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert_eq!(schemas["SignalFilter"]["enum"], json!([
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
-                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
+                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","PROFIT_LOCK","PROFIT_GIVEBACK","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
                     "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED","PARTIAL_TAKE_PROFIT","SECOND_PARTIAL_TAKE_PROFIT","PARTIAL_EXIT_CANCEL"
                 ]));
             fields("SignalSummary", &[
@@ -1262,10 +1262,11 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     fields("GroupEvidence",&["mode","matched","items","confirmed_bars","required_bars","triggered"]);
     fields("PartialExitState",&["initial_quantity","reduced_quantity","stages"]);
     fields("PartialExitStage",&["stage","trigger_price","cumulative_close_bps","filled_ns"]);
-    fields("RiskProgress", &["initial_risk_distance","current_r","max_favorable_r","max_adverse_r"]);
+    fields("RiskProgress", &["initial_risk_distance","current_r","max_favorable_r","max_adverse_r","giveback_r","giveback_rate"]);
+    fields("ProfitLockState", &["stage","stop","first_activated_ns","second_activated_ns"]);
     fields("TradeLeg", &["signal","trade","amount","trigger_price","trigger_r","fill_r"]);
-    fields("RoundRisk", &["risk_progress","entry_atr","risk_budget","planned_stop","planned_risk","initial_stop","effective_stop","breakeven_stop","trailing_stop","breakeven_activated_ns","trailing_activated_ns","risk_multiple","excess_loss"]);
-    fields("PositionManagement",&["risk_progress","partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
+    fields("RoundRisk", &["profit_lock","risk_progress","entry_atr","risk_budget","planned_stop","planned_risk","initial_stop","effective_stop","breakeven_stop","trailing_stop","breakeven_activated_ns","trailing_activated_ns","risk_multiple","excess_loss"]);
+    fields("PositionManagement",&["profit_lock","risk_progress","partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
     fields("EntryControl", &["daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
         "active_rules","started_rules","ended_rules","paused_since_ns","resumed","blocked","cancel_requested"]);
     fields("EntryControlTotals", &["pauses","paused_bars","resumptions","blocked_entries","cancel_requests"]);
