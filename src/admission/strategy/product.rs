@@ -49,7 +49,9 @@ pub(crate) fn strategy_requirements(target: &Value) -> Result<Value> {
         result["optional_parameters"] = json!({"open_threshold":"decimal","close_threshold":"decimal","signal_direction":"integer"});
     }
     for name in onlyalpha_strategy::management::PARAMETERS {
-        if !is_conditional(entry) && name.ends_with("_atr_milli") {
+        if !is_conditional(entry)
+            && onlyalpha_strategy::management::Management::requires_conditions(name)
+        {
             continue;
         }
         result["optional_parameters"][name] = json!("integer");
@@ -1194,6 +1196,25 @@ pub(super) mod tests {
     fn risk_prices_freeze_in_the_preview_and_reject_stale_saves() {
         let (mut plan, sources) = inputs();
         let rules = strategy_requirements(&plan["target"]).unwrap();
+        let mut target = plan["target"].clone();
+        target["entry_point"] = json!(SPOT_CONDITIONAL_ENTRY);
+        let conditional = strategy_requirements(&target).unwrap();
+        for key in [
+            "rearm_after_stop",
+            "rearm_after_take_profit",
+            "rearm_after_protection",
+            "rearm_after_time",
+            "rearm_after_signal",
+            "fresh_reentry_confirm",
+        ] {
+            assert!(rules["optional_parameters"].get(key).is_none());
+            assert_eq!(conditional["optional_parameters"][key], "integer");
+            for value in ["0", "1"] {
+                let mut invalid = plan.clone();
+                invalid["strategy_parameters"][key] = json!({"integer":value});
+                assert!(validate_strategy_plan(&invalid).is_err());
+            }
+        }
         for (key, n) in [
             ("partial_take_profit_r_milli", "1000"),
             ("partial_close_bps", "3000"),
@@ -1226,6 +1247,31 @@ pub(super) mod tests {
         let (subject, _, _) = crate::admission::strategy_view::tests::strategy_fixture();
         let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
         assert_eq!(observed["strategy_parameters"], plan["strategy_parameters"]);
+        let mut reentry = plan.clone();
+        for (name, value) in [
+            ("stop_cooldown_bars", "10"),
+            ("take_profit_cooldown_bars", "0"),
+            ("protection_cooldown_bars", "5"),
+            ("time_cooldown_bars", "4"),
+            ("signal_cooldown_bars", "2"),
+            ("recovery_r_milli", "500"),
+            ("recovery_confirm_bars", "2"),
+            ("pullback_bps", "10"),
+            ("pullback_confirm_bars", "3"),
+        ] {
+            assert_eq!(rules["optional_parameters"][name], "integer");
+            reentry["strategy_parameters"][name] = json!({"integer":value});
+        }
+        let preview = freeze(&reentry);
+        assert_eq!(save_request(&body, preview.clone()), Err(Error::Conflict));
+        let mut request = body.clone();
+        request["preview_fingerprint"] = json!(canonical(&preview).unwrap().1);
+        let saved = save_request(&request, preview).unwrap();
+        let observed = status(json!({"draft":draft(&subject,&saved)})).unwrap();
+        assert_eq!(
+            observed["strategy_parameters"],
+            reentry["strategy_parameters"]
+        );
         let mut timed = plan.clone();
         for (name, value) in [
             ("progress_check_bars", "10"),

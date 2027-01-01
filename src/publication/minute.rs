@@ -176,6 +176,16 @@ pub(crate) fn check_signal_page(
     };
     let params = &input["definition"]["params"];
     if [
+        "stop_cooldown_bars",
+        "rearm_after_time",
+        "recovery_r_milli",
+        "pullback_bps",
+    ]
+    .iter()
+    .any(|k| params.get(*k).is_some())
+    {
+        check_reentry(&rows, &members, &verified_stats(), params, perpetual);
+    } else if [
         "progress_check_bars",
         "stagnation_bars",
         "partial_timeout_bars",
@@ -957,6 +967,120 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_reentry(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    use analysis::decimal as amount;
+    // 两份官方 12 月 3 日起始分钟序列，逐根核对首轮意图、实际成交、解禁与下一次开仓。
+    let recovery = params.get("recovery_r_milli").is_some();
+    let pullback = params.get("pullback_bps").is_some();
+    let confirm = params.get("rearm_after_time").is_some();
+    let (buy, sell, release, next, cause) = if recovery {
+        (6, 8, 19, if perpetual { 27 } else { 24 }, "stop-loss")
+    } else if pullback {
+        (1, 4, 9, if perpetual { 11 } else { 10 }, "take-profit")
+    } else if confirm {
+        (2, 4, 7, if perpetual { 12 } else { 11 }, "max-holding")
+    } else {
+        (1, 3, 7, 7, "take-profit")
+    };
+    let state = |i: usize| &rows[i]["management"]["reentry"];
+    let flat = sell + 1;
+    assert_eq!(rows[buy]["action"], "BUY");
+    assert_eq!(rows[sell]["reason"], cause);
+    assert!(state(sell).is_null());
+    let sale = &rows[sell]["trades"][0];
+    assert_eq!(sale["applied_ns"], rows[flat]["timestamp_ns"]);
+    assert_eq!(state(flat)["exit_reason"], cause);
+    assert_eq!(state(flat)["exit_ns"], sale["applied_ns"]);
+    let price = amount(&sale["price"]).unwrap();
+    assert_eq!(amount(&state(flat)["exit_price"]).unwrap(), price);
+    assert_eq!(
+        state(flat)["cooldown_remaining"],
+        if !recovery && !pullback && !confirm {
+            "2"
+        } else {
+            "1"
+        }
+    );
+    for i in flat..release {
+        assert!(state(i)["released_ns"].is_null() && !state(i)["blocked_reason"].is_null());
+    }
+    if recovery || pullback {
+        let q = |v: &str| v.parse::<BigDecimal>().unwrap();
+        let (key, line) = if recovery {
+            let initial = amount(&rows[buy]["trades"][0]["price"]).unwrap();
+            ("recovery_price", price + initial * q("0.0005") * q("0.5"))
+        } else {
+            ("pullback_price", price * q("0.9996"))
+        };
+        assert_eq!(amount(&state(flat)[key]).unwrap(), line);
+        assert_eq!(
+            rows[flat + 2]["conditions"]["no_signal_reason"],
+            if recovery {
+                "REENTRY_RECOVERY"
+            } else {
+                "REENTRY_PULLBACK"
+            }
+        );
+        assert_eq!(
+            state(release)["price_confirmed_ns"],
+            rows[release]["timestamp_ns"]
+        );
+        let mut streak = 0;
+        for row in &rows[flat..=release] {
+            let close = amount(&row["management"]["close"]).unwrap();
+            let hit = if recovery {
+                close >= line
+            } else {
+                close <= line
+            };
+            streak = if hit { streak + 1 } else { 0 };
+            assert_eq!(
+                row["management"]["reentry"]["confirmed_bars"],
+                streak.to_string()
+            );
+        }
+    }
+    if confirm {
+        assert_eq!(rows[flat]["conditions"]["waiting_for_reset"], true);
+        assert_eq!(rows[flat + 1]["conditions"]["waiting_for_reset"], false);
+        assert_eq!(rows[next]["conditions"]["entry"]["confirmed_bars"], 2);
+    }
+    assert_eq!(state(release)["released_ns"], rows[release]["timestamp_ns"]);
+    assert!(rows[flat..next].iter().all(|r| r["order_id"].is_null()));
+    assert_eq!(rows[next]["action"], "BUY");
+    assert_eq!(rows[next]["order_status"], "FILLED");
+    let applied = &rows[next]["trades"][0]["applied_ns"];
+    let entered = rows
+        .iter()
+        .position(|r| r["timestamp_ns"] == *applied)
+        .unwrap();
+    assert!(entered > next && entered < 1440 && state(entered).is_null());
+    assert_eq!(
+        rows[entered]["management"]["entry_control"]["daily_entries"],
+        "2"
+    );
+    crate::http::assert_signal_row(&rows[flat]);
+    let page = signals::rows(
+        members,
+        stats,
+        flat..release + 1,
+        signals::Projection::Detail,
+    )
+    .unwrap();
+    assert_eq!(page, rows[flat..=release]);
+    for (filter, i) in [("REENTRY_BLOCKED", flat), ("REENTRY_RELEASED", release)] {
+        let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(page["items"][0]["timestamp_ns"], rows[i]["timestamp_ns"]);
+    }
 }
 
 #[cfg(test)]

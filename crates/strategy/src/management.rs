@@ -5,6 +5,7 @@ use crate::{
         StrategyResult,
     },
     partial::{PartialExit, PartialStage},
+    reentry::{AfterExit, PriceCheck, Reentry, ReentryClock},
     timing::{HoldingClock, ProgressTarget, Stagnation, TimeExits},
     weighted::LongAction,
 };
@@ -16,7 +17,24 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 48] = [
+pub const PARAMETERS: [&str; 65] = [
+    "stop_cooldown_bars",
+    "take_profit_cooldown_bars",
+    "protection_cooldown_bars",
+    "time_cooldown_bars",
+    "signal_cooldown_bars",
+    "rearm_after_stop",
+    "rearm_after_take_profit",
+    "rearm_after_protection",
+    "rearm_after_time",
+    "rearm_after_signal",
+    "fresh_reentry_confirm",
+    "recovery_bps",
+    "recovery_r_milli",
+    "recovery_confirm_bars",
+    "pullback_bps",
+    "pullback_r_milli",
+    "pullback_confirm_bars",
     "progress_check_bars",
     "progress_min_r_milli",
     "second_progress_check_bars",
@@ -90,16 +108,22 @@ impl ProfitTrigger {
         cost: &OnlyDecimal,
         risk: Option<&OnlyDecimal>,
     ) -> StrategyResult<OnlyDecimal> {
-        let delta = match self {
-            Self::Bps(n) => scaled(cost, n, "0.0001")?,
+        Ok(only_add(cost, &self.distance(cost, risk)?)?)
+    }
+    pub(crate) fn distance(
+        self,
+        cost: &OnlyDecimal,
+        risk: Option<&OnlyDecimal>,
+    ) -> StrategyResult<OnlyDecimal> {
+        match self {
+            Self::Bps(n) => scaled(cost, n, "0.0001"),
             Self::RiskMilli(n) => scaled(
                 risk.filter(|r| !r.is_negative() && !r.is_zero())
                     .ok_or(BAD_PRICE)?,
                 n,
                 "0.001",
-            )?,
-        };
-        Ok(only_add(cost, &delta)?)
+            ),
+        }
     }
 }
 
@@ -118,6 +142,7 @@ pub struct ProfitLock {
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
+    pub reentry: Reentry,
     pub time_exits: TimeExits,
     pub profit_locks: [Option<ProfitLock>; 2],
     pub trailing_stop_r_milli: Option<i64>,
@@ -165,7 +190,18 @@ impl Management {
             None => Ok(None),
             Some(StrategyParameter::Integer(value))
                 if match name {
-                    "cancel_on_reverse" => matches!(value, 0 | 1),
+                    "stop_cooldown_bars"
+                    | "take_profit_cooldown_bars"
+                    | "protection_cooldown_bars"
+                    | "time_cooldown_bars"
+                    | "signal_cooldown_bars" => *value >= 0,
+                    "rearm_after_stop"
+                    | "rearm_after_take_profit"
+                    | "rearm_after_protection"
+                    | "rearm_after_time"
+                    | "rearm_after_signal"
+                    | "fresh_reentry_confirm"
+                    | "cancel_on_reverse" => matches!(value, 0 | 1),
                     "breakeven_after_partial"
                     | "stagnation_after_partial"
                     | "trailing_after_partial"
@@ -178,7 +214,8 @@ impl Management {
                     | "max_position_bps"
                     | "max_daily_loss_bps"
                     | "max_daily_drawdown_bps" => (1..=10000).contains(value),
-                    "stop_loss_bps"
+                    "pullback_bps"
+                    | "stop_loss_bps"
                     | "trailing_stop_bps"
                     | "partial_close_bps"
                     | "second_partial_close_bps" => (1..10000).contains(value),
@@ -343,7 +380,33 @@ impl Management {
                 "missing partial timeout stage",
             ));
         }
+        let after = |bars, rearm| -> StrategyResult<_> {
+            Ok(AfterExit {
+                cooldown: read(bars)?,
+                rearm: read(rearm)? == Some(1),
+            })
+        };
+        let check = |bps, risk, bars| -> StrategyResult<_> {
+            match (trigger(bps, risk)?, read(bars)?) {
+                (None, None) => Ok(None),
+                (Some(distance), n) => Ok(Some(PriceCheck {
+                    distance,
+                    bars: n.unwrap_or(1),
+                })),
+                _ => Err(StrategyError::InvalidDefinition("missing reentry price")),
+            }
+        };
         let policy = Self {
+            reentry: Reentry {
+                stop: after("stop_cooldown_bars", "rearm_after_stop")?,
+                take_profit: after("take_profit_cooldown_bars", "rearm_after_take_profit")?,
+                protection: after("protection_cooldown_bars", "rearm_after_protection")?,
+                time: after("time_cooldown_bars", "rearm_after_time")?,
+                signal: after("signal_cooldown_bars", "rearm_after_signal")?,
+                fresh_confirm: read("fresh_reentry_confirm")? == Some(1),
+                recovery: check("recovery_bps", "recovery_r_milli", "recovery_confirm_bars")?,
+                pullback: check("pullback_bps", "pullback_r_milli", "pullback_confirm_bars")?,
+            },
             time_exits: TimeExits {
                 progress: [first_check, second_check],
                 stagnation,
@@ -385,7 +448,15 @@ impl Management {
                 "loss limit and cooldown required together",
             ));
         }
-        if policy.uses_r() && policy.stop_loss_bps.is_none() && policy.stop_atr_milli.is_none() {
+        if policy.reentry.pullback.is_some() && policy.take_profit.is_none() {
+            return Err(StrategyError::InvalidDefinition(
+                "pullback requires take profit",
+            ));
+        }
+        if (policy.uses_r() || policy.reentry.recovery.is_some())
+            && policy.stop_loss_bps.is_none()
+            && policy.stop_atr_milli.is_none()
+        {
             return Err(StrategyError::InvalidDefinition(
                 "R trigger requires an initial stop",
             ));
@@ -435,12 +506,26 @@ impl Management {
         }
         Ok(policy)
     }
+    /// 条件策略专属参数按键判定。显式传入关闭值也需要对应的条件计划。
+    pub fn requires_conditions(name: &str) -> bool {
+        matches!(
+            name,
+            "stop_atr_milli"
+                | "trailing_atr_milli"
+                | "rearm_after_stop"
+                | "rearm_after_take_profit"
+                | "rearm_after_protection"
+                | "rearm_after_time"
+                | "rearm_after_signal"
+                | "fresh_reentry_confirm"
+        )
+    }
     pub fn validate_plan(params: &BTreeMap<String, StrategyParameter>) -> StrategyResult<Self> {
         let policy = Self::parse(params)?;
         let risk = params
             .values()
             .any(|p| matches!(p, StrategyParameter::RiskBps(_)));
-        if (policy.uses_atr()
+        if (params.keys().any(|k| Self::requires_conditions(k))
             && !matches!(
                 params.get("conditions"),
                 Some(StrategyParameter::Conditions(_))
@@ -478,7 +563,8 @@ impl Management {
     }
     /// 任一价格触发条件按本轮初始风险计量时，需要固定原开仓单的实际成本。
     pub fn uses_r(self) -> bool {
-        self.time_exits.needs_opening_high(0)
+        self.reentry.needs_r()
+            || self.time_exits.needs_opening_high(0)
             || self.profit_locks.iter().any(Option::is_some)
             || self.trailing_stop_r_milli.is_some()
             || self.trailing_giveback_bps.is_some()
@@ -511,7 +597,8 @@ impl Management {
             || self.breakeven_after_partial.is_some()
     }
     pub fn needs_price(self) -> bool {
-        self.partial.is_some()
+        self.reentry.enabled()
+            || self.partial.is_some()
             || self.take_profit.is_some()
             || self.stop_loss_bps.is_some()
             || self.uses_atr()
@@ -807,6 +894,8 @@ impl PartialPosition {
 /// 单策略、单标的的有序回调。调用方保证仓位与委托均来自本策略的同一执行链，
 /// 两次回调间不能混入外部成交。正式受理与成交身份由执行端口核对。
 pub struct OrderClock {
+    reentry: ReentryClock,
+    managed_exit: Option<&'static str>,
     risk_cost: Option<OnlyDecimal>,
     mode: ExitMode,
     partial: Option<PartialPosition>,
@@ -819,6 +908,8 @@ pub struct OrderClock {
 impl OrderClock {
     pub fn new(mode: ExitMode) -> Self {
         Self {
+            reentry: ReentryClock::default(),
+            managed_exit: None,
             risk_cost: None,
             mode,
             partial: None,
@@ -830,12 +921,33 @@ impl OrderClock {
         }
     }
 
+    /// 在本根条件计算前关联执行端已经核实的成交。没有清仓成交时传 None。
+    pub fn prepare_reentry(
+        &mut self,
+        rules: Management,
+        at: i64,
+        close: &OnlyDecimal,
+        cost: Option<&OnlyDecimal>,
+        exit: Option<crate::reentry::ClosingFill>,
+    ) -> StrategyResult<Option<&crate::reentry::ReentryState>> {
+        let cost = cost.map(|p| self.risk_cost.as_ref().unwrap_or(p));
+        self.reentry
+            .advance(rules, at, close, cost, self.entry_atr.as_ref(), exit)?;
+        Ok(self.reentry.state())
+    }
+
+    /// 最近一次 apply 由宿主实际触发的清仓原因。策略自己的原因文本不参与分类。
+    pub fn managed_exit(&self) -> Option<&'static str> {
+        self.managed_exit
+    }
+
     pub fn apply(
         &mut self,
         rules: Management,
         ctx: &InstrumentContext<'_>,
         decision: InstrumentDecision,
     ) -> StrategyResult<InstrumentDecision> {
+        self.managed_exit = None;
         let long = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
         let opening = ctx.open_orders.iter().find(|order| {
             &order.instrument == ctx.instrument
@@ -885,6 +997,9 @@ impl OrderClock {
             i64::try_from(ctx.time.as_of.unix_nanos())
                 .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))
         };
+        if rules.reentry.enabled() && !self.reentry.prepared(minute_time()?) {
+            return Err(StrategyError::InvalidInput("missing reentry observation"));
+        }
         let entry_block = if rules.manages_entries() {
             self.entries
                 .advance(
@@ -913,7 +1028,9 @@ impl OrderClock {
                     .advance(rules, at, close, cost, self.entry_atr.as_ref(), filled)?;
             }
         } else if self.holding.held.is_some() {
-            self.cooldown = rules.cooldown_bars.unwrap_or_default();
+            if !rules.reentry.enabled() {
+                self.cooldown = rules.cooldown_bars.unwrap_or_default();
+            }
             self.holding = HoldingClock::default();
         }
         let order = match ctx.open_orders {
@@ -957,6 +1074,8 @@ impl OrderClock {
                 .order_intent()
                 .and_then(|intent| intent.execution_intent())
                 .is_some_and(|execution| !execution.reduces_exposure());
+        // 归零时可能仍有未成交的增仓单。已确认的单子沿用风险撤单，未知单只观察。
+        let reentry_block = self.reentry.state().and_then(|s| s.block());
         let blocked = if increasing && single_entry && (long.is_some() || opening.is_some()) {
             Some(if rules.partial.is_some() {
                 "partial-no-increase"
@@ -964,7 +1083,7 @@ impl OrderClock {
                 "risk-no-increase"
             })
         } else {
-            entry_block.filter(|_| increasing)
+            entry_block.or(reentry_block).filter(|_| increasing)
         };
         if let Some(order) = order {
             if let Some(previous) = &mut self.pending
@@ -1033,7 +1152,7 @@ impl OrderClock {
                 }
                 return InstrumentDecision::hold("partial-pending");
             }
-            if !order.reduces_exposure && entry_block.is_some() {
+            if !order.reduces_exposure && (entry_block.is_some() || reentry_block.is_some()) {
                 pending.cancelling = true;
                 return Ok(InstrumentDecision::cancel_risk_entry());
             }
@@ -1063,6 +1182,9 @@ impl OrderClock {
             self.cooldown -= 1;
             return InstrumentDecision::hold("cooldown");
         }
+        if let Some(reason) = reentry_block {
+            return InstrumentDecision::hold(reason);
+        }
         if rules.uses_atr() && long.is_none() {
             self.entry_atr = if decision.quantity().is_some_and(|q| !q.is_zero())
                 || decision.order_intent().is_some()
@@ -1082,11 +1204,13 @@ impl OrderClock {
             && let Some(reason) = deferred_exit.or(exit)
         {
             let action = LongAction::Close(p.quantity().clone());
-            return if self.mode == ExitMode::SpotTarget {
+            let close = if self.mode == ExitMode::SpotTarget {
                 action.spot_decision(ctx, [reason; 3])
             } else {
                 action.contract_decision(ctx, [reason; 3])
-            };
+            }?;
+            self.managed_exit = Some(reason);
+            return Ok(close);
         }
         if let (Some(p), Some(state)) = (long, self.partial.as_mut())
             // 数量异常回升时不能按回升后的持仓重复卖出。
@@ -1279,6 +1403,50 @@ mod tests {
             if minute == 5 {
                 assert!(decision.quantity().unwrap().is_zero());
             }
+        }
+        // 清仓时仍有一张增险单，先观察未知状态，确认可撤后只撤一次。
+        let mut guarded = OrderClock::new(ExitMode::SpotTarget);
+        let mut reentry = Management::default();
+        reentry.reentry.signal.cooldown = Some(3);
+        guarded
+            .prepare_reentry(reentry, 0, &cash, Some(&cash), None)
+            .unwrap();
+        let mut active = order.clone();
+        active.filled_quantity = "0".parse().unwrap();
+        active.status = OpenOrderStatus::Known(OnlyOrderStatus::Accepted);
+        for (minute, pending, reason) in [
+            (1, Some(&unknown), "order-unconfirmed"),
+            (2, Some(&active), "risk-entry-cancel"),
+            (3, Some(&active), "cancel-pending"),
+            (4, None, "open"),
+        ] {
+            let ns = minute * 60_000_000_000_i64;
+            let at = OnlyTimestamp::from_unix_nanos(ns.into());
+            let current = InstrumentContext {
+                time: DecisionTime {
+                    as_of: &at,
+                    visible_until: &at,
+                    calendar_version: "test",
+                },
+                position: None,
+                open_orders: pending.map_or(&[][..], std::slice::from_ref),
+                ..ctx
+            };
+            guarded
+                .prepare_reentry(
+                    reentry,
+                    ns,
+                    &cash,
+                    None,
+                    (minute == 1).then(|| crate::reentry::ClosingFill {
+                        reason: "signal-exit".into(),
+                        price: cash.clone(),
+                    }),
+                )
+                .unwrap();
+            let action = guarded.apply(reentry, &current, buy()).unwrap();
+            assert_eq!(action.reason(), reason);
+            assert_eq!(action.cancel_reason().is_some(), minute == 2);
         }
         let trailing = Management {
             trailing_stop_bps: Some(100),

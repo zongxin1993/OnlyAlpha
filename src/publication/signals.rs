@@ -78,14 +78,16 @@ fn project(
         ensure(trades.insert(id, trade).is_none())?;
     }
     let mut orders = std::collections::BTreeSet::new();
+    let mut attached = 0;
     let mut accept = |mut signal: Signal| {
         let at = times.next().ok_or(Error::MissingEvidence)?;
         ensure(text(&signal.row["timestamp_ns"])?.parse::<i64>() == Ok(at))?;
         if !signal.row["order_id"].is_null() {
             let order = text(&signal.row["order_id"])?;
             ensure(orders.insert(order.to_owned()))?;
-            if let Some(trade) = trades.remove(order) {
-                signal.attach(trade)?;
+            if let Some(trade) = trades.get(order) {
+                signal.attach(trade.clone())?;
+                attached += 1;
             }
         }
         let mut row = signal.finish()?;
@@ -99,6 +101,7 @@ fn project(
             range.clone(),
             profile == MINUTE_SPOT_PROFILE,
             projection,
+            &trades,
             &mut accept,
         )?,
         None => next_open(
@@ -109,7 +112,7 @@ fn project(
         )?,
         _ => return Err(Error::Integrity),
     }
-    ensure(times.next().is_none() && (range.len() != bars || trades.is_empty()))
+    ensure(times.next().is_none() && (range.len() != bars || attached == trades.len()))
 }
 
 fn explain(row: &mut Value) -> Result<()> {
@@ -199,6 +202,11 @@ impl Totals {
             "PROGRESS_TIMEOUT" => row["reason"] == "progress-timeout",
             "PROFIT_STAGNATION" => row["reason"] == "profit-stagnation",
             "PARTIAL_TIMEOUT" => row["reason"] == "partial-timeout",
+            "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
+            "REENTRY_RELEASED" => {
+                !row["timestamp_ns"].is_null()
+                    && row["management"]["reentry"]["released_ns"] == row["timestamp_ns"]
+            }
             "TRAILING_STOP" => row["reason"] == "trailing-stop",
             "COOLDOWN" => row["reason"] == "cooldown",
             "ENTRY_RISK" => {
@@ -479,6 +487,8 @@ pub(super) fn price_r(
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
+    reentry: onlyalpha_strategy::reentry::ReentryClock,
+    closing: Option<(i64, onlyalpha_strategy::reentry::ClosingFill)>,
     lock_times: [Option<i64>; 2],
     initial_quantity: Option<OnlyDecimal>,
     first_at: Option<i64>,
@@ -550,7 +560,7 @@ impl HoldingTrace {
                 self.holding = HoldingClock::default();
                 self.trough = None;
                 self.lock_times = [None; 2];
-                if row["decision"]["reason"] == "cooldown" {
+                if !rules.reentry.enabled() && row["decision"]["reason"] == "cooldown" {
                     ensure(self.remaining > 0)?;
                     self.remaining -= 1;
                 }
@@ -568,6 +578,37 @@ impl HoldingTrace {
             _ => return Err(Error::Integrity),
         };
         let show = |n: &OnlyDecimal| n.as_big_decimal().normalized().to_plain_string();
+        let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+        // 成交按原单关联，只在入账当根使用。分页仍从首柱推进，禁止从下单时刻预知成交价。
+        let exit = if self.closing.as_ref().is_some_and(|(ns, _)| *ns <= at) {
+            let (ns, sale) = self.closing.take().ok_or(Error::Integrity)?;
+            ensure(ns == at)?;
+            Some(sale)
+        } else {
+            None
+        };
+        self.reentry
+            .advance(
+                rules,
+                at,
+                &close,
+                cost.as_ref(),
+                self.entry_atr.as_ref(),
+                exit,
+            )
+            .map_err(|_| Error::Integrity)?;
+        let reentry=self.reentry.state().map(|s|{
+            self.remaining=s.remaining;
+            let stop=s.exit.reason=="stop-loss";
+            json!({"exit_reason":s.exit.reason,"exit_ns":s.exit_ns.to_string(),"exit_price":show(&s.exit.price),
+                "cooldown_bars":s.cooldown_bars.to_string(),"cooldown_remaining":s.remaining.to_string(),
+                "rearm":s.rearm,"fresh_confirm":s.fresh_confirm,
+                "recovery_price":s.threshold.as_ref().filter(|_|stop).map(show),
+                "pullback_price":s.threshold.as_ref().filter(|_|!stop).map(show),
+                "required_bars":s.required.to_string(),"confirmed_bars":s.confirmed.to_string(),
+                "price_confirmed_ns":s.confirmed_ns.map(|n|n.to_string()),
+                "blocked_reason":s.block(),"released_ns":s.released_ns.map(|n|n.to_string())})
+        });
         let distance = cost
             .as_ref()
             .map(|v| rules.distance(v, self.entry_atr.as_ref()))
@@ -795,7 +836,7 @@ impl HoldingTrace {
         };
         Ok(
             json!({"risk_progress":risk_progress,"entry_control":entry_control,"partial_exit":partial_exit,"equity":equity.to_string(),"close":close.to_string(),"position_quantity":quantity,
-        "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.holding.held,"time_exit":time_exit,"peak_close":self.holding.peak.as_ref().map(ToString::to_string),
+        "average_cost":cost.as_ref().map(ToString::to_string),"held_bars":self.holding.held,"reentry":reentry,"time_exit":time_exit,"peak_close":self.holding.peak.as_ref().map(ToString::to_string),
         "stop_loss":levels.stop.as_ref().map(show),"take_profit":levels.take.as_ref().map(show),
         "profit_lock":profit_lock,"trailing_stop":levels.trailing.as_ref().map(show),"breakeven_stop":levels.breakeven.as_ref().map(show),
         "effective_stop":levels.effective_stop().map(show),"entry_atr":self.entry_atr.as_ref().filter(|_|buy||cost.is_some()||row["open_orders"][0]["side"]=="BUY").map(show),
@@ -810,6 +851,7 @@ fn minute(
     range: Range<usize>,
     spot: bool,
     projection: Projection,
+    trades: &BTreeMap<String, Value>,
     mut accept: impl FnMut(Signal) -> Result<()>,
 ) -> Result<()> {
     let envelope = fields(content(members, "causal_evidence")?, 5)?;
@@ -897,7 +939,14 @@ fn minute(
                 let values = condition_values(&signal.row["factors"])?;
                 let holding = !array(&row["account"]["positions"])?.is_empty();
                 let evaluation = clock
-                    .advance(rules, &values, previous.as_ref(), holding, true)
+                    .advance_for_entry(
+                        rules,
+                        &values,
+                        previous.as_ref(),
+                        holding,
+                        true,
+                        history.reentry.state(),
+                    )
                     .map_err(|_| Error::Integrity)?;
                 let mut evidence = evaluation.evidence.ok_or(Error::Integrity)?;
                 previous = Some(values);
@@ -911,6 +960,8 @@ fn minute(
                     Some("partial-pending") => json!("PENDING_ORDER"),
                     Some("partial-exit-cancel") => json!("PARTIAL_EXIT_CANCEL"),
                     Some("cooldown") => json!("COOLDOWN"),
+                    Some("reentry-recovery") => json!("REENTRY_RECOVERY"),
+                    Some("reentry-pullback") => json!("REENTRY_PULLBACK"),
                     Some("condition-hold") if pending => json!("PENDING_ORDER"),
                     Some("condition-hold")
                         if evidence["exit"]["matched"].is_null()
@@ -1007,6 +1058,31 @@ fn minute(
             let id = &order["order_id"]["value"];
             if order["status"] == "FILLED" {
                 signal.fill(id, &order["last_trade_id"]["value"], &intent["quantity"])?;
+                if detail
+                    && management.reentry.enabled()
+                    && intent["side"] == "SELL"
+                    && decimal(&intent["quantity"])?
+                        == decimal(&signal.row["management"]["position_quantity"])?
+                {
+                    let fill = trades.get(text(id)?).ok_or(Error::MissingEvidence)?;
+                    let applied = text(&fill["applied_ns"])?
+                        .parse::<i64>()
+                        .map_err(|_| Error::Integrity)?;
+                    ensure(
+                        applied > at
+                            && history.closing.is_none()
+                            && fill["trade_id"] == order["last_trade_id"]["value"]
+                            && fill["side"] == "SELL"
+                            && decimal(&fill["quantity"])? == decimal(&intent["quantity"])?,
+                    )?;
+                    history.closing = Some((
+                        applied,
+                        onlyalpha_strategy::reentry::ClosingFill {
+                            reason: text(&row["decision"]["reason"])?.to_owned(),
+                            price: decimal(&fill["price"])?,
+                        },
+                    ));
+                }
             } else {
                 ensure(order.get("last_trade_id") == Some(&Value::Null))?;
                 signal.row["order_id"] = json!(text(id)?);
@@ -1340,10 +1416,18 @@ mod tests {
         ];
         let read = || {
             let mut out = None;
-            minute(&members, 1, 0..1, false, Projection::Detail, |s| {
-                out = Some(s);
-                Ok(())
-            })
+            minute(
+                &members,
+                1,
+                0..1,
+                false,
+                Projection::Detail,
+                &BTreeMap::new(),
+                |s| {
+                    out = Some(s);
+                    Ok(())
+                },
+            )
             .unwrap();
             out.unwrap()
         };

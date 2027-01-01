@@ -21,6 +21,7 @@ impl InstrumentStrategy for ConditionalUsdmStrategy {
         // 风险倍数由宿主按初始止损解释。take_profit_r_milli 为 3000 时，收盘达到 3R 请求清仓。
         // 例如 stop_loss_bps=200、profit_lock_trigger_r_milli=2000、profit_lock_r_milli=500，达到 2R 后锁定 0.5R。
         // 配置初始止损后，progress_check_bars=10、progress_min_r_milli=500 表示第 10 根仍未达到 0.5R 时退出。
+        // 配有初始止损时，stop_cooldown_bars=10、recovery_r_milli=500 表示止损清仓后等待 10 根且收盘恢复 0.5R。
         conditions::action(ctx)?
             .contract_decision(ctx, ["condition-open", "condition-close", "condition-hold"])
     }

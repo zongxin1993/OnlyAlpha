@@ -994,6 +994,22 @@ mod tests {
         check_protected_usdm("risk_partial_timeout")
     }
     #[test]
+    fn official_three_day_reentry_cooldown_usdm() {
+        check_protected_usdm("reentry_cooldown")
+    }
+    #[test]
+    fn official_three_day_reentry_confirm_usdm() {
+        check_protected_usdm("reentry_confirm")
+    }
+    #[test]
+    fn official_three_day_reentry_recovery_usdm() {
+        check_protected_usdm("reentry_recovery")
+    }
+    #[test]
+    fn official_three_day_reentry_pullback_usdm() {
+        check_protected_usdm("reentry_pullback")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }
@@ -1026,7 +1042,7 @@ mod tests {
             "59900",
             "59000",
             |r| calculation::official_history::bind_compound(r, name),
-            calculation::official_history::compound_check(name),
+            calculation::official_history::compound_check(name, false),
         );
         crate::publication::check_signal_page(&result, &projected, true, 3);
     }

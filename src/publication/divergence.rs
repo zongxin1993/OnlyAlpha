@@ -84,6 +84,7 @@ pub(crate) struct Trace {
     protection: Vec<Point>,
     risk_progress: Vec<Point>,
     time_exit: Vec<Point>,
+    reentry: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -93,7 +94,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(11)
+            .checked_mul(12)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -122,6 +123,7 @@ impl Trace {
             protection: Vec::with_capacity(bars),
             risk_progress: Vec::with_capacity(bars),
             time_exit: Vec::with_capacity(bars),
+            reentry: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -142,6 +144,16 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        if !state["reentry"].is_null() {
+            self.reentry.push(point(
+                at,
+                &json!([
+                    state["reentry"],
+                    row["conditions"]["waiting_for_reset"],
+                    row["conditions"]["entry"]["confirmed_bars"]
+                ]),
+            ));
+        }
         if !state["time_exit"].is_null() {
             self.time_exit.push(point(at, &state["time_exit"]));
         }
@@ -380,6 +392,7 @@ impl Trace {
             "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
             "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
             "time_exit_ns":first(&self.time_exit,&other.time_exit),
+            "reentry_ns":first(&self.reentry,&other.reentry),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -461,6 +474,26 @@ fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
     assert!(difference["partial_exit_ns"].is_null());
     assert_eq!(difference["signal_ns"], "9");
     assert_eq!(difference["time_exit_ns"], "9");
+}
+
+#[cfg(test)]
+#[test]
+fn reentry_wait_differs_before_any_new_order() {
+    let trace = |remaining: &str| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"4","reason":"cooldown",
+            "management":{"reentry":{"cooldown_remaining":remaining}}}),
+            false,
+        )
+        .unwrap();
+        t
+    };
+    let a = trace("2");
+    let d = a.compare(&trace("1")).unwrap();
+    assert_eq!(d["reentry_ns"], "4");
+    assert!(d["signal_ns"].is_null() && d["order_ns"].is_null());
+    assert!(a.compare(&a).unwrap()["reentry_ns"].is_null());
 }
 
 #[cfg(test)]

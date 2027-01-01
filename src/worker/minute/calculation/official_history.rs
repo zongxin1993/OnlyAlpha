@@ -687,9 +687,12 @@ pub(crate) fn bind_compound(request: &mut Value, example: &str) {
     )
 }
 
-pub(crate) fn compound_check(name: &str) -> fn(&[&Value]) {
+pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
     match name {
         "risk_step_lock" | "risk_partial_timeout" => check_two_reductions,
+        "reentry_recovery" if spot => |events| check_recovery(events, true),
+        "reentry_recovery" => |events| check_recovery(events, false),
+        "reentry_cooldown" | "reentry_confirm" | "reentry_pullback" => check_reentry,
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"
@@ -781,6 +784,38 @@ pub(crate) fn check_partial(events: &[&Value]) {
         assert_eq!(qty(partial) + qty(last), qty(first));
     }
     assert!(qty(partial) > 0 && qty(partial) < qty(first));
+}
+
+fn check_recovery(events: &[&Value], spot: bool) {
+    // 两市 12 月 5 日最后一根均收跌。收盘跨 UTC 日界，日限重置后再受理一笔买单。
+    // 没有下一根可撮合，前六轮须全部成交，末单须以相同订单号到期。
+    let last = events.iter().rposition(|e| e["op"] == "ADMIT").unwrap();
+    let (rounds, pending) = events.split_at(last);
+    assert_eq!(rounds.iter().filter(|e| e["op"] == "FILL").count(), 12);
+    assert!(rounds.iter().all(|e| e["op"] != "TERMINAL"));
+    check_reentry(rounds);
+    check_weighted_orders(pending, spot, &[], Some((4320, "BUY")));
+}
+
+fn check_reentry(events: &[&Value]) {
+    let fills = events
+        .iter()
+        .filter(|e| e["op"] == "FILL")
+        .collect::<Vec<_>>();
+    // 首日发生两轮完整成交。复核第一轮清仓和第二轮开仓的可见回报次序。
+    assert!(fills.len() >= 4);
+    assert!(fills[1]["time"].as_i64().unwrap() < fills[2]["time"].as_i64().unwrap());
+    assert_eq!(
+        fills[0]["time"]
+            .as_i64()
+            .unwrap()
+            .div_euclid(1440 * super::MINUTE),
+        fills[2]["time"]
+            .as_i64()
+            .unwrap()
+            .div_euclid(1440 * super::MINUTE)
+    );
+    check_rounds(events, fills.len() / 2);
 }
 
 pub(crate) fn check_daily(events: &[&Value]) {
@@ -1068,6 +1103,9 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "trailing_giveback_bps",
         "progress_check_bars",
         "stagnation_bars",
+        "stop_cooldown_bars",
+        "fresh_reentry_confirm",
+        "recovery_r_milli",
     ]
     .iter()
     .any(|k| request["definition"]["params"].get(*k).is_some())

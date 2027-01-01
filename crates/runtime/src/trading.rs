@@ -439,6 +439,11 @@ pub enum InstrumentProposal {
 /// 策略端口：只读取已绑定因子与只读账户快照，产出规范化下单意图。
 /// 实现不得自行发单或改动持久化状态；风控、准入与派单由执行端口负责。
 pub trait StrategyPort {
+    /// 单标的托管回调只在执行端成功入账后关联清仓成交，不把原始回报交给策略作者。
+    fn instrument_callback(&self) -> Option<&callback::InstrumentCallback<'_>> {
+        None
+    }
+
     fn portfolio_callback(&self) -> Option<&PortfolioCallback<'_>> {
         None
     }
@@ -843,6 +848,9 @@ impl TradingEngine {
             TradingEvent::Market(bar) => self.advance_input(bar, strategy, execution),
             TradingEvent::Venue(fact) => {
                 execution.observe_venue(fact)?;
+                if let Some(callback) = strategy.and_then(|s| s.instrument_callback()) {
+                    callback.observe_applied_venue(fact)?;
+                }
                 Ok(EventOutcome::VenueObserved)
             }
         }
