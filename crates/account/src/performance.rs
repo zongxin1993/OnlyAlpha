@@ -87,10 +87,12 @@ impl Manager {
                 )
             });
             let outcome = if self.state.journal.is_segmented()
-                && self.state.spot.is_some()
-                && command["op"] == "SPOT_VALUATION"
-            {
-                candidate.replay_minute_valuation(command)?
+                && self.checkpoint_version == 5
+                && matches!(
+                    command["op"].as_str(),
+                    Some("SPOT_VALUATION" | "MARGIN" | "VALUATION")
+                ) {
+                candidate.replay_minute_command(command)?
             } else {
                 position.apply(candidate, command)?
             };

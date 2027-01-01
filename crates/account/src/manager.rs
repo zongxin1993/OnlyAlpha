@@ -2,7 +2,19 @@ use crate::model::*;
 use bigdecimal::Zero;
 use onlyalpha_domain::execution_history::{CommandJournal, ExecutionHistory, TradeRelationMatch};
 use serde_json::{Value, json};
-use std::{borrow::Cow, collections::BTreeMap};
+use std::{borrow::Cow, collections::BTreeMap, sync::Arc};
+
+// 复演仍逐条归一化。仅当原文与规范命令相同才共享不可变记录。
+fn journal_record(
+    command: Cow<'_, Value>,
+    original: Option<&Arc<Value>>,
+) -> Result<Arc<Value>, Error> {
+    match original {
+        Some(raw) if raw.as_ref() == command.as_ref() => Ok(Arc::clone(raw)),
+        Some(_) => Err(err("PERFORMANCE_HISTORY_CONFLICT")),
+        None => Ok(Arc::new(command.into_owned())),
+    }
+}
 
 #[cfg(test)]
 std::thread_local! {
@@ -245,12 +257,17 @@ impl Manager {
             "reservations":self.state.reservations.iter().chain(self.state.terminal_reservations.iter())
                 .map(|(k,r)|(k.clone(),r.record(self.precision))).collect::<BTreeMap<_,_>>(),
             "receivables":self.state.receivables.iter().map(|(k,v)|(k.clone(),formatted(v,self.precision))).collect::<BTreeMap<_,_>>(),
-            "margin":self.state.margin, "margin_owner":self.state.margin_owner.as_ref().map(|owner| owner.checkpoint()),
+            "margin":self.state.margin,
             "position_trades":self.trade_lineage(),
             "semantic":self.state.semantic.iter().map(|(key, fingerprint)| (semantic_key_text(key), fingerprint)).collect::<BTreeMap<_,_>>(),
             "broker":self.state.broker, "broker_sequence":self.state.broker_sequence,
             "differences":self.state.differences
         });
+        state["margin_owner"] = self
+            .state
+            .margin_owner
+            .as_ref()
+            .map_or(Value::Null, |owner| owner.checkpoint());
         state["receipts"] = self.state.receipts.record();
         if let Some(balances) = &self.state.spot {
             state["spot_reservations"] = balances.reservations_record();
@@ -375,10 +392,10 @@ impl Manager {
         self.apply_inner(&command)
     }
     // Shared exact parser/normalizer for actual apply and a prospective budget read.
-    pub(crate) fn checked_command(
+    pub(crate) fn checked_command<'a>(
         &self,
-        input: &Value,
-    ) -> Result<(Value, String, num_bigint::BigInt, String), Error> {
+        input: &'a Value,
+    ) -> Result<(Cow<'a, Value>, String, num_bigint::BigInt, String), Error> {
         if self.checkpoint_version == 6 {
             crate::finite::check_item(input)?;
         } else if onlyalpha_json::compact_len(input)
@@ -392,10 +409,10 @@ impl Manager {
         }
         self.normalize_command(Cow::Borrowed(input))
     }
-    fn normalize_command(
+    fn normalize_command<'a>(
         &self,
-        mut command: Cow<'_, Value>,
-    ) -> Result<(Value, String, num_bigint::BigInt, String), Error> {
+        mut command: Cow<'a, Value>,
+    ) -> Result<(Cow<'a, Value>, String, num_bigint::BigInt, String), Error> {
         let r = row(
             &command,
             &[
@@ -433,6 +450,12 @@ impl Manager {
                 "position"
             };
             row(&r["payload"], &[source, "intent"])?;
+        } else if op == "MARGIN" {
+            // 与估值一样，生产者原件没有可改写的金额字段。入账时由 margin_effect 逐项重演。
+            row(
+                &r["payload"],
+                &["config", "capacity", "before_hash", "command", "after_hash"],
+            )?;
         } else {
             let payload = normalize_payload(&op, &r["payload"], self.precision)?;
             command = Cow::Owned(crate::recovery::with_payload(&command, payload)?);
@@ -443,7 +466,7 @@ impl Manager {
         {
             return Err(err("ACCOUNT_FINITE_WHOLE_FILL_REQUIRED"));
         }
-        Ok((command.into_owned(), cid, t, op))
+        Ok((command, cid, t, op))
     }
     fn require_admission_capacity(&self, command_bytes: usize) -> Result<(), Error> {
         let count = self.state.journal.len();
@@ -482,7 +505,7 @@ impl Manager {
     ) -> Result<Outcome, Error> {
         self.apply_original(input, valuation, None)
     }
-    pub(crate) fn replay_minute_valuation(
+    pub(crate) fn replay_minute_command(
         &mut self,
         original: &std::sync::Arc<Value>,
     ) -> Result<Outcome, Error> {
@@ -568,12 +591,7 @@ impl Manager {
             let mut fact =
                 json!({"schema_version":1,"sequence":sequence,"cause":input["cause"],"op":op});
             fact["snapshot"] = self.snapshot_for(&candidate);
-            // 独立执行归一化和账户转换，只有原文完全相等才复用原不可变命令。
-            let record = match original {
-                Some(raw) if **raw == command => std::sync::Arc::clone(raw),
-                Some(_) => return Err(err("PERFORMANCE_HISTORY_CONFLICT")),
-                None => std::sync::Arc::new(command),
-            };
+            let record = journal_record(command, original)?;
             self.state.receipts.bind_after(cid, h, || {
                 self.state.journal.try_push(record, None, sequence)
             })?;
@@ -658,7 +676,7 @@ impl Manager {
             .and_then(|size| size.checked_add(usize::from(!candidate.state.journal.is_empty())))
             .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
         candidate.state.journal.try_push(
-            std::sync::Arc::new(command),
+            journal_record(command, original)?,
             None,
             candidate.state.sequence,
         )?;

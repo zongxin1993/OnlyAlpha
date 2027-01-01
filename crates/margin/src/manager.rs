@@ -14,26 +14,41 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Effect {
-    value: Value,
-    replay: Value,
+    original: Arc<Value>,
+    config: Arc<Value>,
+    capacity: usize,
+    before: String,
+    after: String,
 }
+
+fn replay_command(row: &Value) -> Value {
+    let mut command = row["command"].clone();
+    if command["action"] == "RESERVE" {
+        command["reservation"] = Value::Null;
+    }
+    command
+}
+
 impl Effect {
     /// Replayable producer input, bound to the entire before/after history.
     pub fn replay_input(&self) -> Value {
-        self.replay.clone()
+        let mut replay = json!({"schema_version":1,"capacity":self.capacity,"before_hash":self.before,"after_hash":self.after});
+        replay["config"] = self.config.as_ref().clone();
+        replay["command"] = replay_command(&self.original);
+        replay
     }
     pub fn record(&self) -> Value {
-        self.value.clone()
+        self.original["result"].clone()
     }
 }
 const PAGE_ROWS: usize = 512;
 
 #[derive(Clone)]
 pub struct Manager {
-    config: Value,
+    config: Arc<Value>,
     capacity: usize,
     observation_capacity: Option<usize>,
-    states: BTreeMap<String, Value>,
+    states: BTreeMap<String, Arc<Value>>,
     records: CommandJournal,
     instructions: ReceiptIndex<String, usize>,
     sources: ReceiptIndex<String, usize>,
@@ -116,7 +131,7 @@ impl Manager {
         );
         let prefix = Sha256::new_with_prefix(head.strip_suffix(b"]}").expect("empty records"));
         Ok(Self {
-            config,
+            config: Arc::new(config),
             capacity,
             observation_capacity,
             states: BTreeMap::new(),
@@ -169,11 +184,11 @@ impl Manager {
     pub fn snapshot(&self, id: &str) -> Result<Value, Error> {
         self.states
             .get(id)
-            .cloned()
+            .map(|s| s.as_ref().clone())
             .ok_or_else(|| err("MARGIN_RESERVATION_UNKNOWN"))
     }
     pub fn snapshots(&self) -> Vec<Value> {
-        self.states.values().cloned().collect()
+        self.states.values().map(|s| s.as_ref().clone()).collect()
     }
     pub fn release_quote(&self, id: &str, quantity: &str) -> Result<Value, Error> {
         let state = self.snapshot(id)?;
@@ -218,7 +233,7 @@ impl Manager {
     }
     /// 验证已有管理器是否属于同一完整配置和容量。
     pub fn matches_context(&self, config: &Value, capacity: usize) -> bool {
-        &self.config == config && self.capacity == capacity
+        self.config.as_ref() == config && self.capacity == capacity
     }
     /// 返回与 digest(&self.checkpoint()) 一致的完整检查点摘要。
     pub fn checkpoint_digest(&self) -> String {
@@ -228,9 +243,9 @@ impl Manager {
     }
     fn compute_checkpoint_digest(&self) -> String {
         let mut hash = self.prefix.clone();
-        let tail = onlyalpha_json::compact_bytes(
-            &json!({"schema_version":self.checkpoint_version(),"states":self.states}),
-        );
+        let mut tail = json!({"schema_version":self.checkpoint_version()});
+        tail["states"] = self.state_record();
+        let tail = onlyalpha_json::compact_bytes(&tail);
         if self.records.is_segmented() && !self.records.is_empty() {
             hash.update(b"]");
         }
@@ -238,8 +253,19 @@ impl Manager {
         hash.update(tail.strip_prefix(b"{").expect("checkpoint suffix"));
         onlyalpha_domain::execution_history::digest_hex(&hash.finalize())
     }
+    fn state_record(&self) -> Value {
+        Value::Object(
+            self.states
+                .iter()
+                .map(|(key, state)| (key.clone(), state.as_ref().clone()))
+                .collect(),
+        )
+    }
     fn empty_history_checkpoint(&self) -> Value {
-        json!({"schema_version":self.checkpoint_version(),"config":self.config,"capacity":self.capacity,"states":self.states,"records":[]})
+        let mut checkpoint = json!({"schema_version":self.checkpoint_version(),"capacity":self.capacity,"records":[]});
+        checkpoint["config"] = self.config.as_ref().clone();
+        checkpoint["states"] = self.state_record();
+        checkpoint
     }
     /// 按原始入账顺序借用已验证的保证金指令及结果，包括此前各页。
     pub fn records(&self) -> impl Iterator<Item = &Value> {
@@ -259,7 +285,7 @@ impl Manager {
         };
         checkpoint
     }
-    fn append_record(&mut self, record: Value) -> Result<(), Error> {
+    fn append_record(&mut self, record: Arc<Value>) -> Result<(), Error> {
         // 按最终检查点的实际深度、页节点和分隔符计量。翻页只切分原件，不重置经济历史。
         let index = self.records.len();
         let paged = self.records.is_segmented();
@@ -295,7 +321,7 @@ impl Manager {
         self.prefix.update(&bytes);
         self.record_bytes += bytes.len() + if start { 2 } else { 0 };
         self.records
-            .try_push(Arc::new(record), None, (index + 1) as u64)
+            .try_push(record, None, (index + 1) as u64)
             .map_err(|_| err("MARGIN_CHECKPOINT_RECORDS"))?;
         self.check_budget()?;
         bounded_with_prefix(
@@ -423,20 +449,16 @@ impl Manager {
         } else {
             id(&input["reservation"])?;
         }
-        let mut replay_command = command.clone();
-        if action == "RESERVE" {
-            replay_command["reservation"] = Value::Null;
-        }
         if let Some(&index) = self.instructions.get(id(&command["id"])?) {
             let row = &self.records[index];
             if row["command"] != command {
                 return Err(err("MARGIN_INSTRUCTION_CONFLICT"));
             }
-            let mut prior = Self::new(self.config.clone(), self.capacity)?;
+            let mut prior = Self::new(self.config.as_ref().clone(), self.capacity)?;
             for entry in self.records.iter().take(index) {
                 prior.replay_row(entry)?;
             }
-            return prior.apply(&replay_command);
+            return prior.apply(&replay_command(row));
         }
         if matches!(action, "RESERVE" | "MARK_MAINTENANCE") && self.observation_capacity_reached() {
             return Err(err("MARGIN_OBSERVATION_HISTORY_LIMIT"));
@@ -450,14 +472,18 @@ impl Manager {
             return Err(err("MARGIN_MAINTENANCE_UNAVAILABLE"));
         }
         let key = text(&command["reservation"])?;
-        let old = self.states.get(key).cloned().unwrap_or(Value::Null);
+        let old = self
+            .states
+            .get(key)
+            .map(Arc::as_ref)
+            .unwrap_or(&Value::Null);
         let expected = uint(&input["expected_version"])?;
         if expected != old["version"].as_u64().unwrap_or(0)
             || command["before_hash"]
                 != if old.is_null() {
                     Value::Null
                 } else {
-                    json!(digest(&old))
+                    json!(digest(old))
                 }
         {
             return Err(err("MARGIN_BEFORE_PROOF"));
@@ -708,7 +734,7 @@ impl Manager {
             "RESERVED"
         });
         bounded(&state, 8192)?;
-        let before_projection = projection(&old);
+        let before_projection = projection(old);
         let after_projection = projection(&state);
         let mut result = json!({"schema_version":1,"instruction":command["id"],"before_hash":command["before_hash"],"source_ref":command["source_ref"],"source_fingerprint":command["source_fingerprint"]});
         result["after"] = state.clone();
@@ -717,20 +743,22 @@ impl Manager {
         result["id"] = json!(format!("MAPL-{}", digest(&result)));
         let mut candidate = self.clone();
         candidate.checkpoint_hash = OnceLock::new();
-        candidate.states.insert(key.into(), state);
+        candidate.states.insert(key.into(), Arc::new(state));
         let mut record = json!({});
         record["command"] = command;
-        record["result"] = result.clone();
+        record["result"] = result;
         bounded(&record, 32768)?;
-        candidate.append_record(record)?;
-        let mut replay = json!({"schema_version":1,"capacity":self.capacity,"before_hash":self.checkpoint_digest(),"after_hash":candidate.checkpoint_digest()});
-        replay["config"] = self.config.clone();
-        replay["command"] = replay_command;
+        let original = Arc::new(record);
+        candidate.append_record(Arc::clone(&original))?;
+        let effect = Effect {
+            original,
+            config: Arc::clone(&self.config),
+            capacity: self.capacity,
+            before: self.checkpoint_digest(),
+            after: candidate.checkpoint_digest(),
+        };
         *self = candidate;
-        Ok(Effect {
-            value: result,
-            replay,
-        })
+        Ok(effect)
     }
     fn check_budget(&self) -> Result<(), Error> {
         let mut budget = self.lifecycle_count as u64;
@@ -753,10 +781,7 @@ impl Manager {
     }
     fn replay_row(&mut self, row: &Value) -> Result<(), Error> {
         fields(row, &["command", "result"])?;
-        let mut input = row["command"].clone();
-        if input["action"] == "RESERVE" {
-            input["reservation"] = Value::Null;
-        }
+        let input = replay_command(row);
         if self.instructions.get(id(&input["id"])?).is_some()
             || self.apply(&input)?.record() != row["result"]
         {
@@ -771,7 +796,7 @@ impl Manager {
             &["schema_version", "config", "capacity", "states", "records"],
         )?;
         if v["schema_version"] != self.checkpoint_version()
-            || v["config"] != self.config
+            || v["config"] != *self.config
             || v["capacity"] != self.capacity
             || digest(v) != expected
         {
@@ -787,7 +812,7 @@ impl Manager {
         let rows = v["records"]
             .as_array()
             .ok_or_else(|| err("MARGIN_CHECKPOINT_RECORDS"))?;
-        let mut fresh = Self::new(self.config.clone(), self.capacity)?;
+        let mut fresh = Self::new(self.config.as_ref().clone(), self.capacity)?;
         if self.records.is_segmented() {
             for (i, page) in rows.iter().enumerate() {
                 let entries = page

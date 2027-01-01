@@ -169,11 +169,11 @@ fn history_grows_across_segment_and_former_byte_boundaries() {
     history.try_push(digit.clone(), Some(2), 2).unwrap();
     assert_eq!(history.current.bytes, SEGMENT_BYTES);
     let sealed = digest_hex(&Sha256::digest(onlyalpha_json::compact_bytes(
-        &history.block_record(1, &history.current),
+        &history.block_record(1, &history.current, None),
     )));
     history.try_push(digit.clone(), Some(3), 3).unwrap();
     assert_eq!(history.bytes, former + 1);
-    assert_eq!(history.current.previous, Some(sealed));
+    assert_eq!(history.segments()[1]["previous"], sealed);
     assert!(Arc::ptr_eq(history.get(0).unwrap(), &row));
     assert_eq!(history.current.first, 3);
     let large = Arc::new(Value::String("x".repeat(SEGMENT_BYTES)));
@@ -182,6 +182,16 @@ fn history_grows_across_segment_and_former_byte_boundaries() {
     assert_eq!(history.prefix[2].entries.len(), 1);
     assert!(Arc::ptr_eq(history.get(3).unwrap(), &large));
     assert_eq!(history.len(), 5);
+    let mut segments = history.segments();
+    let mut previous = Value::Null;
+    for block in segments.as_array_mut().unwrap() {
+        assert_eq!(block["previous"], previous);
+        previous = block.as_object_mut().unwrap().remove("digest").unwrap();
+        assert_eq!(
+            previous,
+            digest_hex(&Sha256::digest(onlyalpha_json::compact_bytes(block)))
+        );
+    }
 
     // 计数器溢出不能改变已提交前缀。
     for (length, bytes) in [(usize::MAX, 0), (0, usize::MAX)] {

@@ -349,9 +349,8 @@ struct Entry {
 
 #[derive(Clone, Debug)]
 struct Segment {
-    // 局部序号从 1 开始。首段的前摘要为空。
+    // 局部序号从 1 开始。
     first: usize,
-    previous: Option<String>,
     bytes: usize,
     entries: Vec<Entry>,
 }
@@ -430,7 +429,6 @@ impl ExecutionHistory {
             prefix: Vec::new(),
             current: Segment {
                 first: 1,
-                previous: None,
                 bytes: 0,
                 entries: Vec::new(),
             },
@@ -479,7 +477,7 @@ impl ExecutionHistory {
             .chain((!self.current.entries.is_empty()).then_some(&self.current))
     }
 
-    fn block_record(&self, ordinal: usize, block: &Segment) -> Value {
+    fn block_record(&self, ordinal: usize, block: &Segment, previous: Option<&str>) -> Value {
         let rows = block
             .entries
             .iter()
@@ -495,7 +493,7 @@ impl ExecutionHistory {
             "schema_version":1, "component":self.component,
             "configuration":self.binding.as_ref(), "segment":ordinal,
             "first":block.first, "last":block.first + (rows.len() - 1),
-            "previous":block.previous, "record_bytes":block.bytes
+            "previous":previous, "record_bytes":block.bytes
         });
         record["records"] = Value::Array(rows);
         record
@@ -503,12 +501,15 @@ impl ExecutionHistory {
 
     /// 仅在需要原件时物化。读取者必须以独立配置重放后逐段比对。
     pub fn segments(&self) -> Value {
+        // 切段只冻结原件。导出时按同一次有序遍历连接各段，其他检查点格式无需构造段副本。
+        let mut previous = None;
         Value::Array(
             self.blocks()
                 .enumerate()
                 .map(|(i, block)| {
-                    let mut record = self.block_record(i + 1, block);
-                    record["digest"] = json!(record_digest(&record));
+                    let mut record = self.block_record(i + 1, block, previous.as_deref());
+                    previous = Some(record_digest(&record));
+                    record["digest"] = json!(previous);
                     record
                 })
                 .collect(),
@@ -557,9 +558,6 @@ impl ExecutionHistory {
             entries.push(row);
             let next = Segment {
                 first: length,
-                previous: Some(record_digest(
-                    &self.block_record(self.prefix.len() + 1, block),
-                )),
                 bytes: size,
                 entries,
             };
