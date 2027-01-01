@@ -34,7 +34,7 @@ pub(crate) fn check_expanded_size(
         .ok_or_else(|| err("ACCOUNT_CHECKPOINT_BOUND"))?;
     Ok(())
 }
-fn with_payload(command: &Value, payload: Value) -> Result<Value, Error> {
+pub(crate) fn with_payload(command: &Value, payload: Value) -> Result<Value, Error> {
     let mut encoded = Map::new();
     for (key, value) in command
         .as_object()
@@ -339,7 +339,7 @@ impl Manager {
             let command = expand_command(self.checkpoint_version, checkpoint, encoded)?;
             let (normalized, command_id, _, operation) = self.checked_command(&command)?;
             let receipt = hash(&normalized);
-            if normalized != *command
+            if normalized.as_ref() != command.as_ref()
                 || receipts.get(&command_id).and_then(Value::as_str) != Some(receipt.as_str())
                 || !seen.insert(command_id)
             {

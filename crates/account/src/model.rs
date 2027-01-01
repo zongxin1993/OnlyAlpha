@@ -464,11 +464,6 @@ pub(crate) fn normalize_payload(op: &str, v: &Value, p: u8) -> Result<Value, Err
         return crate::spot::normalize_payload(op, v);
     }
     let (fields, amounts, ids): (&[&str], &[&str], &[&str]) = match op {
-        "MARGIN" => (
-            &["config", "capacity", "before_hash", "command", "after_hash"],
-            &[],
-            &[],
-        ),
         "CASH_CHANGE" => (
             &["change", "kind", "amount", "source_fact"],
             &["amount"],

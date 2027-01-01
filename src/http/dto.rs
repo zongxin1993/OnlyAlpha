@@ -1199,8 +1199,11 @@ record!(EntryControl{
     active_rules:Vec<String>,started_rules:Vec<String>,ended_rules:Vec<String>,
     paused_since_ns:Option<String>,resumed:bool,blocked:bool,cancel_requested:bool,
 });
+record!(PartialExitStage {
+    stage:u64,trigger_price:String,cumulative_close_bps:String,filled_ns:Option<String>,
+});
 record!(PartialExitState {
-    initial_quantity:String,reduced_quantity:String,trigger_price:String,filled_ns:Option<String>,
+    initial_quantity:String,reduced_quantity:String,stages:Vec<PartialExitStage>,
 });
 record!(PositionManagement{
     partial_exit:Option<PartialExitState>,
@@ -1258,6 +1261,7 @@ pub(super) enum SignalFilter {
     EntryBlocked,
     EntryResumed,
     PartialTakeProfit,
+    SecondPartialTakeProfit,
     PartialExitCancel,
 }
 record!(BacktestSignalsQuery{
@@ -1394,7 +1398,7 @@ record!(RoundRisk{
     initial_stop:Option<String>,effective_stop:Option<String>,breakeven_stop:Option<String>,trailing_stop:Option<String>,
     breakeven_activated_ns:Option<String>,trailing_activated_ns:Option<String>,risk_multiple:Option<String>,excess_loss:Option<String>,
 });
-record!(OpenRoundDetail{entry:TradeLeg,partial_exit:Option<TradeLeg>,average_cost:String,last_close:Option<String>,floating_pnl:Option<String>,held_bars:Option<u64>,risk:RoundRisk});
+record!(OpenRoundDetail{entry:TradeLeg,partial_exits:Vec<TradeLeg>,average_cost:String,last_close:Option<String>,floating_pnl:Option<String>,held_bars:Option<u64>,risk:RoundRisk});
 record!(BacktestOpenPosition {
     detail:Option<OpenRoundDetail>,
     opened_ns: String,
@@ -1409,7 +1413,7 @@ record!(TradeLeg {
 });
 record!(CycleAttribution{
     risk:RoundRisk,
-    entry:TradeLeg,partial_exit:Option<TradeLeg>,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
+    entry:TradeLeg,partial_exits:Vec<TradeLeg>,exit:TradeLeg,max_float_pnl:String,min_float_pnl:String,
     funding:Option<String>,pnl_after_funding:String,return_rate:String,
 });
 record!(BacktestCycle {

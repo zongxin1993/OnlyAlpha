@@ -6,6 +6,7 @@ use super::{
 use crate::runtime_generation::{MINUTE_SPOT_PROFILE, MINUTE_USDM_PROFILE};
 use onlyalpha_domain::numeric::OnlyDecimal;
 use onlyalpha_json::{Value, json, record_fields};
+use onlyalpha_strategy::partial::PartialStage;
 use std::{collections::BTreeMap, ops::Range};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -183,7 +184,8 @@ impl Totals {
             "PENDING_TIMEOUT" => row["lifecycle"]["terminal_reason"] == "pending-timeout",
             "REVERSE_ENTRY" => row["lifecycle"]["terminal_reason"] == "reverse-entry",
             "TAKE_PROFIT" => row["reason"] == "take-profit",
-            "PARTIAL_TAKE_PROFIT" => row["reason"] == "partial-take-profit",
+            "PARTIAL_TAKE_PROFIT" => PartialStage::from_reason(text(&row["reason"])?).is_some(),
+            "SECOND_PARTIAL_TAKE_PROFIT" => row["reason"] == PartialStage::Second.reason(),
             "PARTIAL_EXIT_CANCEL" => row["lifecycle"]["terminal_reason"] == "partial-exit-cancel",
             "STOP_LOSS" => row["reason"] == "stop-loss",
             "BREAKEVEN_STOP" => row["reason"] == "breakeven-stop",
@@ -212,6 +214,7 @@ impl Totals {
                         Some(
                             "take-profit"
                                 | "partial-take-profit"
+                                | "partial-take-profit-2"
                                 | "stop-loss"
                                 | "breakeven-stop"
                                 | "trailing-stop"
@@ -449,7 +452,9 @@ fn condition_values(values: &Value) -> Result<onlyalpha_strategy::callback::Stra
 #[derive(Default)]
 struct HoldingTrace {
     initial_quantity: Option<OnlyDecimal>,
-    reduced_at: Option<i64>,
+    first_at: Option<i64>,
+    second_at: Option<i64>,
+    pending_reduction: Option<(PartialStage, OnlyDecimal)>,
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     peak: Option<OnlyDecimal>,
@@ -470,7 +475,9 @@ impl HoldingTrace {
         let (quantity, cost) = match positions {
             [] => {
                 self.initial_quantity = None;
-                self.reduced_at = None;
+                self.first_at = None;
+                self.second_at = None;
+                self.pending_reduction = None;
                 if self.held.take().is_some() {
                     self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
@@ -501,12 +508,48 @@ impl HoldingTrace {
             let sold = onlyalpha_domain::numeric::only_subtract(initial, &held)
                 .map_err(|_| Error::Integrity)?;
             ensure(!sold.is_negative())?;
-            if !sold.is_zero() && self.reduced_at.is_none() {
-                self.reduced_at = Some(row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?);
+            // 从实际持仓变化确认档位。跳档时两档在同一回调首次可见，归因仍只记一次成交。
+            if let Some((stage, target)) = &self.pending_reduction
+                && &held == target
+            {
+                let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+                ensure(
+                    self.second_at.is_none()
+                        && (self.first_at.is_none() || *stage == PartialStage::Second),
+                )?;
+                self.first_at.get_or_insert(at);
+                if *stage == PartialStage::Second {
+                    ensure(rules.second_partial.is_some())?;
+                    self.second_at = Some(at);
+                }
+                self.pending_reduction = None;
             }
-            json!({"initial_quantity":show(initial),"reduced_quantity":show(&sold),
-                "trigger_price":show(&plan.line(cost).map_err(|_|Error::Integrity)?),
-                "filled_ns":self.reduced_at.map(|n|n.to_string())})
+            ensure(sold.is_zero() == self.first_at.is_none())?;
+            if array(&row["open_orders"])?.is_empty() {
+                self.pending_reduction = None;
+            }
+            if let Some(stage) = PartialStage::from_reason(text(&row["decision"]["reason"])?)
+                && row["decision"]["blocked"].is_null()
+            {
+                let sell = decimal(&row["intent"]["quantity"])?;
+                ensure(!sell.is_zero() && !sell.is_negative() && sell < held)?;
+                let rest = onlyalpha_domain::numeric::only_subtract(&held, &sell)
+                    .map_err(|_| Error::Integrity)?;
+                self.pending_reduction = Some((stage, rest));
+            }
+            let mut stages = Vec::new();
+            for (level, target, visible) in [
+                (1, Some(plan), self.first_at),
+                (2, rules.second_partial, self.second_at),
+            ] {
+                if let Some(target) = target {
+                    stages.push(json!({"stage":level,
+                        "trigger_price":show(&target.line(cost).map_err(|_|Error::Integrity)?),
+                        "cumulative_close_bps":target.close_bps.to_string(),
+                        "filled_ns":visible.map(|n|n.to_string())}));
+                }
+            }
+            json!({"initial_quantity":show(initial),"reduced_quantity":show(&sold),"stages":stages})
         } else {
             Value::Null
         };
@@ -541,7 +584,11 @@ impl HoldingTrace {
         let levels = cost
             .as_ref()
             .map(|v| {
-                rules.for_position(self.reduced_at.is_some()).protection(
+                let filled = self
+                    .second_at
+                    .map(|_| PartialStage::Second)
+                    .or(self.first_at.map(|_| PartialStage::First));
+                rules.for_position(filled).protection(
                     v,
                     self.peak.as_ref(),
                     self.entry_atr.as_ref(),

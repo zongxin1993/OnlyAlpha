@@ -4,7 +4,7 @@ from onlyalpha_strategy import Strategy, strategy, condition_aliases
 class ConditionalUsdmStrategy(Strategy):
     @strategy(scope="instrument", trigger="bar_close", factors=condition_aliases)
     def on_bar(self, ctx):
-        # 日内限制、连亏暂停和时段撤单由宿主在收到意图后统一处理。
+        # 宿主统一处理日内限制、连亏暂停、时段撤单和分档止盈。减仓在途时仍传递清仓信号。
         enter, leave = ctx.evaluate_conditions()
         if ctx.open_orders and not ctx.should_observe_exit():
             if (leave and ctx.params.get("cancel_on_reverse", 0) == 1

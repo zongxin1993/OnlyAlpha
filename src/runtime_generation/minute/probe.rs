@@ -957,6 +957,22 @@ mod tests {
     fn official_three_day_partial_cancel_usdm() {
         check_protected_usdm("partial_cancel")
     }
+    #[test]
+    fn official_three_day_partial_ladder_usdm() {
+        check_protected_usdm("partial_ladder")
+    }
+    #[test]
+    fn official_three_day_partial_staged_usdm() {
+        check_protected_usdm("partial_staged")
+    }
+    #[test]
+    fn official_three_day_partial_jump_usdm() {
+        check_protected_usdm("partial_jump")
+    }
+    #[test]
+    fn official_three_day_partial_second_cancel_usdm() {
+        check_protected_usdm("partial_second_cancel")
+    }
     fn check_protected_usdm(name: &str) {
         let (result, projected) = weighted_usdm(
             "59900",

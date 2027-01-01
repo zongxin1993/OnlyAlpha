@@ -4,7 +4,7 @@ use crate::{
         InstrumentContext, InstrumentDecision, OpenOrderStatus, StrategyError, StrategyParameter,
         StrategyResult,
     },
-    partial::PartialExit,
+    partial::{PartialExit, PartialStage},
     weighted::LongAction,
 };
 use onlyalpha_domain::{
@@ -15,9 +15,11 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 24] = [
+pub const PARAMETERS: [&str; 26] = [
     "partial_take_profit_bps",
     "partial_close_bps",
+    "second_partial_take_profit_bps",
+    "second_partial_close_bps",
     "breakeven_after_partial",
     "trailing_after_partial",
     "max_daily_entries",
@@ -45,8 +47,9 @@ pub const PARAMETERS: [&str; 24] = [
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
     pub partial: Option<PartialExit>,
-    pub breakeven_after_partial: bool,
-    pub trailing_after_partial: bool,
+    pub second_partial: Option<PartialExit>,
+    pub breakeven_after_partial: Option<PartialStage>,
+    pub trailing_after_partial: Option<PartialStage>,
     pub max_daily_entries: Option<i64>,
     pub max_daily_loss_bps: Option<i64>,
     pub max_daily_drawdown_bps: Option<i64>,
@@ -86,18 +89,18 @@ impl Management {
             None => Ok(None),
             Some(StrategyParameter::Integer(value))
                 if match name {
-                    "cancel_on_reverse" | "breakeven_after_partial" | "trailing_after_partial" => {
-                        matches!(value, 0 | 1)
-                    }
+                    "cancel_on_reverse" => matches!(value, 0 | 1),
+                    "breakeven_after_partial" | "trailing_after_partial" => matches!(value, 0..=2),
                     "entry_start_minute" => (0..1440).contains(value),
                     "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
                     "max_position_bps" | "max_daily_loss_bps" | "max_daily_drawdown_bps" => {
                         (1..=10000).contains(value)
                     }
-                    "stop_loss_bps" | "trailing_stop_bps" | "partial_close_bps" => {
-                        (1..10000).contains(value)
-                    }
+                    "stop_loss_bps"
+                    | "trailing_stop_bps"
+                    | "partial_close_bps"
+                    | "second_partial_close_bps" => (1..10000).contains(value),
                     _ => *value > 0,
                 } =>
             {
@@ -107,8 +110,8 @@ impl Management {
                 "invalid order management parameter",
             )),
         };
-        let policy = Self {
-            partial: match (read("partial_take_profit_bps")?, read("partial_close_bps")?) {
+        let target = |trigger, size| -> StrategyResult<_> {
+            Ok(match (read(trigger)?, read(size)?) {
                 (None, None) => None,
                 (Some(trigger_bps), Some(close_bps)) => Some(PartialExit {
                     trigger_bps,
@@ -119,9 +122,37 @@ impl Management {
                         "partial exit requires price and size",
                     ));
                 }
-            },
-            breakeven_after_partial: read("breakeven_after_partial")? == Some(1),
-            trailing_after_partial: read("trailing_after_partial")? == Some(1),
+            })
+        };
+        let partial = target("partial_take_profit_bps", "partial_close_bps")?;
+        let mut second_partial =
+            target("second_partial_take_profit_bps", "second_partial_close_bps")?;
+        if let Some(second) = &mut second_partial {
+            let first = partial.ok_or(StrategyError::InvalidDefinition(
+                "missing first partial exit",
+            ))?;
+            second.close_bps += first.close_bps;
+            if second.trigger_bps <= first.trigger_bps || second.close_bps >= 10000 {
+                return Err(StrategyError::InvalidDefinition(
+                    "invalid second partial exit",
+                ));
+            }
+        }
+        let activation = |key| -> StrategyResult<_> {
+            match read(key)? {
+                None | Some(0) => Ok(None),
+                Some(1) if partial.is_some() => Ok(Some(PartialStage::First)),
+                Some(2) if second_partial.is_some() => Ok(Some(PartialStage::Second)),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "missing partial activation stage",
+                )),
+            }
+        };
+        let policy = Self {
+            partial,
+            second_partial,
+            breakeven_after_partial: activation("breakeven_after_partial")?,
+            trailing_after_partial: activation("trailing_after_partial")?,
             entry_window: match (read("entry_start_minute")?, read("entry_end_minute")?) {
                 (None, None) => None,
                 (Some(start), Some(end)) if start != end => Some((start, end)),
@@ -151,15 +182,13 @@ impl Management {
                 "loss limit and cooldown required together",
             ));
         }
-        if (policy.partial.is_none()
-            && (policy.breakeven_after_partial || policy.trailing_after_partial))
-            || policy.partial.is_some_and(|first| {
-                policy
-                    .take_profit_bps
-                    .is_some_and(|n| n <= first.trigger_bps)
-            })
-            || (policy.breakeven_after_partial && policy.breakeven_trigger_bps.is_some())
-            || (policy.trailing_after_partial
+        if second_partial.or(partial).is_some_and(|last| {
+            policy
+                .take_profit_bps
+                .is_some_and(|n| n <= last.trigger_bps)
+        }) || (policy.breakeven_after_partial.is_some()
+            && policy.breakeven_trigger_bps.is_some())
+            || (policy.trailing_after_partial.is_some()
                 && (!policy.trails() || policy.trailing_trigger_bps.is_some()))
         {
             return Err(StrategyError::InvalidDefinition(
@@ -173,10 +202,11 @@ impl Management {
                 policy
                     .breakeven_trigger_bps
                     .or_else(|| {
-                        policy
-                            .partial
-                            .filter(|_| policy.breakeven_after_partial)
-                            .map(|p| p.trigger_bps)
+                        match policy.breakeven_after_partial? {
+                            PartialStage::First => partial,
+                            PartialStage::Second => second_partial,
+                        }
+                        .map(|p| p.trigger_bps)
                     })
                     .is_none_or(|trigger| v >= trigger)
             })
@@ -232,7 +262,9 @@ impl Management {
         self.trailing_stop_bps.is_some() || self.trailing_atr_milli.is_some()
     }
     pub fn needs_peak(self) -> bool {
-        self.trails() || self.breakeven_trigger_bps.is_some() || self.breakeven_after_partial
+        self.trails()
+            || self.breakeven_trigger_bps.is_some()
+            || self.breakeven_after_partial.is_some()
     }
     pub fn needs_price(self) -> bool {
         self.partial.is_some()
@@ -242,12 +274,14 @@ impl Management {
             || self.needs_peak()
     }
     /// 根据已入账的减仓启用保护。持仓内的峰值、计时和入场 ATR 不重置。
-    pub fn for_position(mut self, reduced: bool) -> Self {
-        if self.trailing_after_partial && !reduced {
+    pub fn for_position(mut self, filled: Option<PartialStage>) -> Self {
+        if self.trailing_after_partial > filled {
             self.trailing_stop_bps = None;
             self.trailing_atr_milli = None;
         }
-        self.breakeven_after_partial &= reduced;
+        if self.breakeven_after_partial > filled {
+            self.breakeven_after_partial = None;
+        }
         self
     }
     /// ATR 仅使用开仓信号时已闭合的值。倍率参数 1500 表示 1.5 倍。
@@ -286,7 +320,7 @@ impl Management {
             let reached = |trigger: i64| -> StrategyResult<bool> {
                 Ok(peak >= &only_add(cost, &scaled(cost, trigger, "0.0001")?)?)
             };
-            if self.breakeven_after_partial
+            if self.breakeven_after_partial.is_some()
                 || self
                     .breakeven_trigger_bps
                     .map(reached)
@@ -404,10 +438,79 @@ struct PendingOrder {
     deferred_exit: Option<(&'static str, OnlyDecimal)>,
 }
 
+struct ExpectedReduction {
+    stage: PartialStage,
+    before: OnlyDecimal,
+    target: OnlyDecimal,
+}
+
+struct PartialPosition {
+    initial: OnlyDecimal,
+    lowest: OnlyDecimal,
+    filled: Option<PartialStage>,
+    expected: Option<ExpectedReduction>,
+}
+
+impl PartialPosition {
+    fn new(quantity: &OnlyDecimal) -> Self {
+        Self {
+            initial: quantity.clone(),
+            lowest: quantity.clone(),
+            filled: None,
+            expected: None,
+        }
+    }
+
+    // 实际持仓减少也可能来自作者主动减仓。只确认本轮发出、委托身份连续且已达到余仓目标的档位。
+    fn observe(
+        &mut self,
+        held: &OnlyDecimal,
+        ctx: &InstrumentContext<'_>,
+        previous: Option<&PendingOrder>,
+    ) -> StrategyResult<()> {
+        if held > &self.lowest {
+            self.expected = None;
+            return Ok(());
+        }
+        if held < &self.lowest {
+            self.lowest = held.clone();
+        }
+        let Some(expected) = self.expected.as_ref() else {
+            return Ok(());
+        };
+        match ctx.open_orders {
+            [] => {
+                if held == &expected.target {
+                    self.filled = Some(expected.stage);
+                }
+            }
+            [order]
+                if ctx.should_observe_exit()
+                    && previous.is_none_or(|p| p.id == order.request_id)
+                    && held >= &expected.target
+                    && only_subtract(&expected.before, held)? == order.filled_quantity =>
+            {
+                // 已减仓量必须来自本单。未知时只核对可见的累计成交，不推算余量。
+                if let Some(remaining) = &order.remaining_quantity {
+                    if only_subtract(held, remaining)? == expected.target {
+                        return Ok(());
+                    }
+                } else if order.status == OpenOrderStatus::Unknown {
+                    return Ok(());
+                }
+            }
+            _ => {}
+        }
+        self.expected = None;
+        Ok(())
+    }
+}
+
+/// 单策略、单标的的有序回调。调用方保证仓位与委托均来自本策略的同一执行链，
+/// 两次回调间不能混入外部成交。正式受理与成交身份由执行端口核对。
 pub struct OrderClock {
     mode: ExitMode,
-    initial_quantity: Option<OnlyDecimal>,
-    reduced: bool,
+    partial: Option<PartialPosition>,
     entries: crate::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     pending: Option<PendingOrder>,
@@ -419,8 +522,7 @@ impl OrderClock {
     pub fn new(mode: ExitMode) -> Self {
         Self {
             mode,
-            initial_quantity: None,
-            reduced: false,
+            partial: None,
             entries: Default::default(),
             entry_atr: None,
             pending: None,
@@ -437,17 +539,39 @@ impl OrderClock {
         decision: InstrumentDecision,
     ) -> StrategyResult<InstrumentDecision> {
         let long = ctx.position.filter(|p| p.side() == OnlyPositionSide::Long);
-        if let Some(p) = long
+        let opening = ctx.open_orders.iter().find(|order| {
+            &order.instrument == ctx.instrument
+                && order.side == OnlyOrderSide::Buy
+                && !order.reduces_exposure
+        });
+        // 从首次见单开始核对。原买单分次成交时，等原单结束后再固定初仓。
+        if rules.partial.is_some()
+            && self.partial.is_none()
+            && let Some(buy) = opening
+        {
+            let matches_position = match long {
+                Some(p) => &buy.filled_quantity == p.quantity(),
+                None => buy.filled_quantity.is_zero(),
+            };
+            if ctx.open_orders.len() != 1
+                || self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|previous| previous.id != buy.request_id)
+                || !matches_position
+            {
+                return Err(StrategyError::InvalidInput("inconsistent partial entry"));
+            }
+        } else if let Some(p) = long
             && rules.partial.is_some()
         {
-            let initial = self
-                .initial_quantity
-                .get_or_insert_with(|| p.quantity().clone());
-            self.reduced |= p.quantity() < initial;
+            self.partial
+                .get_or_insert_with(|| PartialPosition::new(p.quantity()))
+                .observe(p.quantity(), ctx, self.pending.as_ref())?;
         } else {
-            self.initial_quantity = None;
-            self.reduced = false;
+            self.partial = None;
         }
+        let filled = self.partial.as_ref().and_then(|state| state.filled);
         let entry_block = if rules.manages_entries() {
             let at = i64::try_from(ctx.time.as_of.unix_nanos())
                 .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))?;
@@ -495,7 +619,7 @@ impl OrderClock {
         let exit = if let Some(p) = long
             && (order.is_none() || watch_partial)
         {
-            rules.for_position(self.reduced).exit_reason(
+            rules.for_position(filled).exit_reason(
                 self.held.unwrap_or_default(),
                 p.average_cost().zip(ctx.limit_basis.map(|b| b.close)),
                 self.peak.as_ref(),
@@ -525,11 +649,12 @@ impl OrderClock {
                 .order_intent()
                 .and_then(|intent| intent.execution_intent())
                 .is_some_and(|execution| !execution.reduces_exposure());
-        let blocked = if increasing && rules.partial.is_some() && long.is_some() {
-            Some("partial-no-increase")
-        } else {
-            entry_block.filter(|_| increasing)
-        };
+        let blocked =
+            if increasing && rules.partial.is_some() && (long.is_some() || opening.is_some()) {
+                Some("partial-no-increase")
+            } else {
+                entry_block.filter(|_| increasing)
+            };
         if let Some(order) = order {
             if let Some(previous) = &mut self.pending
                 && previous.id != order.request_id
@@ -652,8 +777,9 @@ impl OrderClock {
                 action.contract_decision(ctx, [reason; 3])
             };
         }
-        if let (Some(p), Some(partial)) = (long, rules.partial)
-            && !self.reduced
+        if let (Some(p), Some(state)) = (long, self.partial.as_mut())
+            // 数量异常回升时不能按回升后的持仓重复卖出。
+            && p.quantity() == &state.lowest
             && decision.order_intent().is_none()
             && decision
                 .quantity()
@@ -661,14 +787,23 @@ impl OrderClock {
         {
             let basis = ctx.limit_basis.ok_or(BAD_PRICE)?;
             let cost = p.average_cost().ok_or(BAD_PRICE)?;
-            if basis.close >= &partial.line(cost)? {
+            if let Some((stage, partial)) = rules.partial_target(cost, basis.close, filled)? {
                 let grid = basis
                     .rules
                     .filter(|r| r.instrument_id() == ctx.instrument)
                     .ok_or(BAD_PRICE)?;
                 let sell = ctx.limit_price(OnlyOrderSide::Sell)?;
-                return match partial.split(p.quantity(), &sell, grid)? {
-                    Some(change) => change.decision(self.mode, ctx),
+                return match partial.split(&state.initial, p.quantity(), &sell, grid)? {
+                    Some(change) => {
+                        let target = change.remaining.clone();
+                        let intent = change.decision(stage, self.mode, ctx)?;
+                        state.expected = Some(ExpectedReduction {
+                            stage,
+                            before: p.quantity().clone(),
+                            target,
+                        });
+                        Ok(intent)
+                    }
                     None => InstrumentDecision::hold("partial-below-minimum"),
                 };
             }

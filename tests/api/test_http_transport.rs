@@ -921,7 +921,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
                     "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
-                    "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED","PARTIAL_TAKE_PROFIT","PARTIAL_EXIT_CANCEL"
+                    "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED","PARTIAL_TAKE_PROFIT","SECOND_PARTIAL_TAKE_PROFIT","PARTIAL_EXIT_CANCEL"
                 ]));
             fields("SignalSummary", &[
                 "bar_count", "trigger_count", "no_order_count", "open_count", "close_count",
@@ -1260,14 +1260,16 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     }
     fields("ConditionEvidence",&["entry","exit","waiting_for_reset","no_signal_reason"]);
     fields("GroupEvidence",&["mode","matched","items","confirmed_bars","required_bars","triggered"]);
-    fields("PartialExitState",&["initial_quantity","reduced_quantity","trigger_price","filled_ns"]);
+    fields("PartialExitState",&["initial_quantity","reduced_quantity","stages"]);
+    fields("PartialExitStage",&["stage","trigger_price","cumulative_close_bps","filled_ns"]);
     fields("PositionManagement",&["partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
     fields("EntryControl", &["daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
         "active_rules","started_rules","ended_rules","paused_since_ns","resumed","blocked","cancel_requested"]);
     fields("EntryControlTotals", &["pauses","paused_bars","resumptions","blocked_entries","cancel_requests"]);
     fields("StrategyRisk", &["overall","max_consecutive_losses","by_exit","entry_control","partial_exit_count"]);
     fields("ConfigurationChanges",&["conditions","management","size_changed","left_size","right_size"]);
-    fields("CycleAttribution",&["risk","entry","partial_exit","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
+    fields("CycleAttribution",&["risk","entry","partial_exits","exit","max_float_pnl","min_float_pnl","funding","pnl_after_funding","return_rate"]);
+    fields("OpenRoundDetail",&["entry","partial_exits","average_cost","last_close","floating_pnl","held_bars","risk"]);
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
