@@ -560,11 +560,11 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
         let mut pending = ctx.open_orders[0].clone();
         pending.side = OnlyOrderSide::Buy;
         pending.reduces_exposure = false;
-        for (size, expected) in [
-            (Decimal(q("0.5")), "0.25"),
-            (Notional(q("50")), "0.25"),
-            (EquityBps(5000), "0.22"),
-            (RiskBps(500), "0.22"),
+        for (size, expected, probe) in [
+            (Decimal(q("0.5")), "0.25", "0.2"),
+            (Notional(q("50")), "0.25", "0.2"),
+            (EquityBps(5000), "0.22", "0.18"),
+            (RiskBps(500), "0.22", "0.18"),
         ] {
             let params = BTreeMap::from([
                 ("buy_limit".into(), Decimal(close.clone())),
@@ -577,62 +577,76 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                 ("quantity".into(), size.clone()),
                 ("target_quantity".into(), size),
             ]);
-            let rules = Management::parse(&params).unwrap();
-            for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
-                let mut clock = OrderClock::new(mode);
-                for n in 1_i64..=6 {
-                    let at = OnlyTimestamp::from_unix_nanos((n * 60_000_000_000).into());
-                    pending.status = if n == 4 {
-                        OpenOrderStatus::Unknown
-                    } else {
-                        OpenOrderStatus::Known(OnlyOrderStatus::Accepted)
-                    };
-                    let active = InstrumentContext {
-                        params: &params,
-                        position: if n == 2 { held } else { None },
-                        time: DecisionTime {
-                            as_of: &at,
-                            visible_until: &at,
-                            calendar_version: "test",
-                        },
-                        account: AccountSummary {
-                            timestamp: &at,
-                            total_equity: if n == 1 { &close } else { &equity },
-                            ..ctx.account
-                        },
-                        open_orders: if n == 4 || n == 5 {
-                            std::slice::from_ref(&pending)
+            for pause in [false, true] {
+                let mut params = params.clone();
+                if pause {
+                    params.extend([
+                        ("drawdown_pause_bps".into(), Integer(1000)),
+                        // 第四根暂停到期，原买单仍未知。第五根才恢复为已接受，须先撤单。
+                        ("drawdown_pause_bars".into(), Integer(2)),
+                        ("drawdown_resume_bps".into(), Integer(500)),
+                        ("drawdown_probe_size_bps".into(), Integer(4000)),
+                    ]);
+                }
+                let rules = Management::parse(&params).unwrap();
+                for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+                    let mut clock = OrderClock::new(mode);
+                    for n in 1_i64..=6 {
+                        let at = OnlyTimestamp::from_unix_nanos((n * 60_000_000_000).into());
+                        pending.status = if n == 4 {
+                            OpenOrderStatus::Unknown
                         } else {
-                            &[]
-                        },
-                        limit_basis: Some(LimitBasis {
-                            close: &close,
-                            tick: grid.price_tick(),
-                            rules: Some(&grid),
-                        }),
-                        ..ctx
-                    };
-                    let proposed = if n == 1 || n == 2 || n == 5 {
-                        InstrumentDecision::hold("wait").unwrap()
-                    } else if mode == ExitMode::SpotTarget {
-                        LongAction::Open
-                            .spot_decision(&active, ["open"; 3])
-                            .unwrap()
-                    } else {
-                        LongAction::Open
-                            .contract_decision(&active, ["open"; 3])
-                            .unwrap()
-                    };
-                    let actual = clock.apply(rules, &active, proposed).unwrap();
-                    match n {
-                        4 => assert_eq!(actual.reason(), "order-unconfirmed"),
-                        3 | 6 => assert_eq!(
-                            actual
-                                .quantity()
-                                .or_else(|| actual.order_intent()?.contract_quantity()),
-                            Some(&q(expected))
-                        ),
-                        _ => assert_eq!(actual.reason(), "wait"),
+                            OpenOrderStatus::Known(OnlyOrderStatus::Accepted)
+                        };
+                        let active = InstrumentContext {
+                            params: &params,
+                            position: if n == 2 { held } else { None },
+                            time: DecisionTime {
+                                as_of: &at,
+                                visible_until: &at,
+                                calendar_version: "test",
+                            },
+                            account: AccountSummary {
+                                timestamp: &at,
+                                total_equity: if n == 1 { &close } else { &equity },
+                                ..ctx.account
+                            },
+                            open_orders: if n == 4 || n == 5 {
+                                std::slice::from_ref(&pending)
+                            } else {
+                                &[]
+                            },
+                            limit_basis: Some(LimitBasis {
+                                close: &close,
+                                tick: grid.price_tick(),
+                                rules: Some(&grid),
+                            }),
+                            ..ctx
+                        };
+                        let proposed = if n == 1 || n == 2 || n == 5 {
+                            InstrumentDecision::hold("wait").unwrap()
+                        } else if mode == ExitMode::SpotTarget {
+                            LongAction::Open
+                                .spot_decision(&active, ["open"; 3])
+                                .unwrap()
+                        } else {
+                            LongAction::Open
+                                .contract_decision(&active, ["open"; 3])
+                                .unwrap()
+                        };
+                        let actual = clock.apply(rules, &active, proposed).unwrap();
+                        match n {
+                            3 if pause => assert_eq!(actual.reason(), "drawdown-pause"),
+                            5 if pause => assert_eq!(actual.reason(), "risk-entry-cancel"),
+                            4 => assert_eq!(actual.reason(), "order-unconfirmed"),
+                            3 | 6 => assert_eq!(
+                                actual
+                                    .quantity()
+                                    .or_else(|| actual.order_intent()?.contract_quantity()),
+                                Some(&q(if pause { probe } else { expected }))
+                            ),
+                            _ => assert_eq!(actual.reason(), "wait"),
+                        }
                     }
                 }
             }

@@ -153,6 +153,8 @@ struct Totals {
 impl Totals {
     fn observe(&mut self, row: &Value, filter: &str) -> Result<bool> {
         self.bars += 1;
+        let pause = &row["management"]["drawdown_control"]["pause"];
+        let now = |key: &str| !row["timestamp_ns"].is_null() && pause[key] == row["timestamp_ns"];
         let filled = row["order_status"] == "FILLED";
         let triggered = !row["action"].is_null()
             || matches!(
@@ -212,6 +214,10 @@ impl Totals {
                 .as_u64()
                 .is_some_and(|n| n > 0),
             "EQUITY_NEW_HIGH" => row["management"]["drawdown_control"]["new_high"] == true,
+            "DRAWDOWN_PAUSED" => pause["phase"] == "PAUSED",
+            "DRAWDOWN_PROBE" => now("probe_opened_ns"),
+            "DRAWDOWN_REPAUSED" => now("repaused_ns"),
+            "DRAWDOWN_RESUMED" => now("resumed_ns"),
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
             "REENTRY_RELEASED" => {
                 !row["timestamp_ns"].is_null()
@@ -743,9 +749,19 @@ impl HoldingTrace {
         let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
+            let pending_buy = if rules.drawdown.is_some_and(|plan| plan.pause.is_some()) {
+                match array(&row["open_orders"])? {
+                    [] => false,
+                    [order] if order["side"] == "BUY" => true,
+                    [order] if order["side"] == "SELL" => false,
+                    _ => return Err(Error::Integrity),
+                }
+            } else {
+                false
+            };
             let state = self
                 .entries
-                .advance(rules, at, &equity, cost.is_some())
+                .advance(rules, at, &equity, cost.is_some(), pending_buy)
                 .map_err(|_| Error::Integrity)?;
             let reason = text(&row["decision"]["reason"])?;
             if rules.controls_size() {
@@ -758,7 +774,28 @@ impl HoldingTrace {
                     )
                     .map_err(|_| Error::Integrity)?
                     .ok_or(Error::Integrity)?;
+                    let pause = d.pause.as_ref().map(|p| {
+                        use onlyalpha_strategy::entry::PausePhase;
+                        let phase = match p.phase {
+                            PausePhase::Paused => "PAUSED",
+                            PausePhase::Probe => "PROBE",
+                            PausePhase::Recovering => "RECOVERING",
+                            PausePhase::Resumed => "RESUMED",
+                        };
+                        json!({
+                            "phase":phase, "paused_ns":p.paused_ns.to_string(),
+                            "pause_equity":show(&p.pause_equity),"remaining_bars":p.remaining.to_string(),
+                            "probe_count":p.entries.to_string(),"probe_size_bps":control.probe_bps,
+                            "probe_binding":control.probe_bps==Some(bps),
+                            "probe_opened_ns":p.probe_opened_ns.map(|v|v.to_string()),
+                            "probe_closed_ns":p.probe_closed_ns.map(|v|v.to_string()),
+                            "probe_pnl":p.probe_pnl.as_ref().map(show),
+                            "repaused_ns":p.repaused_ns.map(|v|v.to_string()),
+                            "resumed_ns":p.resumed_ns.map(|v|v.to_string())
+                        })
+                    });
                     drawdown_control = json!({
+                        "pause":pause,
                         "high_water_mark":show(&d.high),"high_ns":d.high_ns.to_string(),
                         "new_high":d.new_high,"underwater_bars":d.underwater_bars.to_string(),
                         "drawdown":rate.to_plain_string(),"stage":d.stage,"size_bps":control.drawdown_bps,
@@ -783,6 +820,7 @@ impl HoldingTrace {
                     (true, false, true) => Some("EXIT_DRAWDOWN"),
                     (false, true, true) => Some("LOSS_DRAWDOWN"),
                     (true, true, true) => Some("ALL"),
+                    (false, false, false) if control.probe_bps == Some(bps) => Some("PROBE"),
                     _ => return Err(Error::Integrity),
                 };
                 size_control = json!({
@@ -1500,11 +1538,11 @@ mod tests {
         let minute = 60_000_000_000_i64;
         trace
             .entries
-            .advance(rules, start, &n("100"), false)
+            .advance(rules, start, &n("100"), false, false)
             .unwrap();
         trace
             .entries
-            .advance(rules, start + minute, &n("100"), true)
+            .advance(rules, start + minute, &n("100"), true, false)
             .unwrap();
         let row = json!({"timestamp_ns":start + 2 * minute,"close":"100",
             "account":{"total_equity":"99","positions":[]},"intent":null,

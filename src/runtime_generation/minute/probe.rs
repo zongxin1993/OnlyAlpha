@@ -1051,6 +1051,22 @@ mod tests {
         check_protected_usdm("drawdown_loss_risk")
     }
     #[test]
+    fn official_three_day_drawdown_pause_usdm() {
+        check_protected_usdm("drawdown_pause")
+    }
+    #[test]
+    fn official_three_day_drawdown_probe_usdm() {
+        check_protected_usdm("drawdown_probe")
+    }
+    #[test]
+    fn official_three_day_drawdown_probe_retry_usdm() {
+        check_protected_usdm("drawdown_probe_retry")
+    }
+    #[test]
+    fn official_three_day_drawdown_recovery_usdm() {
+        check_protected_usdm("drawdown_recovery")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }

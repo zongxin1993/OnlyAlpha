@@ -3,7 +3,7 @@ use crate::{
     callback::{StrategyError, StrategyResult},
     management::Management,
 };
-use onlyalpha_domain::numeric::OnlyDecimal;
+use onlyalpha_domain::numeric::{OnlyDecimal, only_subtract};
 
 const MINUTE: i64 = 60_000_000_000;
 const DAY: i64 = 1440 * MINUTE;
@@ -27,6 +27,46 @@ pub struct DrawdownPlan {
     pub first: DrawdownTier,
     pub second: Option<DrawdownTier>,
     pub confirm_bars: i64,
+    pub pause: Option<DrawdownPause>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrawdownPause {
+    pub trigger_bps: i64,
+    pub bars: i64,
+    pub resume_bps: i64,
+    pub probe_bps: i64,
+    pub max_entries: i64,
+    pub repause_bars: i64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PausePhase {
+    Paused,
+    Probe,
+    Recovering,
+    Resumed,
+}
+
+impl PausePhase {
+    pub fn probing(self) -> bool {
+        matches!(self, Self::Probe | Self::Recovering)
+    }
+}
+
+/// 第一次暂停后保留最近一轮的触发依据和最近一次已完成试探，供逐柱复盘。
+#[derive(Debug, Clone)]
+pub struct PauseStatus {
+    pub phase: PausePhase,
+    pub paused_ns: i64,
+    pub pause_equity: OnlyDecimal,
+    pub remaining: i64,
+    pub entries: i64,
+    pub probe_opened_ns: Option<i64>,
+    pub probe_closed_ns: Option<i64>,
+    pub probe_pnl: Option<OnlyDecimal>,
+    pub repaused_ns: Option<i64>,
+    pub resumed_ns: Option<i64>,
 }
 
 /// 只从逐次可见的收盘权益推进。日内限制使用独立的当日高点。
@@ -41,6 +81,7 @@ pub struct DrawdownState {
     pub confirmed_bars: i64,
     pub reduced_ns: Option<i64>,
     pub restored_ns: Option<i64>,
+    pub pause: Option<PauseStatus>,
     equity: OnlyDecimal,
 }
 
@@ -109,8 +150,85 @@ impl DrawdownPlan {
             restored_ns: (stage < old)
                 .then_some(at)
                 .or_else(|| prev.and_then(|p| p.restored_ns)),
+            pause: None,
             equity: equity.clone(),
         })
+    }
+}
+
+impl DrawdownPause {
+    fn observe(
+        self,
+        clock: &EntryClock,
+        at: i64,
+        current: &DrawdownState,
+        holding: bool,
+        pending_increase: bool,
+    ) -> StrategyResult<Option<PauseStatus>> {
+        let previous = clock
+            .last
+            .as_ref()
+            .and_then(|s| s.drawdown.as_ref()?.pause.as_ref());
+        let value = current.equity.as_big_decimal() * 10000_i64;
+        let line = |bps: i64| current.high.as_big_decimal() * (10000 - bps);
+        let Some(mut s) = previous.filter(|s| s.phase != PausePhase::Resumed).cloned() else {
+            if value > line(self.trigger_bps) {
+                return Ok(previous.cloned());
+            }
+            return Ok(Some(PauseStatus {
+                phase: PausePhase::Paused,
+                paused_ns: at,
+                pause_equity: current.equity.clone(),
+                remaining: self.bars,
+                entries: 0,
+                probe_opened_ns: None,
+                probe_closed_ns: None,
+                probe_pnl: None,
+                repaused_ns: None,
+                resumed_ns: None,
+            }));
+        };
+        let recovered = value >= line(self.resume_bps);
+        if s.phase == PausePhase::Paused {
+            // 含触发当根。过期后原仓尚未退出且未恢复时，继续禁止增险。
+            s.remaining = (s.remaining - 1).max(0);
+            // 原增险单即使回报未知也必须等到终结，避免把原始规模的迟到成交算成试探。
+            if s.remaining == 0 && !pending_increase {
+                if recovered {
+                    s.phase = PausePhase::Resumed;
+                    s.resumed_ns = Some(at);
+                } else if !holding {
+                    s.phase = PausePhase::Probe;
+                    s.entries = 0;
+                }
+            }
+        } else if holding && !clock.holding {
+            // 从零首次变为实仓才占一次额度。部分成交、部分退出均不另开一轮。
+            s.entries += 1;
+            s.probe_opened_ns = Some(at);
+        } else if !holding && clock.holding {
+            let before = clock
+                .flat_equity
+                .as_ref()
+                .ok_or(StrategyError::InvalidInput("missing probe equity"))?;
+            let pnl = only_subtract(&current.equity, before)
+                .map_err(|_| StrategyError::InvalidInput("invalid probe equity"))?;
+            s.probe_closed_ns = Some(at);
+            if &current.equity > before && recovered {
+                s.phase = PausePhase::Resumed;
+                s.resumed_ns = Some(at);
+            } else if pnl.is_negative() || s.entries >= self.max_entries {
+                s.phase = PausePhase::Paused;
+                s.paused_ns = at;
+                s.pause_equity = current.equity.clone();
+                s.repaused_ns = Some(at);
+                s.remaining = self.repause_bars;
+            } else if !pnl.is_zero() {
+                s.phase = PausePhase::Recovering;
+            }
+            s.probe_pnl = Some(pnl);
+        }
+        Ok(Some(s))
     }
 }
 
@@ -120,6 +238,7 @@ pub struct SizeControl {
     pub exit_bps: Option<i64>,
     pub loss_bps: Option<i64>,
     pub drawdown_bps: Option<i64>,
+    pub probe_bps: Option<i64>,
 }
 
 impl SizeControl {
@@ -128,6 +247,7 @@ impl SizeControl {
             .unwrap_or(10000)
             .min(self.loss_bps.unwrap_or(10000))
             .min(self.drawdown_bps.unwrap_or(10000))
+            .min(self.probe_bps.unwrap_or(10000))
     }
 }
 
@@ -175,6 +295,12 @@ impl EntryStatus {
     ) -> SizeControl {
         SizeControl {
             exit_bps: reentry.size_bps,
+            probe_bps: self
+                .drawdown
+                .as_ref()
+                .and_then(|d| d.pause.as_ref())
+                .filter(|s| s.phase.probing())
+                .and_then(|_| rules.drawdown?.pause.map(|p| p.probe_bps)),
             drawdown_bps: self
                 .drawdown
                 .as_ref()
@@ -201,22 +327,26 @@ pub struct EntryClock {
 }
 
 impl EntryClock {
-    /// 每根已闭合柱调用一次。成交、撤单和资金变动先由账户和仓位所属组件确认。
+    /// 每根已闭合柱调用一次。增险单未终结时 pending_increase 为真，含回报未知和撤单中。
     pub fn advance(
         &mut self,
         rules: Management,
         at_ns: i64,
         equity: &OnlyDecimal,
         holding: bool,
+        pending_increase: bool,
     ) -> StrategyResult<&EntryStatus> {
         let last = self.last.as_ref();
         if last.is_some_and(|s| at_ns <= s.at_ns) {
             return Err(StrategyError::InvalidInput("unordered entry observations"));
         }
-        let drawdown = rules
+        let mut drawdown = rules
             .drawdown
             .map(|plan| plan.observe(last, at_ns, equity))
             .transpose()?;
+        if let (Some(plan), Some(state)) = (rules.drawdown.and_then(|d| d.pause), &mut drawdown) {
+            state.pause = plan.observe(self, at_ns, state, holding, pending_increase)?;
+        }
         let today = last.filter(|s| s.at_ns.div_euclid(DAY) == at_ns.div_euclid(DAY));
         let daily_entries =
             today.map_or(0, |s| s.daily_entries) + i64::from(holding && !self.holding);
@@ -246,6 +376,13 @@ impl EntryClock {
             {
                 active.push(reason);
             }
+        }
+        if drawdown
+            .as_ref()
+            .and_then(|d| d.pause.as_ref())
+            .is_some_and(|s| s.phase == PausePhase::Paused)
+        {
+            active.push("drawdown-pause");
         }
         let mut consecutive_losses = last.map_or(0, |s| s.consecutive_losses);
         let previous_stage = last.map_or(0, |s| s.loss_stage);

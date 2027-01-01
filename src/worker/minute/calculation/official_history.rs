@@ -693,10 +693,18 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         "reentry_recovery" if spot => |events| check_recovery(events, true),
         "reentry_recovery" => |events| check_recovery(events, false),
         "reentry_cooldown" | "reentry_confirm" | "reentry_pullback" => check_reentry,
-        "size_after_stop" | "size_loss_ladder" | "size_win_restore" | "size_reentry_risk"
-        | "drawdown_size" | "drawdown_ladder" | "drawdown_restore" | "drawdown_loss_risk" => {
-            check_sized_rounds
-        }
+        "size_after_stop"
+        | "size_loss_ladder"
+        | "size_win_restore"
+        | "size_reentry_risk"
+        | "drawdown_size"
+        | "drawdown_ladder"
+        | "drawdown_restore"
+        | "drawdown_loss_risk"
+        | "drawdown_pause"
+        | "drawdown_probe"
+        | "drawdown_probe_retry"
+        | "drawdown_recovery" => check_sized_rounds,
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"

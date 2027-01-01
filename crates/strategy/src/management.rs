@@ -17,7 +17,13 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 82] = [
+pub const PARAMETERS: [&str; 88] = [
+    "drawdown_pause_bps",
+    "drawdown_pause_bars",
+    "drawdown_resume_bps",
+    "drawdown_probe_size_bps",
+    "drawdown_probe_max_entries",
+    "drawdown_repause_bars",
     "drawdown_trigger_bps",
     "drawdown_size_bps",
     "drawdown_restore_bps",
@@ -231,10 +237,11 @@ impl Management {
                     "entry_start_minute" => (0..1440).contains(value),
                     "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
-                    "drawdown_restore_bps" | "second_drawdown_restore_bps" => {
-                        (0..10000).contains(value)
-                    }
+                    "drawdown_restore_bps"
+                    | "second_drawdown_restore_bps"
+                    | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
+                    | "drawdown_pause_bps"
                     | "drawdown_trigger_bps"
                     | "second_drawdown_trigger_bps"
                     | "stop_size_bps"
@@ -251,6 +258,7 @@ impl Management {
                     | "loss_size_bps"
                     | "second_loss_size_bps"
                     | "drawdown_size_bps"
+                    | "drawdown_probe_size_bps"
                     | "second_drawdown_size_bps"
                     | "partial_close_bps"
                     | "second_partial_close_bps" => (1..10000).contains(value),
@@ -461,6 +469,38 @@ impl Management {
                 first.map_or(0, |v| v.trigger_bps),
             )?;
             let confirm = read("drawdown_restore_confirm_bars")?;
+            let pause = match (
+                read("drawdown_pause_bps")?,
+                read("drawdown_pause_bars")?,
+                read("drawdown_resume_bps")?,
+                read("drawdown_probe_size_bps")?,
+                read("drawdown_probe_max_entries")?,
+                read("drawdown_repause_bars")?,
+            ) {
+                (None, None, None, None, None, None) => None,
+                (
+                    Some(trigger_bps),
+                    Some(bars),
+                    Some(resume_bps),
+                    Some(probe_bps),
+                    limit,
+                    retry,
+                ) if resume_bps < trigger_bps
+                    && second
+                        .or(first)
+                        .is_some_and(|t| t.trigger_bps < trigger_bps) =>
+                {
+                    Some(crate::entry::DrawdownPause {
+                        trigger_bps,
+                        bars,
+                        resume_bps,
+                        probe_bps,
+                        max_entries: limit.unwrap_or(1),
+                        repause_bars: retry.unwrap_or(bars),
+                    })
+                }
+                _ => return Err(StrategyError::InvalidDefinition("invalid drawdown pause")),
+            };
             match first {
                 Some(first)
                     if second.is_none_or(|s| {
@@ -473,6 +513,7 @@ impl Management {
                         first,
                         second,
                         confirm_bars: confirm.unwrap_or(1),
+                        pause,
                     })
                 }
                 None if second.is_none() && confirm.is_none() => None,
@@ -1116,12 +1157,16 @@ impl OrderClock {
         if rules.reentry.tracks_exit() && !self.reentry.prepared(minute_time()?) {
             return Err(StrategyError::InvalidInput("missing reentry observation"));
         }
+        let guarded = rules.drawdown.is_some_and(|plan| plan.pause.is_some());
         let (entry_block, size_bps) = if rules.manages_entries() {
             let status = self.entries.advance(
                 rules,
                 minute_time()?,
                 ctx.account.total_equity,
-                ctx.position.is_some_and(|p| !p.quantity().is_zero()),
+                ctx.position.is_some_and(|p| {
+                    !p.quantity().is_zero() && (!guarded || p.side() == OnlyPositionSide::Long)
+                }),
+                ctx.open_orders.iter().any(|o| !o.reduces_exposure),
             )?;
             (
                 status.block(),
@@ -1192,6 +1237,16 @@ impl OrderClock {
             .quantity()
             .is_some_and(|q| long.map_or(!q.is_zero(), |p| q > p.quantity()))
             || execution.is_some_and(|e| !e.reduces_exposure());
+        let opens_net_long = ctx.position.is_none()
+            && match self.mode {
+                ExitMode::SpotTarget => decision.quantity().is_some_and(|q| !q.is_zero()),
+                ExitMode::ContractOrder => execution.is_some_and(|e| {
+                    e.position_mode() == OnlyPositionMode::Netting
+                        && e.position_side() == OnlyPositionSide::Long
+                        && e.position_effect() == OnlyPositionEffect::Open
+                        && e.side() == OnlyOrderSide::Buy
+                }),
+            };
         // 归零时可能仍有未成交的增仓单。已确认的单子沿用风险撤单，未知单只观察。
         let reentry_block = self.reentry.state().and_then(|s| s.block());
         let blocked = if increasing && single_entry && (long.is_some() || opening.is_some()) {
@@ -1200,6 +1255,9 @@ impl OrderClock {
             } else {
                 "risk-no-increase"
             })
+        } else if guarded && increasing && (!opens_net_long || order.is_some()) {
+            // 净多试探不能借原生开空或其他在途单绕过缩量，减险与原单撤回仍优先处理。
+            Some("risk-no-increase")
         } else {
             entry_block.or(reentry_block).filter(|_| increasing)
         };
@@ -1270,7 +1328,11 @@ impl OrderClock {
                 }
                 return InstrumentDecision::hold("partial-pending");
             }
-            if !order.reduces_exposure && (entry_block.is_some() || reentry_block.is_some()) {
+            if !order.reduces_exposure
+                && (entry_block.is_some()
+                    || reentry_block.is_some()
+                    || (guarded && order.side != OnlyOrderSide::Buy))
+            {
                 pending.cancelling = true;
                 return Ok(InstrumentDecision::cancel_risk_entry());
             }
@@ -1373,17 +1435,7 @@ impl OrderClock {
             }
             return InstrumentDecision::hold(reason);
         }
-        // 原生策略开空同样受增险限制，但只有从空仓开净多才调整数量。
-        let opens_net_long = ctx.position.is_none()
-            && match self.mode {
-                ExitMode::SpotTarget => decision.quantity().is_some_and(|q| !q.is_zero()),
-                ExitMode::ContractOrder => execution.is_some_and(|e| {
-                    e.position_mode() == OnlyPositionMode::Netting
-                        && e.position_side() == OnlyPositionSide::Long
-                        && e.position_effect() == OnlyPositionEffect::Open
-                        && e.side() == OnlyOrderSide::Buy
-                }),
-            };
+
         if opens_net_long && size_bps < 10000 {
             return ctx.reduce_opening(&decision, size_bps, rules, self.entry_atr.as_ref());
         }

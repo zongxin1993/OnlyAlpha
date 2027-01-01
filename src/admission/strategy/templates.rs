@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 42] = [
+const CATALOG: [(&str, &str); 46] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -45,6 +45,10 @@ const CATALOG: [(&str, &str); 42] = [
     ("drawdown_ladder", "权益回撤两档缩减开仓金额"),
     ("drawdown_restore", "回撤收窄后确认并恢复仓位"),
     ("drawdown_loss_risk", "权益回撤与连亏联合限制风险预算"),
+    ("drawdown_pause", "深度回撤后跨日暂停开仓"),
+    ("drawdown_probe", "暂停后按受限金额试探开仓"),
+    ("drawdown_probe_retry", "风险预算试探亏损后延长暂停"),
+    ("drawdown_recovery", "权益回撤暂停后分步恢复"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -97,7 +101,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_size"
         | "drawdown_ladder"
         | "drawdown_restore"
-        | "drawdown_loss_risk" => "partial_profit",
+        | "drawdown_loss_risk"
+        | "drawdown_pause"
+        | "drawdown_probe"
+        | "drawdown_probe_retry"
+        | "drawdown_recovery" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -203,6 +211,34 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
     }
     let integer = |n: i64| json!({"integer":n.to_string()});
     if id == "partial_profit" {
+        // 复用四种既有开仓计划，仅增加深度回撤约束。对外保留原模板 ID。
+        let mut pause = |trigger, bars, resume, size, entries, retry| {
+            params["drawdown_pause_bps"] = integer(trigger);
+            params["drawdown_pause_bars"] = integer(bars);
+            params["drawdown_resume_bps"] = integer(resume);
+            params["drawdown_probe_size_bps"] = integer(size);
+            params["drawdown_probe_max_entries"] = integer(entries);
+            params["drawdown_repause_bars"] = integer(retry);
+        };
+        let variant = match variant {
+            "drawdown_pause" => {
+                pause(2, 12, 1, 2500, 1, 12);
+                "drawdown_size"
+            }
+            "drawdown_probe" => {
+                pause(3, 6, 1, 3000, 2, 6);
+                "drawdown_ladder"
+            }
+            "drawdown_probe_retry" => {
+                pause(2, 4, 1, 3500, 2, 12);
+                "drawdown_loss_risk"
+            }
+            "drawdown_recovery" => {
+                pause(3, 4, 2, 5000, 3, 8);
+                "drawdown_restore"
+            }
+            other => other,
+        };
         params["buy_offset_bps"] = integer(0);
         params["sell_offset_bps"] = integer(-1);
         params["max_holding_bars"] = integer(30);

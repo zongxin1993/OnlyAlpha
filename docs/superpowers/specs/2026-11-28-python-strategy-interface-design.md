@@ -74,7 +74,7 @@
 
 [清仓后再入场](../../manual-backtest-strategy-validation.md#清仓后再入场)沿用同一回调入口。宿主根据实际清仓成交和上一轮初始风险核对等待条件。`rearm_after_time=1` 要求时间退出后开仓组先失效，`fresh_reentry_confirm=1` 从冷却和价格条件同时解除时重新累计开仓确认。Python 与 Rust 作者均从上下文读取条件结果，不自行推断成交。
 
-[清仓后调整开仓规模](../../manual-backtest-strategy-validation.md#清仓后调整开仓规模)由宿主统一应用。Python 和 Rust 回调均返回原计划，例如 `stop_size_bps=5000` 表示止损清仓后下轮最多按原计划的 50% 开仓。启用[权益回撤限制](../../manual-backtest-strategy-validation.md#账户权益回撤降仓)时，宿主按可见收盘总权益维护跨日高点和恢复进度，按退出、连亏和回撤三者的最小比例调整新开多仓。回调不自行累计连亏、跟踪账户高点或再次缩量。双均线示例在启用调仓时维持实际持仓，已有买单则等待，避免按原固定数量补仓。
+[清仓后调整开仓规模](../../manual-backtest-strategy-validation.md#清仓后调整开仓规模)由宿主统一应用。Python 和 Rust 回调均返回原计划，例如 `stop_size_bps=5000` 表示止损清仓后下轮最多按原计划的 50% 开仓。启用[权益回撤限制](../../manual-backtest-strategy-validation.md#账户权益回撤降仓)时，宿主按可见收盘总权益维护跨日高点和恢复进度，按退出、连亏和回撤的最小比例调整新开多仓。启用[深度回撤暂停](../../manual-backtest-strategy-validation.md#深度回撤暂停与试探恢复)时，由宿主拦截增险、撤回已确认买单、跟踪实际试探成交和清仓净盈亏，试探比例也参与取小。回调不自行累计连亏、跟踪账户高点或再次缩量。双均线示例在启用调仓时维持实际持仓，已有买单则等待，避免按原固定数量补仓。
 
 条件策略的 Python 与 Rust 示例都只返回当前意图。使用 `ema_daily` 或 `macd_session` 时，作者无需在回调中累计盈亏或重建跨日状态。Runtime 在同一订单管理步骤按冻结的[开仓限制](../../strategy.md#分钟回测策略)决定是否保留买入意图或发起撤单。平仓意图不受这些限制影响。
 

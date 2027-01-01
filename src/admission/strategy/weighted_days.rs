@@ -365,6 +365,22 @@ fn official_three_day_drawdown_loss_risk_spot() {
     check_compound_spot("drawdown_loss_risk")
 }
 #[test]
+fn official_three_day_drawdown_pause_spot() {
+    check_compound_spot("drawdown_pause")
+}
+#[test]
+fn official_three_day_drawdown_probe_spot() {
+    check_compound_spot("drawdown_probe")
+}
+#[test]
+fn official_three_day_drawdown_probe_retry_spot() {
+    check_compound_spot("drawdown_probe_retry")
+}
+#[test]
+fn official_three_day_drawdown_recovery_spot() {
+    check_compound_spot("drawdown_recovery")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }
