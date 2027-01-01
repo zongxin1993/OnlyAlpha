@@ -15,7 +15,12 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 26] = [
+pub const PARAMETERS: [&str; 31] = [
+    "take_profit_r_milli",
+    "partial_take_profit_r_milli",
+    "second_partial_take_profit_r_milli",
+    "breakeven_trigger_r_milli",
+    "trailing_trigger_r_milli",
     "partial_take_profit_bps",
     "partial_close_bps",
     "second_partial_take_profit_bps",
@@ -44,6 +49,42 @@ pub const PARAMETERS: [&str; 26] = [
     "max_holding_bars",
 ];
 
+/// 净多仓的上涨触发距离。基点相对成本，千分之一 R 相对开仓时每单位的初始风险。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProfitTrigger {
+    Bps(i64),
+    RiskMilli(i64),
+}
+
+impl ProfitTrigger {
+    fn follows(self, previous: Self) -> bool {
+        match (self, previous) {
+            (Self::Bps(next), Self::Bps(last)) | (Self::RiskMilli(next), Self::RiskMilli(last)) => {
+                next > last
+            }
+            _ => false,
+        }
+    }
+
+    /// 使用实际成交成本和初始止损距离。触发价不按委托网格提前取整。
+    pub fn price(
+        self,
+        cost: &OnlyDecimal,
+        risk: Option<&OnlyDecimal>,
+    ) -> StrategyResult<OnlyDecimal> {
+        let delta = match self {
+            Self::Bps(n) => scaled(cost, n, "0.0001")?,
+            Self::RiskMilli(n) => scaled(
+                risk.filter(|r| !r.is_negative() && !r.is_zero())
+                    .ok_or(BAD_PRICE)?,
+                n,
+                "0.001",
+            )?,
+        };
+        Ok(only_add(cost, &delta)?)
+    }
+}
+
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Management {
     pub partial: Option<PartialExit>,
@@ -59,15 +100,15 @@ pub struct Management {
     pub entry_window: Option<(i64, i64)>,
     pub stop_atr_milli: Option<i64>,
     pub trailing_atr_milli: Option<i64>,
-    pub breakeven_trigger_bps: Option<i64>,
+    pub breakeven_trigger: Option<ProfitTrigger>,
     pub breakeven_offset_bps: Option<i64>,
-    pub trailing_trigger_bps: Option<i64>,
+    pub trailing_trigger: Option<ProfitTrigger>,
     pub max_position_bps: Option<i64>,
     pub cooldown_bars: Option<i64>,
     pub trailing_stop_bps: Option<i64>,
     pub max_pending_bars: Option<i64>,
     pub cancel_on_reverse: bool,
-    pub take_profit_bps: Option<i64>,
+    pub take_profit: Option<ProfitTrigger>,
     pub stop_loss_bps: Option<i64>,
     pub max_holding_bars: Option<i64>,
 }
@@ -110,13 +151,20 @@ impl Management {
                 "invalid order management parameter",
             )),
         };
-        let target = |trigger, size| -> StrategyResult<_> {
-            Ok(match (read(trigger)?, read(size)?) {
+        let trigger = |bps, risk| -> StrategyResult<_> {
+            match (read(bps)?, read(risk)?) {
+                (None, None) => Ok(None),
+                (Some(n), None) => Ok(Some(ProfitTrigger::Bps(n))),
+                (None, Some(n)) => Ok(Some(ProfitTrigger::RiskMilli(n))),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "conflicting price trigger units",
+                )),
+            }
+        };
+        let target = |bps, risk, size| -> StrategyResult<_> {
+            Ok(match (trigger(bps, risk)?, read(size)?) {
                 (None, None) => None,
-                (Some(trigger_bps), Some(close_bps)) => Some(PartialExit {
-                    trigger_bps,
-                    close_bps,
-                }),
+                (Some(trigger), Some(close_bps)) => Some(PartialExit { trigger, close_bps }),
                 _ => {
                     return Err(StrategyError::InvalidDefinition(
                         "partial exit requires price and size",
@@ -124,15 +172,22 @@ impl Management {
                 }
             })
         };
-        let partial = target("partial_take_profit_bps", "partial_close_bps")?;
-        let mut second_partial =
-            target("second_partial_take_profit_bps", "second_partial_close_bps")?;
+        let partial = target(
+            "partial_take_profit_bps",
+            "partial_take_profit_r_milli",
+            "partial_close_bps",
+        )?;
+        let mut second_partial = target(
+            "second_partial_take_profit_bps",
+            "second_partial_take_profit_r_milli",
+            "second_partial_close_bps",
+        )?;
         if let Some(second) = &mut second_partial {
             let first = partial.ok_or(StrategyError::InvalidDefinition(
                 "missing first partial exit",
             ))?;
             second.close_bps += first.close_bps;
-            if second.trigger_bps <= first.trigger_bps || second.close_bps >= 10000 {
+            if !second.trigger.follows(first.trigger) || second.close_bps >= 10000 {
                 return Err(StrategyError::InvalidDefinition(
                     "invalid second partial exit",
                 ));
@@ -165,15 +220,15 @@ impl Management {
             loss_cooldown_bars: read("loss_cooldown_bars")?,
             stop_atr_milli: read("stop_atr_milli")?,
             trailing_atr_milli: read("trailing_atr_milli")?,
-            breakeven_trigger_bps: read("breakeven_trigger_bps")?,
+            breakeven_trigger: trigger("breakeven_trigger_bps", "breakeven_trigger_r_milli")?,
             breakeven_offset_bps: read("breakeven_offset_bps")?,
-            trailing_trigger_bps: read("trailing_trigger_bps")?,
+            trailing_trigger: trigger("trailing_trigger_bps", "trailing_trigger_r_milli")?,
             max_position_bps: read("max_position_bps")?,
             cooldown_bars: read("cooldown_bars")?,
             trailing_stop_bps: read("trailing_stop_bps")?,
             max_pending_bars: read("max_pending_bars")?,
             cancel_on_reverse: read("cancel_on_reverse")? == Some(1),
-            take_profit_bps: read("take_profit_bps")?,
+            take_profit: trigger("take_profit_bps", "take_profit_r_milli")?,
             stop_loss_bps: read("stop_loss_bps")?,
             max_holding_bars: read("max_holding_bars")?,
         };
@@ -182,34 +237,46 @@ impl Management {
                 "loss limit and cooldown required together",
             ));
         }
-        if second_partial.or(partial).is_some_and(|last| {
-            policy
-                .take_profit_bps
-                .is_some_and(|n| n <= last.trigger_bps)
-        }) || (policy.breakeven_after_partial.is_some()
-            && policy.breakeven_trigger_bps.is_some())
+        if policy.uses_r() && policy.stop_loss_bps.is_none() && policy.stop_atr_milli.is_none() {
+            return Err(StrategyError::InvalidDefinition(
+                "R trigger requires an initial stop",
+            ));
+        }
+        if second_partial
+            .or(partial)
+            .is_some_and(|last| policy.take_profit.is_some_and(|n| !n.follows(last.trigger)))
+            || (policy.breakeven_after_partial.is_some() && policy.breakeven_trigger.is_some())
             || (policy.trailing_after_partial.is_some()
-                && (!policy.trails() || policy.trailing_trigger_bps.is_some()))
+                && (!policy.trails() || policy.trailing_trigger.is_some()))
         {
             return Err(StrategyError::InvalidDefinition(
                 "conflicting partial exit rules",
             ));
         }
+        let breakeven = policy.breakeven_trigger.or_else(|| {
+            Some(
+                match policy.breakeven_after_partial? {
+                    PartialStage::First => partial?,
+                    PartialStage::Second => second_partial?,
+                }
+                .trigger,
+            )
+        });
         if (policy.stop_loss_bps.is_some() && policy.stop_atr_milli.is_some())
             || (policy.trailing_stop_bps.is_some() && policy.trailing_atr_milli.is_some())
-            || (policy.trailing_trigger_bps.is_some() && !policy.trails())
-            || policy.breakeven_offset_bps.is_some_and(|v| {
-                policy
-                    .breakeven_trigger_bps
-                    .or_else(|| {
-                        match policy.breakeven_after_partial? {
-                            PartialStage::First => partial,
-                            PartialStage::Second => second_partial,
-                        }
-                        .map(|p| p.trigger_bps)
-                    })
-                    .is_none_or(|trigger| v >= trigger)
-            })
+            || (policy.trailing_trigger.is_some() && !policy.trails())
+            || policy
+                .breakeven_offset_bps
+                .is_some_and(|v| match breakeven {
+                    None => true,
+                    Some(ProfitTrigger::Bps(n)) => v >= n,
+                    // ATR 在开仓前未知，只有零偏移可保证低于触发价。
+                    Some(ProfitTrigger::RiskMilli(n)) => {
+                        policy.stop_loss_bps.map_or(v != 0, |loss| {
+                            i128::from(v) * 1000 >= i128::from(n) * i128::from(loss)
+                        })
+                    }
+                })
         {
             return Err(StrategyError::InvalidDefinition(
                 "conflicting or incomplete stop parameters",
@@ -258,17 +325,27 @@ impl Management {
     pub fn uses_atr(self) -> bool {
         self.stop_atr_milli.is_some() || self.trailing_atr_milli.is_some()
     }
+    /// 任一价格触发条件按本轮初始风险计量时，需要固定原开仓单的实际成本。
+    pub fn uses_r(self) -> bool {
+        [
+            self.take_profit,
+            self.partial.map(|p| p.trigger),
+            self.second_partial.map(|p| p.trigger),
+            self.breakeven_trigger,
+            self.trailing_trigger,
+        ]
+        .into_iter()
+        .any(|t| matches!(t, Some(ProfitTrigger::RiskMilli(_))))
+    }
     fn trails(self) -> bool {
         self.trailing_stop_bps.is_some() || self.trailing_atr_milli.is_some()
     }
     pub fn needs_peak(self) -> bool {
-        self.trails()
-            || self.breakeven_trigger_bps.is_some()
-            || self.breakeven_after_partial.is_some()
+        self.trails() || self.breakeven_trigger.is_some() || self.breakeven_after_partial.is_some()
     }
     pub fn needs_price(self) -> bool {
         self.partial.is_some()
-            || self.take_profit_bps.is_some()
+            || self.take_profit.is_some()
             || self.stop_loss_bps.is_some()
             || self.uses_atr()
             || self.needs_peak()
@@ -306,23 +383,27 @@ impl Management {
         peak: Option<&OnlyDecimal>,
         atr: Option<&OnlyDecimal>,
     ) -> StrategyResult<Protection> {
-        let mut levels = Protection::default();
-        if let Some(gap) = self.distance(cost, atr)? {
-            levels.stop = Some(only_subtract(cost, &gap)?);
+        let mut levels = Protection {
+            initial_risk_distance: self.distance(cost, atr)?,
+            ..Default::default()
+        };
+        let risk = levels.initial_risk_distance.as_ref();
+        if let Some(gap) = risk {
+            levels.stop = Some(only_subtract(cost, gap)?);
         }
-        if let Some(n) = self.take_profit_bps {
-            levels.take = Some(only_add(cost, &scaled(cost, n, "0.0001")?)?);
+        if let Some(n) = self.take_profit {
+            levels.take = Some(n.price(cost, risk)?);
         }
         if self.needs_peak() {
             let peak = peak
                 .filter(|p| !p.is_zero() && !p.is_negative())
                 .ok_or(BAD_PRICE)?;
-            let reached = |trigger: i64| -> StrategyResult<bool> {
-                Ok(peak >= &only_add(cost, &scaled(cost, trigger, "0.0001")?)?)
+            let reached = |trigger: ProfitTrigger| -> StrategyResult<bool> {
+                Ok(peak >= &trigger.price(cost, risk)?)
             };
             if self.breakeven_after_partial.is_some()
                 || self
-                    .breakeven_trigger_bps
+                    .breakeven_trigger
                     .map(reached)
                     .transpose()?
                     .unwrap_or(false)
@@ -337,7 +418,7 @@ impl Management {
                 )?);
             }
             if self.trails()
-                && match self.trailing_trigger_bps {
+                && match self.trailing_trigger {
                     Some(n) => reached(n)?,
                     None => true,
                 }
@@ -405,6 +486,7 @@ fn atr_gap(atr: Option<&OnlyDecimal>, n: i64) -> StrategyResult<OnlyDecimal> {
 }
 #[derive(Default)]
 pub struct Protection {
+    pub initial_risk_distance: Option<OnlyDecimal>,
     pub stop: Option<OnlyDecimal>,
     pub take: Option<OnlyDecimal>,
     pub breakeven: Option<OnlyDecimal>,
@@ -509,6 +591,7 @@ impl PartialPosition {
 /// 单策略、单标的的有序回调。调用方保证仓位与委托均来自本策略的同一执行链，
 /// 两次回调间不能混入外部成交。正式受理与成交身份由执行端口核对。
 pub struct OrderClock {
+    risk_cost: Option<OnlyDecimal>,
     mode: ExitMode,
     partial: Option<PartialPosition>,
     entries: crate::entry::EntryClock,
@@ -521,6 +604,7 @@ pub struct OrderClock {
 impl OrderClock {
     pub fn new(mode: ExitMode) -> Self {
         Self {
+            risk_cost: None,
             mode,
             partial: None,
             entries: Default::default(),
@@ -545,23 +629,24 @@ impl OrderClock {
                 && !order.reduces_exposure
         });
         // 从首次见单开始核对。原买单分次成交时，等原单结束后再固定初仓。
-        if rules.partial.is_some()
-            && self.partial.is_none()
-            && let Some(buy) = opening
-        {
+        let uses_r = rules.uses_r();
+        let single_entry = rules.partial.is_some() || uses_r;
+        if single_entry && let Some(buy) = opening {
             let matches_position = match long {
                 Some(p) => &buy.filled_quantity == p.quantity(),
                 None => buy.filled_quantity.is_zero(),
             };
-            if ctx.open_orders.len() != 1
+            if (long.is_some() && (self.partial.is_some() || self.risk_cost.is_some()))
+                || ctx.open_orders.len() != 1
                 || self
                     .pending
                     .as_ref()
                     .is_some_and(|previous| previous.id != buy.request_id)
                 || !matches_position
             {
-                return Err(StrategyError::InvalidInput("inconsistent partial entry"));
+                return Err(StrategyError::InvalidInput("inconsistent opening order"));
             }
+            self.partial = None;
         } else if let Some(p) = long
             && rules.partial.is_some()
         {
@@ -572,6 +657,16 @@ impl OrderClock {
             self.partial = None;
         }
         let filled = self.partial.as_ref().and_then(|state| state.filled);
+        // 只在原买单结束、实际持仓可见时固定 R 的成本。部分卖出、保本、跟踪均不改写。
+        if long.is_none() {
+            self.risk_cost = None;
+        } else if uses_r && opening.is_none() && self.risk_cost.is_none() {
+            self.risk_cost = Some(
+                long.and_then(|p| p.average_cost())
+                    .ok_or(BAD_PRICE)?
+                    .clone(),
+            );
+        }
         let entry_block = if rules.manages_entries() {
             let at = i64::try_from(ctx.time.as_of.unix_nanos())
                 .map_err(|_| StrategyError::InvalidInput("invalid minute timestamp"))?;
@@ -621,7 +716,10 @@ impl OrderClock {
         {
             rules.for_position(filled).exit_reason(
                 self.held.unwrap_or_default(),
-                p.average_cost().zip(ctx.limit_basis.map(|b| b.close)),
+                self.risk_cost
+                    .as_ref()
+                    .or_else(|| p.average_cost())
+                    .zip(ctx.limit_basis.map(|b| b.close)),
                 self.peak.as_ref(),
                 self.entry_atr.as_ref(),
             )?
@@ -649,12 +747,15 @@ impl OrderClock {
                 .order_intent()
                 .and_then(|intent| intent.execution_intent())
                 .is_some_and(|execution| !execution.reduces_exposure());
-        let blocked =
-            if increasing && rules.partial.is_some() && (long.is_some() || opening.is_some()) {
-                Some("partial-no-increase")
+        let blocked = if increasing && single_entry && (long.is_some() || opening.is_some()) {
+            Some(if rules.partial.is_some() {
+                "partial-no-increase"
             } else {
-                entry_block.filter(|_| increasing)
-            };
+                "risk-no-increase"
+            })
+        } else {
+            entry_block.filter(|_| increasing)
+        };
         if let Some(order) = order {
             if let Some(previous) = &mut self.pending
                 && previous.id != order.request_id
@@ -786,8 +887,14 @@ impl OrderClock {
                 .is_none_or(|target| target == p.quantity())
         {
             let basis = ctx.limit_basis.ok_or(BAD_PRICE)?;
-            let cost = p.average_cost().ok_or(BAD_PRICE)?;
-            if let Some((stage, partial)) = rules.partial_target(cost, basis.close, filled)? {
+            let cost = self
+                .risk_cost
+                .as_ref()
+                .or_else(|| p.average_cost())
+                .ok_or(BAD_PRICE)?;
+            if let Some((stage, partial)) =
+                rules.partial_target(cost, basis.close, self.entry_atr.as_ref(), filled)?
+            {
                 let grid = basis
                     .rules
                     .filter(|r| r.instrument_id() == ctx.instrument)
@@ -993,10 +1100,10 @@ mod tests {
         let d = |s: &str| s.parse::<OnlyDecimal>().unwrap();
         let p = Management {
             stop_atr_milli: Some(1500),
-            breakeven_trigger_bps: Some(100),
+            breakeven_trigger: Some(ProfitTrigger::Bps(100)),
             breakeven_offset_bps: Some(5),
             trailing_atr_milli: Some(1000),
-            trailing_trigger_bps: Some(200),
+            trailing_trigger: Some(ProfitTrigger::Bps(200)),
             ..Default::default()
         };
         let levels = |peak: &str| {
@@ -1068,7 +1175,7 @@ mod tests {
         let policy = Management {
             trailing_stop_bps: Some(250),
             stop_loss_bps: Some(100),
-            take_profit_bps: Some(1),
+            take_profit: Some(ProfitTrigger::Bps(1)),
             ..Default::default()
         };
         let peak = "120".parse().unwrap();
@@ -1094,7 +1201,7 @@ mod tests {
     #[test]
     fn exact_cost_boundaries_and_exit_precedence() {
         let policy = Management {
-            take_profit_bps: Some(125),
+            take_profit: Some(ProfitTrigger::Bps(125)),
             stop_loss_bps: Some(250),
             max_holding_bars: Some(2),
             ..Management::default()

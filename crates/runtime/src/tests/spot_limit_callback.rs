@@ -75,18 +75,42 @@ fn frozen_prices_must_match_spot_precision_tick_and_bounds() {
         "target_quantity".into(),
         StrategyParameter::Decimal("0.1".parse().unwrap()),
     );
+    // 固定量、无减仓档位时，ATR 距离也必须按实际买入限价验证。
+    let mut atr = partial.clone();
+    atr.insert("stop_atr_milli".into(), StrategyParameter::Integer(1000));
+    atr.insert(
+        "take_profit_r_milli".into(),
+        StrategyParameter::Integer(1500),
+    );
+    policy.check_sizing(&atr).unwrap();
+    assert!(relative.check_sizing(&atr).is_err());
+    atr.insert(
+        "buy_limit".into(),
+        StrategyParameter::Decimal("2".parse().unwrap()),
+    );
+    assert!(policy.check_sizing(&atr).is_err());
     partial.insert(
         "partial_take_profit_bps".into(),
         StrategyParameter::Integer(50),
     );
     partial.insert("partial_close_bps".into(), StrategyParameter::Integer(6000));
     policy.check_sizing(&partial).unwrap();
+    let mut risk = partial.clone();
+    risk.remove("partial_take_profit_bps");
+    risk.insert("stop_loss_bps".into(), StrategyParameter::Integer(50));
+    risk.insert(
+        "partial_take_profit_r_milli".into(),
+        StrategyParameter::Integer(1000),
+    );
+    policy.check_sizing(&risk).unwrap();
     // 0.04 余仓在错误的 150 报价下名义额为 6，在实际限价 100 下只有 4。
     partial.insert(
         "sell_limit".into(),
         StrategyParameter::Decimal("150".parse().unwrap()),
     );
     assert!(policy.check_sizing(&partial).is_err());
+    risk.insert("sell_limit".into(), partial["sell_limit"].clone());
+    assert!(policy.check_sizing(&risk).is_err());
     partial.remove("buy_limit");
     partial.remove("sell_limit");
     partial.insert("buy_offset_bps".into(), StrategyParameter::Integer(0));

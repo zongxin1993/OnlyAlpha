@@ -246,6 +246,14 @@ async fn negotiates_and_filters_the_actual_catalog() {
     let statistics = catalog.iter().find(|t| t.name == "statistics").unwrap();
     let description = statistics.description.as_deref().unwrap();
     assert!(description.contains("现货") && description.contains("线性永续"));
+    for (name, term) in [
+        ("backtest_signals", "浮动 R"),
+        ("backtest_analysis", "成交 R"),
+        ("compare_backtests", "浮动 R"),
+    ] {
+        let tool = catalog.iter().find(|t| t.name == name).unwrap();
+        assert!(tool.description.as_deref().unwrap().contains(term));
+    }
     check_runtime_discovery(&mut host, &read).await;
     assert_eq!(
         read.result("admit_research", &json!({}), true).await["code"],

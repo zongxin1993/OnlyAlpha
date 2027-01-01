@@ -18,6 +18,7 @@ impl InstrumentStrategy for ConditionalSpotStrategy {
 
     fn on_bar(&self, ctx: &InstrumentContext<'_>) -> StrategyResult<InstrumentDecision> {
         // 宿主统一处理日内限制、连亏暂停、时段撤单和分档止盈。减仓在途时仍传递清仓信号。
+        // 风险倍数由宿主按初始止损解释。take_profit_r_milli 为 3000 时，收盘达到 3R 请求清仓。
         conditions::action(ctx)?
             .spot_decision(ctx, ["condition-open", "condition-close", "condition-hold"])
     }

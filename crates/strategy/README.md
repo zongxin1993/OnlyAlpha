@@ -16,7 +16,7 @@
 
 ## 公开接口
 
-[分批止盈](src/partial.rs)由 `Management::parse` 成对解析一至两档涨幅和卖出比例。`Management::partial_target` 根据可见收盘和已成交的 `PartialStage` 选择最高可达目标，`PartialExit.close_bps` 表示累计比例。`PartialExit::line` 按成交成本计算触发价。`split` 接收初仓、实际持仓、卖出限价与冻结规则，返回 `Reduction` 中的卖量和余量。步长或比例非法时报错，任一部分达不到最小量或最低名义额时返回 `None`。`InstrumentContext::should_observe_exit` 指示作者在减仓挂单期间继续报告清仓信号。委托状态未知时按原委托身份观察。首次观察缺少余量、随后直接成交时，须看见持仓减少才继续清仓。委托身份不连续时不沿用旧清仓信号。减仓保护持续至净仓归零，回调要求补仓时维持。每根从原规则调用 `Management::for_position`，传入已成交的最高档位（未减仓传 `None`）选择保护线。订单时钟一直保留本轮峰值、入场 ATR 和持仓起点，净仓归零后重置。
+[分批止盈](src/partial.rs)由 `Management::parse` 成对解析一至两档涨幅和卖出比例。`Management::partial_target` 根据成本、可见收盘、开仓信号 ATR 和已成交的 `PartialStage` 选择最高可达目标，`PartialExit.close_bps` 表示累计比例。`PartialExit.trigger` 采用 [ProfitTrigger](src/management.rs)，`Bps` 按成本基点计，`RiskMilli` 按初始风险的千分之一计。`price` 用成本和可选的每单位风险计算触发价，R 模式缺少正距离时报错。`Management::uses_r` 判断是否有价格条件按初始风险计量，供订单时钟和复核方确认是否限制增仓。`Management::protection` 返回的 `initial_risk_distance` 由实际成本和初始止损决定，移动或减仓后保持不变。`split` 接收初仓、实际持仓、卖出限价与冻结规则，返回 `Reduction` 中的卖量和余量。步长或比例非法时报错，任一部分达不到最小量或最低名义额时返回 `None`。`InstrumentContext::should_observe_exit` 指示作者在减仓挂单期间继续报告清仓信号。委托状态未知时按原委托身份观察。首次观察缺少余量、随后直接成交时，须看见持仓减少才继续清仓。委托身份不连续时不沿用旧清仓信号。分批止盈和按 R 退出都只允许一张原开仓买单，直至净仓归零。回调要求增仓时维持，分别记录 `partial-no-increase` 或 `risk-no-increase`。每根从原规则调用 `Management::for_position`，传入已成交的最高档位（未减仓传 `None`）选择保护线。订单时钟一直保留本轮峰值、入场 ATR 和持仓起点，净仓归零后重置。
 
 [开仓限制](src/entry.rs)由 `Management::manages_entries` 判断是否启用。`EntryClock::advance` 仅在单标的、初始空仓、无外部出入金的分钟模型中使用。按回调顺序传入冻结规则、收盘纳秒时刻、账户总权益与实际持仓状态，返回 `EntryStatus`。非递增时间和清仓时缺失原空仓权益均报错。`block` 返回首个有效原因，全部规则及变化供复盘使用。每次回放从空状态重新推进。原生回调的 [OpenOrder](src/callback.rs) 通过 `reduces_exposure` 标明在途单是否减仓，合约开平取规范执行意图。
 

@@ -66,6 +66,8 @@
 
 使用[分批止盈](../../manual-backtest-strategy-validation.md#分批止盈)时，现货均线多头信号维持实际余仓。Python 示例用 `ctx.should_observe_exit()` 判断减仓挂单期间是否继续传递清仓信号。状态未知时只观察，宿主按原委托身份等待确认。Rust 的 `long_when` 和权重策略采用同一规则。宿主负责撤单、等待确认和重算卖量，按可见成交启用保护。示例不自行计算各档卖量。两种语言的条件策略共用 `partial_ladder` 和 `partial_staged` 的冻结参数，跳档后只按实际余仓继续决策。
 
+[按初始风险倍数退出](../../manual-backtest-strategy-validation.md#按初始风险倍数退出)同样通过策略参数声明。两种语言的条件回调只提交开平决策，宿主使用真实成交成本和开仓信号的 ATR，统一解释 `*_r_milli`（1000 表示 1R）。回调无需缓存风险距离或根据未来成交推算余仓。
+
 条件策略的 Python 与 Rust 示例都只返回当前意图。使用 `ema_daily` 或 `macd_session` 时，作者无需在回调中累计盈亏或重建跨日状态。Runtime 在同一订单管理步骤按冻结的[开仓限制](../../strategy.md#分钟回测策略)决定是否保留买入意图或发起撤单。平仓意图不受这些限制影响。
 
 分钟作者回调通过 `ctx.opening_quantity(key)` 获取开仓量。现货传 `target_quantity`，永续传 `quantity`。固定数量直接返回，动态规模按冻结步长、乘数、买入限价与当时可见权益换算。`ctx.opening_hold_reason(quantity)` 在数量为零或超过目标精度时分别返回 `size-below-step` 或 `size-out-of-range`，策略维持原仓位。可表达的正数返回 `None`。现货均线示例用 `ctx.dynamic_size(key)` 识别动态规模，已持仓时保持原量。永续平仓按 `ctx.position.quantity` 只减仓。示例展示拟议的 Python 调用方式，正式执行走已核验的 Rust 原生回调。

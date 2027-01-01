@@ -1,13 +1,13 @@
 //! 单标的净多仓的分档止盈。委托数量和剩余目标量使用同一份冻结网格。
 use crate::{
     callback::{InstrumentContext, InstrumentDecision, StrategyError, StrategyResult},
-    management::{ExitMode, Management},
+    management::{ExitMode, Management, ProfitTrigger},
     weighted::LongAction,
 };
 use onlyalpha_domain::{
     enums::OnlyOrderSide,
     market_rules::OnlyStaticLimitRules,
-    numeric::{OnlyDecimal, only_add, only_multiply, only_quantize, only_remainder, only_subtract},
+    numeric::{OnlyDecimal, only_multiply, only_quantize, only_remainder, only_subtract},
 };
 
 /// 一次成交可直接达到第二档。档位与成交笔数分别记录。
@@ -34,7 +34,7 @@ impl PartialStage {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PartialExit {
-    pub trigger_bps: i64,
+    pub trigger: ProfitTrigger,
     /// 按实际初仓计算的累计减仓比例。
     pub close_bps: i64,
 }
@@ -45,15 +45,17 @@ impl Management {
         self,
         cost: &OnlyDecimal,
         close: &OnlyDecimal,
+        entry_atr: Option<&OnlyDecimal>,
         filled: Option<PartialStage>,
     ) -> StrategyResult<Option<(PartialStage, PartialExit)>> {
+        let risk = self.distance(cost, entry_atr)?;
         for (stage, plan) in [
             (PartialStage::Second, self.second_partial),
             (PartialStage::First, self.partial),
         ] {
             if filled < Some(stage)
                 && let Some(plan) = plan
-                && close >= &plan.line(cost)?
+                && close >= &plan.trigger.price(cost, risk.as_ref())?
             {
                 return Ok(Some((stage, plan)));
             }
@@ -69,14 +71,6 @@ pub struct Reduction {
 }
 
 impl PartialExit {
-    pub fn line(self, cost: &OnlyDecimal) -> StrategyResult<OnlyDecimal> {
-        only_add(
-            cost,
-            &super::management::scaled(cost, self.trigger_bps, "0.0001")?,
-        )
-        .map_err(Into::into)
-    }
-
     /// 先向下取整累计应卖量，再扣除已成交量。本次卖量和余仓都须满足最小交易限制。
     /// 余仓真正退出时仍须按其当时的价格通过交易准入。
     pub fn split(

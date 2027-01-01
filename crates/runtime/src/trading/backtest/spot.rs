@@ -89,8 +89,9 @@ impl SpotLimitPolicy {
 
     // 动态目标按回调买价换算。公开库入口也必须确保该价格就是下单价格。
     fn check_sizing(&self, params: &BTreeMap<String, StrategyParameter>) -> Result<(), Error> {
-        // 首档和余仓的名义额也使用策略限价校验，固定量同样必须与执行价同源。
+        // ATR 初始止损距离、分档及余仓名义额均依赖实际限价，固定量也须同源。
         if !params.contains_key("partial_close_bps")
+            && !params.contains_key("stop_atr_milli")
             && !params
                 .get("target_quantity")
                 .is_some_and(StrategyParameter::dynamic_size)

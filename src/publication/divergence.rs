@@ -82,6 +82,7 @@ pub(crate) struct Trace {
     conditions: Vec<Point>,
     sizing: Vec<Point>,
     protection: Vec<Point>,
+    risk_progress: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -91,7 +92,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(9)
+            .checked_mul(10)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -118,6 +119,7 @@ impl Trace {
             conditions: Vec::with_capacity(bars),
             sizing: Vec::with_capacity(bars),
             protection: Vec::with_capacity(bars),
+            risk_progress: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -138,6 +140,9 @@ impl Trace {
             row["target_quantity"].clone()
         };
         let state = &row["management"];
+        if !state["risk_progress"].is_null() {
+            self.risk_progress.push(point(at, &state["risk_progress"]));
+        }
         let partial = &state["partial_exit"];
         if !partial.is_null() {
             self.partial_exit.push(point(
@@ -357,6 +362,7 @@ impl Trace {
         Ok(
             json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
             "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
+            "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -418,6 +424,24 @@ fn partial_signal_compares_price_and_blocked_spot_target_at_submission() {
     assert_eq!(repriced["partial_exit_ns"], "3");
     let rejected = trace(None, "2").compare(&trace(None, "1")).unwrap();
     assert_eq!(rejected["partial_exit_ns"], "3");
+}
+
+#[cfg(test)]
+#[test]
+fn risk_progress_distinguishes_the_first_changed_close_without_an_order() {
+    let (mut left, mut right) = (Trace::sample(), Trace::sample());
+    for (trace, value) in [(&mut left, "0.5"), (&mut right, "1")] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"8","reason":"hold",
+            "management":{"risk_progress":{"current_r":value}}}),
+                false,
+            )
+            .unwrap();
+    }
+    let difference = left.compare(&right).unwrap();
+    assert_eq!(difference["risk_progress_ns"], "8");
+    assert!(difference["signal_ns"].is_null() && difference["protection_ns"].is_null());
 }
 
 #[cfg(test)]

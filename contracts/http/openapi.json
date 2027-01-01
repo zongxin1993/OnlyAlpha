@@ -739,6 +739,12 @@
               "null"
             ]
           },
+          "risk_progress_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "signal": {
             "oneOf": [
               {
@@ -786,6 +792,7 @@
           "position",
           "position_ns",
           "protection_ns",
+          "risk_progress_ns",
           "signal",
           "signal_ns",
           "sizing_ns",
@@ -4357,6 +4364,16 @@
               "null"
             ]
           },
+          "risk_progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RiskProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "stop_loss": {
             "type": [
               "string",
@@ -4399,6 +4416,7 @@
           "planned_stop",
           "position_quantity",
           "risk_budget",
+          "risk_progress",
           "stop_loss",
           "take_profit",
           "target_notional",
@@ -5434,6 +5452,30 @@
         ],
         "type": "object"
       },
+      "RiskProgress": {
+        "additionalProperties": false,
+        "properties": {
+          "current_r": {
+            "type": "string"
+          },
+          "initial_risk_distance": {
+            "type": "string"
+          },
+          "max_adverse_r": {
+            "type": "string"
+          },
+          "max_favorable_r": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "current_r",
+          "initial_risk_distance",
+          "max_adverse_r",
+          "max_favorable_r"
+        ],
+        "type": "object"
+      },
       "RoundDifference": {
         "additionalProperties": false,
         "properties": {
@@ -5531,6 +5573,16 @@
               "null"
             ]
           },
+          "risk_progress": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/RiskProgress"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "trailing_activated_ns": {
             "type": [
               "string",
@@ -5555,6 +5607,7 @@
           "planned_stop",
           "risk_budget",
           "risk_multiple",
+          "risk_progress",
           "trailing_activated_ns",
           "trailing_stop"
         ],
@@ -7621,17 +7674,38 @@
           "amount": {
             "type": "string"
           },
+          "fill_r": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "signal": {
             "$ref": "#/components/schemas/TradeSignal"
           },
           "trade": {
             "$ref": "#/components/schemas/BacktestTrade"
+          },
+          "trigger_price": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_r": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "amount",
+          "fill_r",
           "signal",
-          "trade"
+          "trade",
+          "trigger_price",
+          "trigger_r"
         ],
         "type": "object"
       },
