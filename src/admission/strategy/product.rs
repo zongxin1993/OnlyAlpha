@@ -1268,6 +1268,13 @@ pub(super) mod tests {
             ("second_loss_size_after", "3"),
             ("second_loss_size_bps", "4000"),
             ("staged_size_restore", "1"),
+            ("drawdown_trigger_bps", "300"),
+            ("drawdown_size_bps", "7500"),
+            ("drawdown_restore_bps", "100"),
+            ("second_drawdown_trigger_bps", "600"),
+            ("second_drawdown_size_bps", "4000"),
+            ("second_drawdown_restore_bps", "400"),
+            ("drawdown_restore_confirm_bars", "2"),
         ] {
             assert_eq!(rules["optional_parameters"][name], "integer");
             reentry["strategy_parameters"][name] = json!({"integer":value});

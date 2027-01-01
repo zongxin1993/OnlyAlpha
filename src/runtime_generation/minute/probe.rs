@@ -675,15 +675,24 @@ mod tests {
         request["references"] = frozen.references().unwrap();
         calculation::validate_verified(request, &result, replay, check).unwrap();
         let benchmark = &result["close_curve"]["benchmark"];
-        if projected["minute"]["model"]["quantity"].is_object()
-            || projected["minute"]["model"]["quantity"] == "0.003"
-        {
-            // 200 USDT / 58900.20 按 0.001 向下取整。独立核算八槽资金费和 0.08835030 开仓费。
-            assert_eq!(benchmark["quantity"], "0.003");
-            assert_eq!(benchmark["funding"]["net"], "-0.03325482");
-            assert_eq!(benchmark["final_equity"], "952.39499488");
-        } else {
+        // 以首开 58900.20、步长 0.001 核算持有量。逐槽半偶舍入八笔资金费，
+        // 期末按 MARK 43072.40 估值并扣除首开名义额的 0.0005。
+        let size = &projected["minute"]["model"]["quantity"];
+        if size == "0.002" {
+            assert_eq!(&benchmark["quantity"], size);
             check_holding(3, benchmark);
+        } else {
+            let (quantity, funding, equity) = if size == "0.01" || size["notional"] == "600" {
+                ("0.01", "-0.11084941", "841.31664959")
+            } else if size["equity_bps"] == 4000 {
+                ("0.006", "-0.06650965", "904.78998975")
+            } else {
+                // 其余模板为固定 0.003 或 200 USDT 预算（含风险仓位上限）。
+                ("0.003", "-0.03325482", "952.39499488")
+            };
+            assert_eq!(benchmark["quantity"], quantity);
+            assert_eq!(benchmark["funding"]["net"], funding);
+            assert_eq!(benchmark["final_equity"], equity);
         }
         projected["minute"]["references"] = frozen.references().unwrap();
         (result, projected)
@@ -1024,6 +1033,22 @@ mod tests {
     #[test]
     fn official_three_day_size_reentry_risk_usdm() {
         check_protected_usdm("size_reentry_risk")
+    }
+    #[test]
+    fn official_three_day_drawdown_size_usdm() {
+        check_protected_usdm("drawdown_size")
+    }
+    #[test]
+    fn official_three_day_drawdown_ladder_usdm() {
+        check_protected_usdm("drawdown_ladder")
+    }
+    #[test]
+    fn official_three_day_drawdown_restore_usdm() {
+        check_protected_usdm("drawdown_restore")
+    }
+    #[test]
+    fn official_three_day_drawdown_loss_risk_usdm() {
+        check_protected_usdm("drawdown_loss_risk")
     }
     #[test]
     fn official_three_day_partial_profit_usdm() {

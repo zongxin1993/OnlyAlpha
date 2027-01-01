@@ -175,7 +175,16 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params.get("stop_size_bps").is_some() || params.get("loss_size_bps").is_some() {
+    if params.get("drawdown_trigger_bps").is_some() {
+        check_drawdown_control(
+            &rows,
+            &members,
+            &verified_stats(),
+            params,
+            perpetual,
+            &payload["economic_result"]["account_equity_timeline"],
+        );
+    } else if params.get("stop_size_bps").is_some() || params.get("loss_size_bps").is_some() {
         check_size_control(&rows, &members, &verified_stats(), params, perpetual);
     } else if [
         "stop_cooldown_bars",
@@ -969,6 +978,221 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_drawdown_control(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+    timeline: &Value,
+) {
+    // 直接按正式收盘曲线与模板约定核算，避免用回调自报的档位或权益验证自己。
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let ladder = params.get("second_drawdown_trigger_bps").is_some();
+    let restore = params.get("drawdown_restore_confirm_bars").is_some();
+    let risk = params.get("loss_size_bps").is_some();
+    let step = q(if perpetual { "0.001" } else { "0.00001" });
+    // 账户曲线按事件更新，策略只看到逐分钟收盘。独立从账户原件和收盘 NAV 核算两条高水位。
+    let mut events: Box<dyn Iterator<Item = Value> + '_> = if perpetual {
+        Box::new(array(timeline).unwrap().iter().cloned())
+    } else {
+        let count = usize::try_from(timeline["count"].as_u64().unwrap()).unwrap();
+        let pages =
+            onlyalpha_domain::execution_history::economic_page_rows(timeline, count).unwrap();
+        Box::new(pages.map(|v| v.unwrap()))
+    };
+    let rate = |nav: &BigDecimal, high: &BigDecimal| {
+        ((nav - high) / high).with_scale_round(8, RoundingMode::HalfEven)
+    };
+    let mut account = Value::Null;
+    let mut account_peak = q("0");
+    let mut intrabar_high = false;
+    let mut index = 0;
+    let mut previous = q("0");
+    let mut peak = q("0");
+    let mut high_ns = String::new();
+    let mut underwater = 0;
+    let mut confirmed = 0;
+    let mut stage = 0;
+    let mut deepest = 0;
+    let mut reduced_ns = None;
+    let mut restored_ns = None;
+    let mut smaller = 0;
+    let mut equity_before = None;
+    let mut losses: i64 = 0;
+    let mut stopped = false;
+    pages::visit_closes(
+        content(members, "close_curve").unwrap(),
+        true,
+        rows.len(),
+        0..rows.len(),
+        |at, point| {
+            let i = index;
+            index += 1;
+            let row = &rows[i];
+            let m = &row["management"];
+            let d = &m["drawdown_control"];
+            let size = &m["size_control"];
+            let equity = n(&point["nav"]);
+            assert_eq!(equity, n(&m["equity"]));
+            while account["account_sequence"] != point["account_sequence"] {
+                account = events.next().unwrap();
+                account_peak = account_peak.clone().max(n(&account["snapshot"]["equity"]));
+            }
+            assert_eq!(equity, n(&account["snapshot"]["equity"]));
+            assert_eq!(n(&point["high_water_mark"]), account_peak);
+            assert_eq!(n(&point["drawdown"]), rate(&equity, &account_peak));
+            let high = equity > peak;
+            if high {
+                peak = equity.clone();
+                high_ns = at.to_string();
+            }
+            assert!(account_peak >= peak);
+            intrabar_high |= account_peak > peak;
+            assert_eq!(n(&d["high_water_mark"]), peak);
+            assert_eq!(d["high_ns"], high_ns);
+            assert_eq!(d["new_high"], high && i > 0);
+            assert_eq!(n(&d["drawdown"]), rate(&equity, &peak));
+            let old = stage;
+            let drop = (&peak - &equity) * q("10000");
+            if drop == q("0") {
+                underwater = 0;
+                stage = 0;
+                confirmed = 0;
+            } else {
+                underwater += 1;
+                if ladder && drop >= &peak * q("2") {
+                    stage = 2;
+                } else if ladder && old == 2 {
+                    if drop <= peak && equity >= previous {
+                        stage = 1;
+                    }
+                } else if drop >= &peak * q(if restore { "2" } else { "1" }) {
+                    stage = 1;
+                    confirmed = 0;
+                } else if restore && stage == 1 {
+                    confirmed = if drop <= peak && equity >= previous {
+                        confirmed + 1
+                    } else {
+                        0
+                    };
+                    if confirmed == 2 {
+                        stage = 0;
+                        confirmed = 0;
+                    }
+                }
+            }
+            previous = equity.clone();
+            deepest = deepest.max(stage);
+            if old < stage {
+                reduced_ns = Some(at.to_string());
+            }
+            if old > stage {
+                restored_ns = Some(at.to_string());
+            }
+            assert_eq!(d["stage"], stage, "bar {i}");
+            assert_eq!(d["underwater_bars"], underwater.to_string());
+            assert_eq!(d["confirmed_bars"], confirmed.to_string());
+            assert_eq!(d["reduced"], stage > old);
+            assert_eq!(d["restored"], stage < old);
+            assert_eq!(d["reduced_ns"].as_str(), reduced_ns.as_deref());
+            assert_eq!(d["restored_ns"].as_str(), restored_ns.as_deref());
+            if i > 0 && rows[i - 1]["action"] == "SELL" {
+                let initial = equity_before.take().unwrap();
+                losses = if equity < initial { losses + 1 } else { 0 };
+                stopped = rows[i - 1]["reason"] == "stop-loss";
+            }
+            if m["position_quantity"] != "0" {
+                stopped = false;
+            }
+            let dd = match stage {
+                0 => 10000_i64,
+                2 => 4000,
+                _ if ladder || restore => 7500,
+                _ if risk => 4000,
+                _ => 5000,
+            };
+            assert_eq!(d["size_bps"].as_i64(), (stage > 0).then_some(dd));
+            let loss = if risk && losses >= 2 {
+                2000
+            } else if risk && losses == 1 {
+                7500
+            } else {
+                10000
+            };
+            let exit = if risk && stopped { 5000 } else { 10000 };
+            let bps = dd.min(loss).min(exit);
+            assert_eq!(size["effective_bps"], bps, "bar {i}");
+            if dd < loss.min(exit) {
+                assert_eq!(size["source"], "DRAWDOWN");
+            }
+            if row["action"] == "BUY" {
+                assert!(equity_before.replace(equity.clone()).is_none());
+                let price = n(&row["limit_price"]);
+                let qty = n(&row["order_quantity"]);
+                assert_eq!(qty, n(&size["adjusted_quantity"]));
+                assert_eq!(qty, n(&row["trades"][0]["quantity"]));
+                assert_eq!(row["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+                let ratio = BigDecimal::from(bps) * q("0.0001");
+                if ladder || risk || restore {
+                    let budget = if risk {
+                        &equity * q("0.0001")
+                    } else if restore {
+                        &equity * q("0.4")
+                    } else {
+                        q("600")
+                    };
+                    let adjusted = &budget * ratio;
+                    assert_eq!(n(&size["original_budget"]), budget);
+                    assert_eq!(n(&size["adjusted_budget"]), adjusted);
+                    let basis = if risk { &price * q("0.0005") } else { price };
+                    assert!(&qty * &basis <= adjusted && (&qty + &step) * basis > adjusted);
+                } else {
+                    assert_eq!(qty, q("0.01") * ratio);
+                }
+                if bps < 10000 {
+                    assert!(qty < n(&size["original_quantity"]));
+                    smaller += 1;
+                }
+                crate::http::assert_signal_row(row);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(index, 4320);
+    assert!(smaller > 0 && equity_before.is_none());
+    assert_eq!(deepest, if ladder { 2 } else { 1 });
+    if perpetual && !ladder && !risk {
+        assert!(intrabar_high, "固定量和权益模板应覆盖分钟内短暂的账户新高");
+    }
+    if restore {
+        assert!(restored_ns.is_some());
+    }
+    for (filter, field) in [
+        ("DRAWDOWN_REDUCED", "reduced"),
+        ("DRAWDOWN_RESTORED", "restored"),
+        ("DRAWDOWN_ACTIVE", "stage"),
+        ("EQUITY_NEW_HIGH", "new_high"),
+    ] {
+        let expected = rows.iter().find(|r| {
+            let v = &r["management"]["drawdown_control"][field];
+            if field == "stage" {
+                v.as_u64().unwrap() > 0
+            } else {
+                v == true
+            }
+        });
+        let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(
+            page["items"][0]["timestamp_ns"].as_str(),
+            expected.and_then(|r| r["timestamp_ns"].as_str())
+        );
+    }
 }
 
 #[cfg(test)]

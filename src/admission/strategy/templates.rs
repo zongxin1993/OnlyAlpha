@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 38] = [
+const CATALOG: [(&str, &str); 42] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -41,6 +41,10 @@ const CATALOG: [(&str, &str); 38] = [
     ("size_loss_ladder", "连亏两档缩减开仓金额"),
     ("size_win_restore", "盈利后逐档恢复权益仓位"),
     ("size_reentry_risk", "止损后等待价格恢复并缩减风险预算"),
+    ("drawdown_size", "账户权益回撤后减半开仓"),
+    ("drawdown_ladder", "权益回撤两档缩减开仓金额"),
+    ("drawdown_restore", "回撤收窄后确认并恢复仓位"),
+    ("drawdown_loss_risk", "权益回撤与连亏联合限制风险预算"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -89,7 +93,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "size_after_stop"
         | "size_loss_ladder"
         | "size_win_restore"
-        | "size_reentry_risk" => "partial_profit",
+        | "size_reentry_risk"
+        | "drawdown_size"
+        | "drawdown_ladder"
+        | "drawdown_restore"
+        | "drawdown_loss_risk" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -204,11 +212,22 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             1
         });
         params["cooldown_bars"] = integer(2);
-        if variant.starts_with("size_") {
-            params["max_daily_entries"] = integer(3);
+        let drawdown = variant.starts_with("drawdown_");
+        if variant.starts_with("size_") || drawdown {
+            params["max_daily_entries"] = integer(if drawdown { 2 } else { 3 });
             params["entry_start_minute"] = integer(1);
             params["entry_end_minute"] = integer(1440);
-            if variant != "size_after_stop" {
+            if drawdown {
+                params["drawdown_trigger_bps"] = integer(1);
+                params["drawdown_size_bps"] = integer(5000);
+            }
+            if matches!(
+                variant,
+                "size_loss_ladder"
+                    | "size_win_restore"
+                    | "size_reentry_risk"
+                    | "drawdown_loss_risk"
+            ) {
                 params["loss_size_after"] = integer(1);
                 params["loss_size_bps"] = integer(7500);
                 params["second_loss_size_after"] = integer(2);
@@ -216,6 +235,28 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             }
         }
         match variant {
+            "drawdown_size" | "drawdown_ladder" | "drawdown_restore" => {
+                params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                params["stop_loss_bps"] = integer(5);
+                if variant == "drawdown_size" {
+                    params[key] = json!({"decimal":"0.01"});
+                } else if variant == "drawdown_ladder" {
+                    params[key] = json!({"notional":"600"});
+                    params["drawdown_size_bps"] = integer(7500);
+                    params["second_drawdown_trigger_bps"] = integer(2);
+                    params["second_drawdown_size_bps"] = integer(4000);
+                    params["sell_offset_bps"] = integer(-20);
+                } else {
+                    params[key] = json!({"equity_bps":"4000"});
+                    params["drawdown_trigger_bps"] = integer(2);
+                    params["drawdown_size_bps"] = integer(7500);
+                    params["drawdown_restore_bps"] = integer(1);
+                    params["drawdown_restore_confirm_bars"] = integer(2);
+                    params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                    params["take_profit_bps"] = integer(25);
+                }
+            }
             "size_after_stop" | "size_win_restore" => {
                 params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
                 params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
@@ -234,7 +275,10 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
                 params["max_holding_bars"] = integer(1);
                 params["sell_offset_bps"] = integer(-20);
             }
-            "size_reentry_risk" => {
+            "size_reentry_risk" | "drawdown_loss_risk" => {
+                if drawdown {
+                    params["drawdown_size_bps"] = integer(4000);
+                }
                 params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
                 params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
                 params[key] = json!({"risk_bps":"1"});

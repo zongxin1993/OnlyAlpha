@@ -349,6 +349,22 @@ fn official_three_day_size_reentry_risk_spot() {
     check_compound_spot("size_reentry_risk")
 }
 #[test]
+fn official_three_day_drawdown_size_spot() {
+    check_compound_spot("drawdown_size")
+}
+#[test]
+fn official_three_day_drawdown_ladder_spot() {
+    check_compound_spot("drawdown_ladder")
+}
+#[test]
+fn official_three_day_drawdown_restore_spot() {
+    check_compound_spot("drawdown_restore")
+}
+#[test]
+fn official_three_day_drawdown_loss_risk_spot() {
+    check_compound_spot("drawdown_loss_risk")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }

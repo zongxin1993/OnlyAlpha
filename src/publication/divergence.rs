@@ -86,6 +86,7 @@ pub(crate) struct Trace {
     time_exit: Vec<Point>,
     reentry: Vec<Point>,
     size_control: Vec<Point>,
+    drawdown_control: Vec<Point>,
     entry_control: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -95,7 +96,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(13)
+            .checked_mul(14)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -126,6 +127,7 @@ impl Trace {
             time_exit: Vec::with_capacity(bars),
             reentry: Vec::with_capacity(bars),
             size_control: Vec::with_capacity(bars),
+            drawdown_control: Vec::with_capacity(bars),
             entry_control: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -147,6 +149,20 @@ impl Trace {
         };
         let state = &row["management"];
         let size = &state["size_control"];
+        let drawdown = &state["drawdown_control"];
+        // 高点和权益由曲线比较。只对实际生效的回撤档位、确认进度及恢复事件报首差。
+        if drawdown["stage"].as_u64().is_some_and(|v| v > 0) || drawdown["restored"] == true {
+            self.drawdown_control.push(point(
+                at,
+                &json!([
+                    drawdown["stage"],
+                    drawdown["size_bps"],
+                    drawdown["confirmed_bars"],
+                    drawdown["reduced"],
+                    drawdown["restored"]
+                ]),
+            ));
+        }
         // 尚未命中任何缩放限制时，参数差异不应提前成为交易行为首差。
         if size["effective_bps"]
             .as_i64()
@@ -435,6 +451,7 @@ impl Trace {
             "time_exit_ns":first(&self.time_exit,&other.time_exit),
             "reentry_ns":first(&self.reentry,&other.reentry),
             "size_control_ns":first(&self.size_control,&other.size_control),
+            "drawdown_control_ns":first(&self.drawdown_control,&other.drawdown_control),
             "sizing_ns":first(&self.sizing,&other.sizing),"protection_ns":first(&self.protection,&other.protection),"condition":condition,"condition_ns":first(&self.conditions,&other.conditions),"cycle":cycle_difference(&self.cycles,&other.cycles)?,
             "position":position,"signal":signal,"signal_ns":first(&self.signals,&other.signals),"order_ns":first(&self.orders,&other.orders),
         "terminal_ns":first(&self.terminals,&other.terminals),"trade_ns":first(&self.trades,&other.trades),
@@ -516,6 +533,29 @@ fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
     assert!(difference["partial_exit_ns"].is_null());
     assert_eq!(difference["signal_ns"], "9");
     assert_eq!(difference["time_exit_ns"], "9");
+}
+
+#[cfg(test)]
+#[test]
+fn drawdown_confirmation_can_differ_before_an_order_or_a_size_change() {
+    let trace = |stage, confirmed| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"9","reason":"cooldown","management":{
+                "drawdown_control":{"stage":stage,"confirmed_bars":confirmed,"restored":false},
+                "size_control":{"effective_bps":3500,"source":"LOSS"}
+            }}),
+            true,
+        )
+        .unwrap();
+        t
+    };
+    let d = trace(2, "1").compare(&trace(2, "0")).unwrap();
+    assert_eq!(d["drawdown_control_ns"], "9");
+    for key in ["size_control_ns", "sizing_ns", "order_ns", "signal_ns"] {
+        assert!(d[key].is_null());
+    }
+    assert!(trace(0, "0").compare(&trace(0, "0")).unwrap()["drawdown_control_ns"].is_null());
 }
 
 #[cfg(test)]

@@ -223,6 +223,10 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "SIZE_REDUCED"
                         | "SIZE_RESTORED"
                         | "SIZE_BELOW_MINIMUM"
+                        | "DRAWDOWN_REDUCED"
+                        | "DRAWDOWN_RESTORED"
+                        | "DRAWDOWN_ACTIVE"
+                        | "EQUITY_NEW_HIGH"
                         | "COOLDOWN"
                         | "MAX_HOLDING"
                         | "SIGNAL_EXIT"
@@ -776,6 +780,10 @@ mod tests {
             "SIZE_REDUCED",
             "SIZE_RESTORED",
             "SIZE_BELOW_MINIMUM",
+            "DRAWDOWN_REDUCED",
+            "DRAWDOWN_RESTORED",
+            "DRAWDOWN_ACTIVE",
+            "EQUITY_NEW_HIGH",
             "COOLDOWN",
             "SIGNAL_EXIT",
             "ENTRY_RISK",
