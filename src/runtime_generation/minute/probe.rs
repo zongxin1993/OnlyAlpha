@@ -1010,6 +1010,22 @@ mod tests {
         check_protected_usdm("reentry_pullback")
     }
     #[test]
+    fn official_three_day_size_after_stop_usdm() {
+        check_protected_usdm("size_after_stop")
+    }
+    #[test]
+    fn official_three_day_size_loss_ladder_usdm() {
+        check_protected_usdm("size_loss_ladder")
+    }
+    #[test]
+    fn official_three_day_size_win_restore_usdm() {
+        check_protected_usdm("size_win_restore")
+    }
+    #[test]
+    fn official_three_day_size_reentry_risk_usdm() {
+        check_protected_usdm("size_reentry_risk")
+    }
+    #[test]
     fn official_three_day_partial_profit_usdm() {
         check_protected_usdm("partial_profit")
     }

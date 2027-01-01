@@ -8,13 +8,39 @@ use onlyalpha_domain::numeric::OnlyDecimal;
 const MINUTE: i64 = 60_000_000_000;
 const DAY: i64 = 1440 * MINUTE;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LossSize {
+    pub after: i64,
+    pub bps: i64,
+}
+
+/// 当前两种开仓限制。没有命中的限制视作原计划的 100%。
+#[derive(Debug, Clone, Copy)]
+pub struct SizeControl {
+    pub exit_bps: Option<i64>,
+    pub loss_bps: Option<i64>,
+}
+
+impl SizeControl {
+    pub fn effective_bps(self) -> i64 {
+        self.exit_bps
+            .unwrap_or(10000)
+            .min(self.loss_bps.unwrap_or(10000))
+    }
+}
+
 impl Management {
+    pub fn controls_size(self) -> bool {
+        self.loss_sizes[0].is_some() || self.reentry.controls_size()
+    }
+
     pub fn manages_entries(self) -> bool {
         self.max_daily_entries.is_some()
             || self.max_daily_loss_bps.is_some()
             || self.max_daily_drawdown_bps.is_some()
             || self.max_consecutive_losses.is_some()
             || self.entry_window.is_some()
+            || self.controls_size()
     }
 }
 
@@ -26,6 +52,9 @@ pub struct EntryStatus {
     pub day_open: OnlyDecimal,
     pub day_high: OnlyDecimal,
     pub consecutive_losses: i64,
+    pub loss_stage: usize,
+    /// 最近一次因盈利清仓而实际退档的收盘时间。
+    pub size_restored_ns: Option<i64>,
     /// 含当前收盘在内还需暂停的柱数。
     pub loss_cooldown_remaining: i64,
     pub active: Vec<&'static str>,
@@ -36,6 +65,21 @@ pub struct EntryStatus {
 }
 
 impl EntryStatus {
+    pub fn size_control(
+        &self,
+        rules: Management,
+        reentry: &crate::reentry::ReentryClock,
+    ) -> SizeControl {
+        SizeControl {
+            exit_bps: reentry.size_bps,
+            loss_bps: self
+                .loss_stage
+                .checked_sub(1)
+                .and_then(|n| rules.loss_sizes.get(n).copied().flatten())
+                .map(|v| v.bps),
+        }
+    }
+
     pub fn block(&self) -> Option<&'static str> {
         self.active.first().copied()
     }
@@ -92,6 +136,8 @@ impl EntryClock {
             }
         }
         let mut consecutive_losses = last.map_or(0, |s| s.consecutive_losses);
+        let previous_stage = last.map_or(0, |s| s.loss_stage);
+        let mut loss_stage = previous_stage;
         let mut loss_cooldown_remaining =
             last.map_or(0, |s| (s.loss_cooldown_remaining - 1).max(0));
         // 此模型为单标的、空仓启动、无外部出入金。两次空仓总权益差包含成交费用和已入账资金费。
@@ -102,11 +148,26 @@ impl EntryClock {
                     .flat_equity
                     .as_ref()
                     .ok_or(StrategyError::InvalidInput("missing flat equity"))?;
-                consecutive_losses = if equity < before {
-                    consecutive_losses + 1
+                if equity < before {
+                    consecutive_losses += 1;
+                    let hit = rules
+                        .loss_sizes
+                        .iter()
+                        .flatten()
+                        .filter(|s| consecutive_losses >= s.after)
+                        .count();
+                    loss_stage = loss_stage.max(hit);
                 } else {
-                    0
-                };
+                    consecutive_losses = 0;
+                    // 持平只打断连亏，盈利才解档。跨日及暂停均不重置。
+                    if equity > before {
+                        loss_stage = if rules.staged_size_restore {
+                            loss_stage.saturating_sub(1)
+                        } else {
+                            0
+                        };
+                    }
+                }
                 if rules
                     .max_consecutive_losses
                     .is_some_and(|n| consecutive_losses >= n)
@@ -153,6 +214,12 @@ impl EntryClock {
             day_open: day_open.clone(),
             day_high: day_high.clone(),
             consecutive_losses,
+            loss_stage,
+            size_restored_ns: if loss_stage < previous_stage {
+                Some(at_ns)
+            } else {
+                last.and_then(|s| s.size_restored_ns)
+            },
             loss_cooldown_remaining,
             active,
             started,

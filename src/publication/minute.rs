@@ -175,7 +175,9 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if [
+    if params.get("stop_size_bps").is_some() || params.get("loss_size_bps").is_some() {
+        check_size_control(&rows, &members, &verified_stats(), params, perpetual);
+    } else if [
         "stop_cooldown_bars",
         "rearm_after_time",
         "recovery_r_milli",
@@ -967,6 +969,178 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_size_control(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    // 独立用两次空仓权益、成交时刻和冻结步长核对每一轮，不从报告读取拟采用的比例。
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let amount = |v: &Value| analysis::decimal(v).unwrap();
+    let step = q(if perpetual { "0.001" } else { "0.00001" });
+    let risk = params.get("recovery_r_milli").is_some();
+    let stop = params.get("stop_size_bps").is_some() && !risk;
+    let restore = params.get("staged_size_restore").is_some();
+    let mut restored_ns = None;
+    let mut rounds = 0;
+    let mut stage: i64 = 0;
+    let mut losses = 0;
+    let mut exit = None;
+    let mut before = None;
+    let mut first_reduced = None;
+    let mut first_restore = None;
+    let mut first_minimum = None;
+    for (i, row) in rows.iter().enumerate() {
+        let m = &row["management"];
+        let state = &m["size_control"];
+        let mut restored = false;
+        if i > 0 && rows[i - 1]["action"] == "SELL" {
+            let sale = &rows[i - 1];
+            assert_eq!(sale["trades"][0]["applied_ns"], row["timestamp_ns"]);
+            let cash = amount(&m["equity"]);
+            let initial = before.take().unwrap();
+            exit = sale["reason"].as_str();
+            let prev = stage;
+            if cash < initial {
+                losses += 1;
+                if !stop {
+                    stage = stage.max(losses.min(2));
+                }
+            } else {
+                losses = 0;
+                if cash > initial {
+                    stage = if restore { (stage - 1).max(0) } else { 0 };
+                }
+            }
+            restored = stage < prev;
+        }
+        assert_eq!(state["loss_stage"], stage, "bar {i}");
+        assert_eq!(state["consecutive_losses"], losses.to_string());
+        assert_eq!(state["restored"], restored);
+        if restored {
+            first_restore.get_or_insert(i);
+            restored_ns = row["timestamp_ns"].as_str();
+        }
+        assert_eq!(state["restored_ns"].as_str(), restored_ns);
+        assert_eq!(
+            state["exit_reason"].as_str(),
+            if amount(&m["position_quantity"]) == 0 {
+                exit
+            } else {
+                None
+            }
+        );
+        if row["reason"] == "size-reduced-below-minimum" {
+            assert!(perpetual && risk && stage == 2);
+            assert_eq!(state["effective_bps"], 2000);
+            assert_eq!(state["minimum_reason"], "BELOW_STEP");
+            assert_eq!(amount(&state["adjusted_quantity"]), q("0"));
+            assert!(
+                row["action"].is_null() && row["order_id"].is_null() && row["trades"] == json!([])
+            );
+            assert_eq!(row["conditions"]["no_signal_reason"], "SIZE_BELOW_MINIMUM");
+            first_minimum.get_or_insert(i);
+        }
+        if row["action"] != "BUY" {
+            continue;
+        }
+        assert!(before.is_none());
+        let equity = amount(&m["equity"]);
+        before = Some(equity.clone());
+        let loss_bps = match stage {
+            0 => 10000,
+            1 => 7500,
+            _ if risk => 2000,
+            _ => 4000,
+        };
+        let exit_bps = if (stop || risk) && exit == Some("stop-loss") {
+            5000
+        } else {
+            10000
+        };
+        let bps: i64 = loss_bps.min(exit_bps);
+        assert_eq!(state["effective_bps"], bps, "bar {i}");
+        let ratio = BigDecimal::from(bps) * q("0.0001");
+        let price = amount(&row["limit_price"]);
+        let quantity = amount(&row["trades"][0]["quantity"]);
+        assert_eq!(quantity, amount(&row["order_quantity"]));
+        assert_eq!(quantity, amount(&state["adjusted_quantity"]));
+        assert_eq!(row["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+        let original = amount(&state["original_quantity"]);
+        if bps < 10000 {
+            assert!(quantity < original);
+            first_reduced.get_or_insert(i);
+        }
+        if stop {
+            assert_eq!(original, q("0.003"));
+            assert_eq!(
+                quantity,
+                if bps == 10000 {
+                    q("0.003")
+                } else if perpetual {
+                    q("0.001")
+                } else {
+                    q("0.0015")
+                }
+            );
+        } else {
+            let budget = if risk {
+                &equity * q("0.0001")
+            } else if restore {
+                &equity * q("0.2")
+            } else {
+                q("200")
+            };
+            let adjusted = &budget * ratio;
+            assert_eq!(amount(&state["original_budget"]), budget);
+            assert_eq!(amount(&state["adjusted_budget"]), adjusted);
+            let basis = if risk {
+                assert_eq!(amount(&m["risk_budget"]), adjusted);
+                assert!(&quantity * &price <= &equity * q("0.2"));
+                &price * q("0.0005")
+            } else {
+                assert_eq!(amount(&m["target_notional"]), adjusted);
+                price
+            };
+            assert!(&quantity * &basis <= adjusted && (&quantity + &step) * &basis > adjusted);
+        }
+        crate::http::assert_signal_row(row);
+        rounds += 1;
+    }
+    assert!(rounds >= 2 && before.is_none());
+    if stop || restore {
+        assert_eq!(rows[8]["reason"], "stop-loss");
+        assert_eq!(first_reduced, Some(13));
+        assert!(rows.iter().all(|r| r["management"]["reentry"].is_null()));
+    } else if risk {
+        assert_eq!(rows[8]["reason"], "stop-loss");
+        assert_eq!(
+            rows[19]["management"]["reentry"]["released_ns"],
+            rows[19]["timestamp_ns"]
+        );
+        assert_eq!(first_reduced, Some(if perpetual { 27 } else { 24 }));
+        assert_eq!(first_minimum.is_some(), perpetual);
+    } else {
+        assert!(rows.iter().any(|r|r["action"]=="BUY" && r["management"]["size_control"]["loss_stage"]==2));
+    }
+    if restore {
+        assert_eq!(first_restore, Some(27));
+    }
+    assert!(first_reduced.is_some());
+    for (filter, index) in [
+        ("SIZE_REDUCED", first_reduced),
+        ("SIZE_RESTORED", first_restore),
+        ("SIZE_BELOW_MINIMUM", first_minimum),
+    ] {
+        let Some(i) = index else { continue };
+        let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(page["items"][0]["timestamp_ns"], rows[i]["timestamp_ns"]);
+    }
 }
 
 #[cfg(test)]

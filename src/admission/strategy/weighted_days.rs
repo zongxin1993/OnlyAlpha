@@ -333,6 +333,22 @@ fn official_three_day_reentry_pullback_spot() {
     check_compound_spot("reentry_pullback")
 }
 #[test]
+fn official_three_day_size_after_stop_spot() {
+    check_compound_spot("size_after_stop")
+}
+#[test]
+fn official_three_day_size_loss_ladder_spot() {
+    check_compound_spot("size_loss_ladder")
+}
+#[test]
+fn official_three_day_size_win_restore_spot() {
+    check_compound_spot("size_win_restore")
+}
+#[test]
+fn official_three_day_size_reentry_risk_spot() {
+    check_compound_spot("size_reentry_risk")
+}
+#[test]
 fn official_three_day_partial_profit_spot() {
     check_compound_spot("partial_profit")
 }

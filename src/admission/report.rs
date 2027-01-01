@@ -220,6 +220,9 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "PARTIAL_TIMEOUT"
                         | "REENTRY_BLOCKED"
                         | "REENTRY_RELEASED"
+                        | "SIZE_REDUCED"
+                        | "SIZE_RESTORED"
+                        | "SIZE_BELOW_MINIMUM"
                         | "COOLDOWN"
                         | "MAX_HOLDING"
                         | "SIGNAL_EXIT"
@@ -770,6 +773,9 @@ mod tests {
             "PARTIAL_TIMEOUT",
             "REENTRY_BLOCKED",
             "REENTRY_RELEASED",
+            "SIZE_REDUCED",
+            "SIZE_RESTORED",
+            "SIZE_BELOW_MINIMUM",
             "COOLDOWN",
             "SIGNAL_EXIT",
             "ENTRY_RISK",

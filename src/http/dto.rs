@@ -1239,7 +1239,15 @@ record!(ReentryState {
     required_bars:String,confirmed_bars:String,price_confirmed_ns:Option<String>,
     blocked_reason:Option<String>,released_ns:Option<String>,
 });
+record!(SizeControl {
+    loss_stage:u64,consecutive_losses:String,exit_reason:Option<String>,
+    exit_bps:Option<i64>,loss_bps:Option<i64>,effective_bps:i64,source:Option<String>,
+    restored:bool,restored_ns:Option<String>,reduced:bool,below_minimum:bool,minimum_reason:Option<String>,
+    original_budget:Option<String>,adjusted_budget:Option<String>,
+    original_quantity:Option<String>,adjusted_quantity:Option<String>,
+});
 record!(PositionManagement{
+    size_control:Option<SizeControl>,
     reentry:Option<ReentryState>,
     time_exit:Option<TimeExitState>,
     profit_lock:Option<ProfitLockState>,
@@ -1299,6 +1307,9 @@ pub(super) enum SignalFilter {
     PartialTimeout,
     ReentryBlocked,
     ReentryReleased,
+    SizeReduced,
+    SizeRestored,
+    SizeBelowMinimum,
     Cooldown,
     MaxHolding,
     SignalExit,
@@ -1372,6 +1383,7 @@ record!(BacktestDivergence{
     entry_control_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,time_exit_ns:Option<String>,
     reentry_ns:Option<String>,
+    size_control_ns:Option<String>,
     condition_ns:Option<String>,condition:Option<ConditionDifference>,
     position:Option<PositionDifference>,cycle:Option<RoundDifference>,
     signal:Option<SignalDifference>,

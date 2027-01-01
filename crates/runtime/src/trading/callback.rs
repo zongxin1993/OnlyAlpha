@@ -152,7 +152,7 @@ impl<'a> InstrumentCallback<'a> {
         let Some((_, clock)) = self
             .management
             .as_ref()
-            .filter(|(r, _)| r.reentry.enabled())
+            .filter(|(r, _)| r.reentry.tracks_exit())
         else {
             return;
         };
@@ -314,7 +314,7 @@ impl<'a> InstrumentCallback<'a> {
             .as_ref()
             .map(|(rules, clock)| (*rules, clock.borrow_mut()));
         let reentry = if let Some((rules, clock)) = &mut management
-            && rules.reentry.enabled()
+            && rules.reentry.tracks_exit()
         {
             // 仍有余仓的减仓成交不跨柱保留。同柱多笔减仓以实际归零的最后一笔为准。
             let exit = self

@@ -693,6 +693,9 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         "reentry_recovery" if spot => |events| check_recovery(events, true),
         "reentry_recovery" => |events| check_recovery(events, false),
         "reentry_cooldown" | "reentry_confirm" | "reentry_pullback" => check_reentry,
+        "size_after_stop" | "size_loss_ladder" | "size_win_restore" | "size_reentry_risk" => {
+            check_sized_rounds
+        }
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"
@@ -795,6 +798,23 @@ fn check_recovery(events: &[&Value], spot: bool) {
     assert!(rounds.iter().all(|e| e["op"] != "TERMINAL"));
     check_reentry(rounds);
     check_weighted_orders(pending, spot, &[], Some((4320, "BUY")));
+}
+
+fn check_sized_rounds(events: &[&Value]) {
+    check_reentry(events);
+    let mut buys = events
+        .iter()
+        .filter(|e| e["op"] == "ADMIT" && e["payload"]["request"]["side"] == "BUY")
+        .map(|e| {
+            e["payload"]["request"]["quantity"]["value"]
+                .as_str()
+                .unwrap()
+                .parse::<bigdecimal::BigDecimal>()
+                .unwrap()
+        });
+    let first = buys.next().unwrap();
+    let second = buys.next().unwrap();
+    assert!(second > 0 && second < first, "{first} -> {second}");
 }
 
 fn check_reentry(events: &[&Value]) {
@@ -1103,6 +1123,8 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "trailing_giveback_bps",
         "progress_check_bars",
         "stagnation_bars",
+        "stop_size_bps",
+        "loss_size_bps",
         "stop_cooldown_bars",
         "fresh_reentry_confirm",
         "recovery_r_milli",

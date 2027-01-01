@@ -233,6 +233,7 @@ struct BacktestFixture {
 
 struct FixtureEconomics<'a> {
     signal_cooldown_bars: Option<i64>,
+    loss_size_bps: Option<i64>,
     multiplier: &'a str,
     opening_fee: &'a str,
     expected_positions: &'a [(u64, &'a str)],
@@ -247,6 +248,7 @@ impl Default for FixtureEconomics<'_> {
     fn default() -> Self {
         Self {
             signal_cooldown_bars: None,
+            loss_size_bps: None,
             multiplier: "0.5",
             opening_fee: "0.05",
             expected_positions: &[],
@@ -354,6 +356,10 @@ impl BacktestFixture {
         let mut parameters = std::collections::BTreeMap::new();
         if let Some(n) = economics.signal_cooldown_bars {
             parameters.insert("signal_cooldown_bars".into(), StrategyParameter::Integer(n));
+        }
+        if let Some(bps) = economics.loss_size_bps {
+            parameters.insert("loss_size_after".into(), StrategyParameter::Integer(1));
+            parameters.insert("loss_size_bps".into(), StrategyParameter::Integer(bps));
         }
         for order in orders {
             let code = match (order.side, order.effect) {
@@ -2246,6 +2252,53 @@ fn perpetual_backtest_strategy_funds_and_releases_margin_for_both_sides() {
         let batched = finish(task);
         assert_eq!(facts(&batched), facts(&completed));
         assert_eq!(batched.economic_result(), result);
+    }
+}
+
+#[test]
+fn loss_sizing_only_reduces_a_new_net_long_after_a_losing_round() {
+    use OnlyPositionEffect::{Close, Open};
+    use OnlyPositionSide::{Long, Short};
+
+    // 两手多单从 100 跌至 90 并清仓。下一笔同样报两手，只有开多按半仓成交。
+    for (side, expected) in [(Short, "2"), (Long, "1")] {
+        let bars = [
+            "100.00", "100.00", "90.00", "90.00", "90.00", "90.00", "90.00",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(row, price)| bar(BOUNDARY - MINUTE + row as u64 * MINUTE, price))
+        .collect();
+        let orders = [
+            (BOUNDARY - MINUTE, Long, Open, "2", "100"),
+            (BOUNDARY + MINUTE, Long, Close, "2", "90"),
+            (BOUNDARY + 2 * MINUTE, side, Open, "2", "90"),
+            (BOUNDARY + 4 * MINUTE, side, Close, expected, "90"),
+        ]
+        .map(|(at, side, effect, quantity, limit)| OrderStep {
+            at,
+            side,
+            effect,
+            quantity,
+            limit,
+        });
+        let fixture = BacktestFixture::with_economics(
+            bars,
+            &orders,
+            reference_rows("0", BOUNDARY),
+            venue_config(),
+            vec![BOUNDARY + MICROSECOND],
+            FixtureEconomics {
+                loss_size_bps: Some(5000),
+                expected_positions: &[(BOUNDARY + 4 * MINUTE, expected)],
+                ..FixtureEconomics::default()
+            },
+        );
+        let completed = fixture.run();
+        let fills = trade_facts(&completed);
+        assert_eq!(fills.len(), 4);
+        assert_eq!(fills[2]["quantity"]["value"], expected);
+        assert_eq!(fills[3]["quantity"]["value"], expected);
     }
 }
 

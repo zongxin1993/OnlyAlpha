@@ -449,7 +449,10 @@ fn mean_target(
                 && !array(row, "open_orders")?.is_empty()
             {
                 // 动态数量和分档策略在回调内主动等待。固定量 R 策略由订单时钟拦截增仓。
-                if run.model["quantity"].is_object() || management.partial.is_some() {
+                if run.model["quantity"].is_object()
+                    || management.partial.is_some()
+                    || management.controls_size()
+                {
                     return Ok(("买单在途", None));
                 }
                 if management.uses_r() {
@@ -555,6 +558,7 @@ fn check_observations(
         .filter(|input| input.get("op").is_some_and(|op| op == "FUNDING"))
         .peekable();
     let relative_rules = if !spot
+        || management.controls_size()
         || management.partial.is_some()
         || run.model.get("offsets_bps").is_some()
         || run.model["quantity"].is_object()
@@ -643,7 +647,7 @@ fn check_observations(
         )?;
         book.check(row, &snapshot["snapshot"], instrument)?;
         require(!book.cancelling, "MINUTE_CANCEL_UNCONFIRMED")?;
-        if management.reentry.enabled() {
+        if management.reentry.tracks_exit() {
             let cost = book
                 .long
                 .map(|b| decimal(&b["price"], "value"))
@@ -658,16 +662,19 @@ fn check_observations(
             ))?;
         }
         // 重新按执行原件的成交簿和同刻账户快照推进，不采信回调自报的次数或盈亏。
-        let entry_block = if management.manages_entries() {
-            checked(entries.advance(
+        let (entry_block, size_bps) = if management.manages_entries() {
+            let status = checked(entries.advance(
                 management,
                 at,
                 &decimal(&snapshot["snapshot"], "equity")?,
                 book.long.is_some(),
-            ))?
-            .block()
+            ))?;
+            (
+                status.block(),
+                status.size_control(management, &reentry).effective_bps(),
+            )
         } else {
-            None
+            (None, 10000)
         };
         let reverse;
         let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
@@ -947,11 +954,37 @@ fn check_observations(
             target = None;
             entry_atr = None;
         }
+        let mut opening_quantity = None;
+        if open && size_bps < 10000 {
+            let adjusted = checked(super::order_size(run.model)?.adjusted_size(
+                size_bps,
+                &decimal(&row["account"], "total_equity")?,
+                &expected_limit(run, row, true)?,
+                relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?,
+                management,
+                entry_atr.as_ref(),
+            ))?;
+            if let Some(hold) = adjusted.hold_reason() {
+                reason = hold;
+                open = false;
+                target = None;
+                entry_atr = None;
+            } else {
+                if spot {
+                    target = Some(
+                        canonical_decimal(&adjusted.quantity).ok_or("MINUTE_TARGET_QUANTITY")?,
+                    );
+                }
+                opening_quantity = Some(adjusted.quantity);
+            }
+        }
         let mut decision = json!({"reason":reason,"target_quantity":target});
         let mut block = blocked.then_some("CALLBACK_OPEN_ORDER_CONFLICT");
         let intended_quantity = || {
-            partial_quantity
-                .clone()
+            opening_quantity
+                .as_ref()
+                .or(partial_quantity.as_ref())
+                .cloned()
                 .map(Ok)
                 .unwrap_or_else(|| expected_quantity(run, row))
         };
@@ -995,7 +1028,7 @@ fn check_observations(
             }
         }
         if block.is_none() && open && !row["decision"]["blocked"].is_null() {
-            block = Some(verify_open_rejection(run, row)?);
+            block = Some(verify_open_rejection(run, row, &intended_quantity()?)?);
         }
         if mean || block.is_some() {
             decision["blocked"] = json!(block);
@@ -1119,10 +1152,13 @@ fn check_observations(
 }
 
 // 只证明空仓且无挂单时当前模型的资金不足。不能据此推断其他风控拒绝。
-fn verify_open_rejection(run: &Run<'_>, row: &Value) -> Result<&'static str> {
+fn verify_open_rejection(
+    run: &Run<'_>,
+    row: &Value,
+    quantity: &OnlyDecimal,
+) -> Result<&'static str> {
     use bigdecimal::{BigDecimal, RoundingMode};
     let price = expected_limit(run, row, true)?;
-    let quantity = expected_quantity(run, row)?;
     let notional = price.as_big_decimal() * quantity.as_big_decimal();
     let available = decimal(&row["account"], "cash_available")?;
     let needed = if run.policy.is_some() {
