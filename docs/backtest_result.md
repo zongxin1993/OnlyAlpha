@@ -106,9 +106,11 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 启用调仓时，逐柱 `management.size_control` 记录 `exit_reason`、`exit_bps`、`consecutive_losses`、`loss_stage`、`loss_bps` 和 `effective_bps`。档位 0 表示未降档。单独设置缩量比例不产生再入场解除事件。退出比例省略和显式填写 10000 在调仓行为对比中等价。比例按万分比计，仅有退出和连亏限制时 `source` 为 `EXIT`、`LOSS` 或两项同样严格时的 `BOTH`，未受限时为空。仅开仓计算当根填写 `original_quantity`、`adjusted_quantity` 及相应的 `original_budget`、`adjusted_budget`。固定数量没有金额预算。风险模式按止损风险金额报告，`risk_budget` 反映本次可用预算，`planned_risk` 按最终意图数量计算。
 
-启用[日内开仓缩量](manual-backtest-strategy-validation.md#日内开仓缩量)时，`management.size_control.daily` 的 `loss` 和 `drawdown` 分别记录日亏损和日内回撤。未启用日内缩量时 `daily` 为空。未触线的来源为空。已触线的来源保留当日当前最深档 `stage`、首次进入该档的 `trigger_ns`、当时的基准和触线权益 `basis_equity`、`trigger_equity`、触发幅度 `threshold_bps` 和开仓比例 `size_bps`。`jumped` 表示直接进入二档，`binding` 表示当前比例等于所有限制的最小值，含并列。日内单项最严时 `source` 为 `DAILY_LOSS` 或 `DAILY_DRAWDOWN`，至少一个日内来源与其他来源并列最严时为 `MULTIPLE`。仍须核对禁开仓原因和实际委托。
+启用[日内开仓缩量](manual-backtest-strategy-validation.md#日内开仓缩量)时，`management.size_control.daily` 的 `loss` 和 `drawdown` 分别记录日亏损和日内回撤。未启用日内缩量时 `daily` 为空。未生效的来源为空。生效的来源保留当前最深档 `stage`、本轮进入该档的 `trigger_ns`、当时的基准和触线权益 `basis_equity`、`trigger_equity`、触发幅度 `threshold_bps` 和开仓比例 `size_bps`。`jumped` 表示直接进入二档，`binding` 表示当前比例等于所有限制的最小值，含并列。日内单项最严时 `source` 为 `DAILY_LOSS` 或 `DAILY_DRAWDOWN`，至少一个日内来源与其他来源并列最严时为 `MULTIPLE`。仍须核对禁开仓原因和实际委托。
 
-`DAILY_LOSS_SIZE`、`DAILY_DRAWDOWN_SIZE` 筛选各自首次触线或升档的收盘，`DAILY_SIZE_JUMP` 只返回直接进入二档的当根，`DAILY_SIZE_ACTIVE` 覆盖任一日内档生效期间。`DAILY_SIZE_RESTORED` 只返回上一日存在有效档位时的新日首根收盘（`daily.restored`），不保证其他限制都已解除。`first_divergence.daily_size_ns` 比较已生效的日内档位、触线证据、是否为最严比例和换日恢复，未触线的配置差异不提前产生首差。
+`loss`、`drawdown` 内的 `restore_bps` 和 `required_bars` 分别为当前档恢复线和所需连续收盘数，未开启时为空。`confirmed_bars` 是已确认根数。`retriggered` 表示本轮从已退回的档位再次收紧。例如首档解除后再次触及首档计入，随后首次从首档升至二档不计入。二档退回首档时重新显示原首档依据。仅在退档收盘，`daily.loss_recovery` 或 `daily.drawdown_recovery` 记录 `from_stage`、`to_stage`（0 表示本来源已解除）、原档 `trigger_ns`、退档时的 `basis_equity`、`equity`、`restore_bps` 及完成的 `confirmed_bars`。当前档确认进度随即归零。
+
+`DAILY_SIZE_CONFIRMING` 选出仍在确认的收盘。`DAILY_LOSS_SIZE_RECOVERED`、`DAILY_DRAWDOWN_SIZE_RECOVERED` 分别选出两类退档当根。`DAILY_SIZE_RETRIGGERED` 仅返回退档后重新触线的当根。`DAILY_LOSS_SIZE`、`DAILY_DRAWDOWN_SIZE` 筛选各自触线或升档的收盘，`DAILY_SIZE_JUMP` 只返回直接进入二档的当根，`DAILY_SIZE_ACTIVE` 覆盖任一日内档生效期间。`DAILY_SIZE_RESTORED` 只返回上一日存在有效档位时的新日首根收盘（`daily.restored`），不保证其他限制都已解除。`first_divergence.daily_size_ns` 比较已生效的日内档位、触线证据、是否为最严比例、确认进度、日内退档、再次触发和换日恢复。恢复线或所需根数本身不同，尚未改变确认进度或行为时不提前产生首差。
 
 `SIZE_REDUCED` 只筛选取整后确实缩量的收盘（`reduced`），`SIZE_RESTORED` 筛选盈利退档当根（`restored`），`SIZE_BELOW_MINIMUM` 筛选缩量后低于交易下限的收盘（`below_minimum`）。`restored_ns` 保留最近一次实际退档的收盘时间。`minimum_reason` 按顺序区分不足数量步长 `BELOW_STEP`、低于最小数量 `MINIMUM_QUANTITY` 和低于最小名义金额 `MINIMUM_NOTIONAL`。缩量可以与低于下限同时出现。计划、受理与成交分别核对，未成交不计入持仓。对比用 `first_divergence.size_control_ns` 给出降仓或恢复状态的首次差异，可能早于下一笔委托。
 

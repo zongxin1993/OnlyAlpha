@@ -417,6 +417,30 @@ fn official_three_day_daily_loss_size_spot() {
     check_compound_spot("daily_loss_size")
 }
 #[test]
+fn official_three_day_daily_loss_size_recovery_spot() {
+    check_compound_spot("daily_loss_size_recovery")
+}
+#[test]
+fn official_three_day_daily_drawdown_size_recovery_spot() {
+    check_compound_spot("daily_drawdown_size_recovery")
+}
+#[test]
+fn official_three_day_daily_loss_size_staged_recovery_spot() {
+    check_compound_spot("daily_loss_size_staged_recovery")
+}
+#[test]
+fn official_three_day_daily_drawdown_size_staged_recovery_spot() {
+    check_compound_spot("daily_drawdown_size_staged_recovery")
+}
+#[test]
+fn official_three_day_daily_size_retrigger_spot() {
+    check_compound_spot("daily_size_retrigger")
+}
+#[test]
+fn official_three_day_daily_size_recovery_mixed_spot() {
+    check_compound_spot("daily_size_recovery_mixed")
+}
+#[test]
 fn official_three_day_daily_drawdown_size_spot() {
     check_compound_spot("daily_drawdown_size")
 }
@@ -519,21 +543,21 @@ fn check_compound_spot(example: &str) {
     calculation::validate_verified(metadata, &result, replay, check)
         .unwrap();
     crate::publication::check_signal_page(&result, &submitted, false, 3);
-    if example == "daily_loss_size" {
-        check_daily_size_replay(&submitted,&result);
+    if matches!(example, "daily_loss_size" | "daily_loss_size_staged_recovery") {
+        check_daily_size_replay(&submitted, &result, example == "daily_loss_size_staged_recovery");
     }
 }
 
-fn check_daily_size_replay(submitted: &Value,result: &Value) {
+fn check_daily_size_replay(submitted: &Value, result: &Value, recovered: bool) {
     use crate::worker::minute::{calculation,retained};
     use onlyalpha_domain::execution_history::{decode_page_body,encode_page_body};
-    // 用首笔未缩量的数量替换第二笔。重算观察页摘要后，仍须与成交簿、账户快照和逐柱决策一致。
+    // 分别伪造未缩量、恢复后仍按首档下单。重算页摘要后仍须拒绝与复演不符的记录。
     let page=&result["causal_evidence"]["observations"][0];
     let original=onlyalpha_json::parse_record(&decode_page_body(&page["body"],1<<20).unwrap(),1<<20).unwrap();
     let mut buys = original.as_array().unwrap().iter().enumerate().filter(|(_,row)|row["intent"]["side"]=="BUY");
     let (_,first)=buys.next().unwrap();
     let (index,second)=buys.next().unwrap();
-    assert_ne!(first["intent"]["quantity"],second["intent"]["quantity"]);
+    assert_eq!(first["intent"]["quantity"] == second["intent"]["quantity"], recovered);
     for (scope,field,code) in [
         ("account","total_equity","MINUTE_RETAINED_ACCOUNT"),
         ("decision","target_quantity","MINUTE_RETAINED_DECISION"),
@@ -541,8 +565,9 @@ fn check_daily_size_replay(submitted: &Value,result: &Value) {
     ] {
         let mut altered=result.clone();
         let mut rows=original.clone();
-        assert_ne!(rows[index][scope][field],first[scope][field]);
-        rows[index][scope][field]=first[scope][field].clone();
+        let wrong = if recovered && scope != "account" { json!("0.0075") } else { first[scope][field].clone() };
+        assert_ne!(rows[index][scope][field], wrong);
+        rows[index][scope][field] = wrong;
         let raw=onlyalpha_json::compact_text(&rows);
         let page=&mut altered["causal_evidence"]["observations"][0];
         page["sha256"]=json!(sha256_hex(raw.as_bytes()));

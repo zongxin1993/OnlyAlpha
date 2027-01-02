@@ -24,7 +24,7 @@
 
 [再入场](src/reentry.rs)用 `Reentry` 描述各类 `AfterExit` 和价格检查 `PriceCheck`。`ReentryClock::advance` 按可见顺序输入收盘、成本、入场 ATR 和实际清仓时的 `ClosingFill`，`state` 返回本次空仓的 `ReentryState`，`block` 给出冷却或价格限制。时序、持仓转换或成交不一致时返回错误。`Management::requires_conditions` 统一判断参数是否限于条件策略，按键出现与否校验。启用后逐柱先调用 `OrderClock::prepare_reentry`，将结果传给 `ConditionClock::advance_for_entry`，再经 `OrderClock::apply` 核对订单与风控。价格确认后保持到下一轮，成交关联由宿主负责。 `OrderClock::managed_exit` 返回本次实际由宿主触发的清仓原因。原生策略自行提交的平仓使用普通信号规则，作者填写的原因仅用于说明。
 
-[日内开仓缩量](src/entry.rs)由 `Management::has_daily_size` 判断是否启用。`Management::parse` 分别校验日亏损与日内回撤的两档 `DailySizeTier`，缺少配对、触发线未递增、比例未递减或超界均拒绝。`EntryClock::advance` 根据收盘总权益逐源更新 `EntryStatus::daily_size`。`DailySizeState` 保留当前最深档的 `DailySizeHit` 和换日解除标记。触线只收紧下一笔开仓，反弹不退档，换日清除日内比例。用法见[双市场样例](../../docs/manual-backtest-strategy-validation.md#日内开仓缩量)。
+[日内开仓缩量](src/entry.rs)由 `Management::has_daily_size` 判断是否启用。`Management::parse` 分别校验日亏损与日内回撤的两档 `DailySizeTier`，缺少配对、触发线未递增、比例未递减或超界均拒绝。`EntryClock::advance` 根据收盘总权益逐源更新 `EntryStatus::daily_size`。`DailySizeState` 用两个 `DailySizeProgress` 分别保留每档的 `DailySizeHit`，`current()` 返回当前最深档。未配置 `DailySizeRecovery` 时当日不退档。已启用时，连续满足恢复线且权益不下降的分钟收盘推动 `confirmed_bars`，满额时退一档，`recovered` 仅当根可见。退档后可再次触线，换日清除日内进度。缩量与恢复只影响下一笔新开仓。用法见[双市场样例](../../docs/manual-backtest-strategy-validation.md#日内开仓缩量)。
 
 [日内清仓](src/entry.rs)由 `EntryClock` 使用同一份收盘总权益推进。将 `exit_on_daily_loss` 或 `exit_on_daily_drawdown` 置 1 时必须设置对应的日亏损或日内回撤阈值。两项默认关闭。`EntryStatus.daily_exit` 以 `DailyExit` 记录首次触线的时间、权益、基准、基点和原因。原增险单未终结或仍有持仓时跨日保留。日内清仓按实际成交进入回撤类再入场规则。
 

@@ -400,6 +400,206 @@ fn daily_size_requires_paired_increasing_lines_and_smaller_sizes() {
 }
 
 #[test]
+fn daily_recovery_requires_its_own_tiers_and_strictly_lower_lines() {
+    use crate::callback::StrategyParameter::Integer;
+    for source in ["daily_loss", "daily_drawdown"] {
+        let parse = |pairs: &[(&str, i64)]| {
+            Management::parse(
+                &pairs
+                    .iter()
+                    .map(|(name, n)| (name.replace("source", source), Integer(*n)))
+                    .collect(),
+            )
+        };
+        let a = ("source_trigger_bps", 100);
+        let b = ("source_size_bps", 7500);
+        let c = ("second_source_trigger_bps", 200);
+        let d = ("second_source_size_bps", 4000);
+        let r = ("source_restore_bps", 50);
+        let z = ("second_source_restore_bps", 120);
+        let count = ("source_restore_confirm_bars", 2);
+        for bad in [
+            vec![r],
+            vec![a, b, count],
+            vec![a, b, z],
+            vec![a, b, ("source_restore_bps", 100)],
+            vec![a, b, ("source_restore_bps", -1)],
+            vec![a, b, c, d, r, ("second_source_restore_bps", 50)],
+            vec![a, b, c, d, r, ("second_source_restore_bps", 200)],
+            vec![a, b, r, ("source_restore_confirm_bars", 0)],
+        ] {
+            assert!(parse(&bad).is_err(), "{source} {bad:?}");
+        }
+        for valid in [
+            vec![a, b, ("source_restore_bps", 0)],
+            vec![a, b, c, d, z, count],
+            vec![a, b, c, d, r, z, count],
+        ] {
+            assert!(parse(&valid).is_ok());
+        }
+    }
+}
+
+#[test]
+fn daily_recovery_steps_only_after_consecutive_closes_and_can_retrigger() {
+    use crate::callback::StrategyParameter::Integer;
+    // 模拟收盘。两种来源基准相同，含等号、跳档、断档、区间内恶化及恢复中重新加深。
+    for source in ["daily_loss", "daily_drawdown"] {
+        let rules = Management::parse(
+            &[
+                ("source_trigger_bps", 100),
+                ("source_size_bps", 7500),
+                ("source_restore_bps", 50),
+                ("second_source_trigger_bps", 200),
+                ("second_source_size_bps", 4000),
+                ("second_source_restore_bps", 120),
+                ("source_restore_confirm_bars", 2),
+            ]
+            .map(|(k, v)| (k.replace("source", source), Integer(v)))
+            .into(),
+        )
+        .unwrap();
+        let mut clock = EntryClock::default();
+        for (at, nav, stage, bars, from, trigger) in [
+            (0, "100", 0, 0, 0, 0),
+            (1, "98", 2, 0, 0, 1),
+            (2, "98.79999999", 2, 0, 0, 1),
+            (3, "98.8", 2, 1, 0, 1),
+            (5, "99", 2, 1, 0, 1),
+            (6, "98.9", 2, 0, 0, 1),
+            (7, "99.5", 2, 1, 0, 1),
+            (8, "99.5", 1, 0, 2, 1),
+            (9, "99.5", 1, 1, 0, 1),
+            (10, "98", 2, 0, 0, 10),
+            (11, "98.8", 2, 1, 0, 10),
+            (12, "98.8", 1, 0, 2, 1),
+            (13, "99.5", 1, 1, 0, 1),
+            (14, "99.5", 0, 0, 1, 0),
+            (15, "99", 1, 0, 0, 15),
+            (16, "100", 1, 1, 0, 15),
+            (17, "100", 0, 0, 1, 0),
+            (18, "98", 2, 0, 0, 18),
+            (19, "100", 2, 1, 0, 18),
+            (20, "100", 1, 0, 2, 18),
+            (1440, "100", 0, 0, 0, 0),
+            (1441, "99", 1, 0, 0, 1441),
+        ] {
+            let status = clock
+                .advance(rules, at * MINUTE, &nav.parse().unwrap(), true, false)
+                .unwrap();
+            let progress = if source == "daily_loss" {
+                &status.daily_size.loss
+            } else {
+                &status.daily_size.drawdown
+            };
+            let hit = progress.current();
+            assert_eq!(hit.map_or(0, |s| s.stage), stage, "{source} {at}");
+            assert_eq!(hit.map_or(0, |s| s.trigger_ns), trigger * MINUTE);
+            assert_eq!(progress.confirmed_bars, bars);
+            assert_eq!(progress.recovered.as_ref().map_or(0, |s| s.stage), from);
+            assert_eq!(status.daily_size.restored, at == 1440);
+            assert_eq!(
+                status
+                    .size_control(rules, &Default::default())
+                    .effective_bps(),
+                [10000, 7500, 4000][stage]
+            );
+            if let Some(hit) = hit {
+                assert_eq!(hit.retriggered, matches!(trigger, 10 | 15 | 18));
+                assert_eq!(hit.jumped, stage == 2 && matches!(trigger, 1 | 18));
+            }
+        }
+    }
+}
+
+#[test]
+fn recovering_only_the_second_daily_tier_keeps_the_first_and_probe_limit() {
+    use crate::callback::StrategyParameter::Integer;
+    let mut rules = Management::parse(
+        &[
+            ("daily_loss_trigger_bps", 300),
+            ("daily_loss_size_bps", 6000),
+            ("second_daily_loss_trigger_bps", 600),
+            ("second_daily_loss_size_bps", 2000),
+            ("second_daily_loss_restore_bps", 400),
+        ]
+        .map(|(k, v)| (k.into(), Integer(v)))
+        .into(),
+    )
+    .unwrap();
+    rules.drawdown = pause_rules().drawdown;
+    let mut clock = EntryClock::default();
+    // 模拟收盘。日内二档退回时账户仍处于试探期。试探盈利平仓后首档继续生效。
+    for (at, nav, held, stage, probe, bps) in [
+        (0, "100", false, 0, None, 10000),
+        (1, "94", false, 2, None, 2000),
+        (2, "96", false, 1, Some(2500), 2500),
+        (3, "100", true, 1, Some(2500), 2500),
+        (4, "101", false, 1, None, 6000),
+        (1440, "101", false, 0, None, 10000),
+    ] {
+        let s = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), held, false)
+            .unwrap();
+        let size = s.size_control(rules, &Default::default());
+        assert_eq!(s.block(), (at == 1).then_some("drawdown-pause"));
+        assert_eq!(s.daily_size.loss.recovered.is_some(), at == 2);
+        assert_eq!(s.daily_size.loss.current().map_or(0, |h| h.stage), stage);
+        assert_eq!(size.probe_bps, probe);
+        assert_eq!(size.effective_bps(), bps);
+    }
+}
+
+#[test]
+fn daily_recovery_is_independent_and_never_releases_a_block() {
+    use crate::callback::StrategyParameter::Integer;
+    let rules = Management::parse(
+        &[
+            ("daily_loss_trigger_bps", 100),
+            ("daily_loss_size_bps", 4000),
+            ("daily_loss_restore_bps", 0),
+            ("daily_drawdown_trigger_bps", 100),
+            ("daily_drawdown_size_bps", 6000),
+            ("daily_drawdown_restore_bps", 0),
+            ("daily_drawdown_restore_confirm_bars", 2),
+            ("max_daily_loss_bps", 100),
+            ("drawdown_trigger_bps", 100),
+            ("drawdown_size_bps", 5000),
+        ]
+        .map(|(k, v)| (k.into(), Integer(v)))
+        .into(),
+    )
+    .unwrap();
+    let mut clock = EntryClock::default();
+    for (at, nav, bps) in [
+        (0, "100", 10000),
+        (1, "103", 10000),
+        (2, "99", 4000),
+        (3, "100", 5000),
+        (4, "103", 6000),
+        (5, "104", 10000),
+        (6, "102", 5000),
+        (7, "104", 6000),
+        (1440, "104", 10000),
+    ] {
+        let s = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), false, true)
+            .unwrap();
+        assert_eq!(
+            s.block(),
+            (2..1440).contains(&at).then_some("daily-loss-limit")
+        );
+        assert_eq!(s.daily_size.loss.recovered.is_some(), at == 3);
+        assert_eq!(s.daily_size.drawdown.recovered.is_some(), at == 5);
+        assert_eq!(
+            s.size_control(rules, &Default::default()).effective_bps(),
+            bps
+        );
+        assert_eq!(s.daily_size.restored, at == 1440);
+    }
+}
+
+#[test]
 fn daily_size_latches_each_source_until_utc_rollover_even_while_blocked() {
     use crate::callback::StrategyParameter::Integer;
     let rules = Management::parse(
@@ -438,9 +638,9 @@ fn daily_size_latches_each_source_until_utc_rollover_even_while_blocked() {
             .unwrap();
         assert_eq!(s.block().is_some(), blocked);
         assert_eq!(s.daily_size.restored, at == 1440);
-        assert_eq!(s.daily_size.loss.as_ref().map_or(0, |v| v.stage), loss);
+        assert_eq!(s.daily_size.loss.current().map_or(0, |v| v.stage), loss);
         assert_eq!(
-            s.daily_size.drawdown.as_ref().map_or(0, |v| v.stage),
+            s.daily_size.drawdown.current().map_or(0, |v| v.stage),
             drawdown
         );
         assert_eq!(
@@ -448,7 +648,7 @@ fn daily_size_latches_each_source_until_utc_rollover_even_while_blocked() {
             bps
         );
         if at == 1439 || at == 1442 {
-            let hit = s.daily_size.drawdown.as_ref().unwrap();
+            let hit = s.daily_size.drawdown.current().unwrap();
             assert!(hit.jumped);
             assert_eq!(
                 hit.trigger_ns,
@@ -462,7 +662,7 @@ fn daily_size_latches_each_source_until_utc_rollover_even_while_blocked() {
                 hit.equity,
                 if at == 1439 { "99.96" } else { "96.04" }.parse().unwrap()
             );
-            assert_eq!(s.daily_size.loss.as_ref().unwrap().jumped, at == 1442);
+            assert_eq!(s.daily_size.loss.current().unwrap().jumped, at == 1442);
         }
     }
 }

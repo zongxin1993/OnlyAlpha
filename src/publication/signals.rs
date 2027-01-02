@@ -216,6 +216,16 @@ impl Totals {
                 .any(|key| raised(key) && daily[key]["jumped"] == true),
             "DAILY_SIZE_ACTIVE" => !daily["loss"].is_null() || !daily["drawdown"].is_null(),
             "DAILY_SIZE_RESTORED" => daily["restored"] == true,
+            "DAILY_SIZE_CONFIRMING" => ["loss", "drawdown"].iter().any(|key| {
+                daily[key]["confirmed_bars"]
+                    .as_str()
+                    .is_some_and(|bars| bars != "0")
+            }),
+            "DAILY_LOSS_SIZE_RECOVERED" => daily["loss_recovery"].is_object(),
+            "DAILY_DRAWDOWN_SIZE_RECOVERED" => daily["drawdown_recovery"].is_object(),
+            "DAILY_SIZE_RETRIGGERED" => ["loss", "drawdown"]
+                .iter()
+                .any(|key| raised(key) && daily[key]["retriggered"] == true),
             "SIZE_REDUCED" => row["management"]["size_control"]["reduced"] == true,
             "SIZE_RESTORED" => row["management"]["size_control"]["restored"] == true,
             "SIZE_BELOW_MINIMUM" => row["management"]["size_control"]["below_minimum"] == true,
@@ -1064,19 +1074,42 @@ impl HoldingTrace {
                     (false, false, false) if control.probe_bps == Some(bps) => Some("PROBE"),
                     _ => return Err(Error::Integrity),
                 };
-                let daily = rules.has_daily_size().then(|| {
-                    let tier = |hit: &onlyalpha_strategy::entry::DailySizeHit| {
+                let daily = if rules.has_daily_size() {
+                    use onlyalpha_strategy::entry::DailySizeProgress;
+                    let tier = |p: &DailySizeProgress| {
+                        p.current().map(|hit| {
                         json!({
                             "stage":hit.stage,"trigger_ns":hit.trigger_ns.to_string(),
                             "basis_equity":show(&hit.basis),"trigger_equity":show(&hit.equity),
                             "threshold_bps":hit.tier.trigger_bps,"size_bps":hit.tier.size_bps,
                             "jumped":hit.jumped,"binding":hit.tier.size_bps == bps,
+                            "retriggered":hit.retriggered,
+                            "restore_bps":hit.tier.recovery.map(|r|r.restore_bps),
+                            "required_bars":hit.tier.recovery.map(|r|r.confirm_bars.to_string()),
+                            "confirmed_bars":p.confirmed_bars.to_string(),
                         })
+                    })
                     };
-                    json!({"loss":state.daily_size.loss.as_ref().map(tier),
-                           "drawdown":state.daily_size.drawdown.as_ref().map(tier),
-                           "restored":state.daily_size.restored})
-                });
+                    let recovered = |p: &DailySizeProgress, basis: &OnlyDecimal| -> Result<Value> {
+                        let Some(hit) = &p.recovered else {
+                            return Ok(Value::Null);
+                        };
+                        let plan = hit.tier.recovery.ok_or(Error::Integrity)?;
+                        Ok(json!({
+                            "from_stage":hit.stage,"to_stage":hit.stage-1,
+                            "trigger_ns":hit.trigger_ns.to_string(),
+                            "basis_equity":show(basis),"equity":show(&equity),
+                            "restore_bps":plan.restore_bps,"confirmed_bars":plan.confirm_bars.to_string()
+                        }))
+                    };
+                    let day = &state.daily_size;
+                    json!({"loss":tier(&day.loss),"drawdown":tier(&day.drawdown),
+                           "loss_recovery":recovered(&day.loss,&state.day_open)?,
+                           "drawdown_recovery":recovered(&day.drawdown,&state.day_high)?,
+                           "restored":day.restored})
+                } else {
+                    Value::Null
+                };
                 size_control = json!({
                     "daily":daily,
                     "loss_stage":state.loss_stage,"consecutive_losses":state.consecutive_losses.to_string(),

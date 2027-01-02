@@ -17,7 +17,7 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 114] = [
+pub const PARAMETERS: [&str; 120] = [
     "drawdown_reduce_bps",
     "drawdown_reduce_close_bps",
     "second_drawdown_reduce_bps",
@@ -98,10 +98,16 @@ pub const PARAMETERS: [&str; 114] = [
     "daily_loss_size_bps",
     "second_daily_loss_trigger_bps",
     "second_daily_loss_size_bps",
+    "daily_loss_restore_bps",
+    "second_daily_loss_restore_bps",
+    "daily_loss_restore_confirm_bars",
     "daily_drawdown_trigger_bps",
     "daily_drawdown_size_bps",
     "second_daily_drawdown_trigger_bps",
     "second_daily_drawdown_size_bps",
+    "daily_drawdown_restore_bps",
+    "second_daily_drawdown_restore_bps",
+    "daily_drawdown_restore_confirm_bars",
     "daily_loss_reduce_bps",
     "daily_loss_reduce_close_bps",
     "second_daily_loss_reduce_bps",
@@ -273,7 +279,11 @@ impl Management {
                     "entry_start_minute" => (0..1440).contains(value),
                     "entry_end_minute" => (0..=1440).contains(value),
                     "breakeven_offset_bps" => *value >= 0,
-                    "drawdown_restore_bps"
+                    "daily_loss_restore_bps"
+                    | "second_daily_loss_restore_bps"
+                    | "daily_drawdown_restore_bps"
+                    | "second_daily_drawdown_restore_bps"
+                    | "drawdown_restore_bps"
                     | "second_drawdown_restore_bps"
                     | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
@@ -509,24 +519,42 @@ impl Management {
                 "daily exit requires its daily limit",
             ));
         }
-        let daily_tier = |line, size| -> StrategyResult<_> {
-            match (read(line)?, read(size)?) {
-                (None, None) => Ok(None),
-                (Some(trigger_bps), Some(size_bps)) => Ok(Some(crate::entry::DailySizeTier {
-                    trigger_bps,
-                    size_bps,
-                })),
-                _ => Err(StrategyError::InvalidDefinition(
-                    "incomplete daily size tier",
-                )),
-            }
-        };
-        let daily_sizes = |(line, size), (next, smaller)| -> StrategyResult<_> {
-            let first = daily_tier(line, size)?;
-            let second = daily_tier(next, smaller)?;
+        let daily_sizes = |first, second, confirm| -> StrategyResult<_> {
+            let bars = read(confirm)?;
+            let tier = |(line, size, restore)| -> StrategyResult<_> {
+                match (read(line)?, read(size)?, read(restore)?) {
+                    (None, None, None) => Ok(None),
+                    (Some(trigger_bps), Some(size_bps), restore)
+                        if restore.is_none_or(|line| line < trigger_bps) =>
+                    {
+                        Ok(Some(crate::entry::DailySizeTier {
+                            trigger_bps,
+                            size_bps,
+                            recovery: restore.map(|restore_bps| crate::entry::DailySizeRecovery {
+                                restore_bps,
+                                confirm_bars: bars.unwrap_or(1),
+                            }),
+                        }))
+                    }
+                    _ => Err(StrategyError::InvalidDefinition("invalid daily size tier")),
+                }
+            };
+            let first = tier(first)?;
+            let second = tier(second)?;
             if second.is_some_and(|s| {
-                first.is_none_or(|f| s.trigger_bps <= f.trigger_bps || s.size_bps >= f.size_bps)
-            }) {
+                first.is_none_or(|f| {
+                    s.trigger_bps <= f.trigger_bps
+                        || s.size_bps >= f.size_bps
+                        || s.recovery
+                            .zip(f.recovery)
+                            .is_some_and(|(b, a)| b.restore_bps <= a.restore_bps)
+                })
+            }) || (bars.is_some()
+                && ![first, second]
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t.recovery.is_some()))
+            {
                 return Err(StrategyError::InvalidDefinition(
                     "invalid daily size ladder",
                 ));
@@ -534,18 +562,30 @@ impl Management {
             Ok([first, second])
         };
         let daily_loss_sizes = daily_sizes(
-            ("daily_loss_trigger_bps", "daily_loss_size_bps"),
+            (
+                "daily_loss_trigger_bps",
+                "daily_loss_size_bps",
+                "daily_loss_restore_bps",
+            ),
             (
                 "second_daily_loss_trigger_bps",
                 "second_daily_loss_size_bps",
+                "second_daily_loss_restore_bps",
             ),
+            "daily_loss_restore_confirm_bars",
         )?;
         let daily_drawdown_sizes = daily_sizes(
-            ("daily_drawdown_trigger_bps", "daily_drawdown_size_bps"),
+            (
+                "daily_drawdown_trigger_bps",
+                "daily_drawdown_size_bps",
+                "daily_drawdown_restore_bps",
+            ),
             (
                 "second_daily_drawdown_trigger_bps",
                 "second_daily_drawdown_size_bps",
+                "second_daily_drawdown_restore_bps",
             ),
+            "daily_drawdown_restore_confirm_bars",
         )?;
         let reduction = |line, size| -> StrategyResult<_> {
             match (read(line)?, read(size)?) {

@@ -1107,6 +1107,30 @@ mod tests {
         check_protected_usdm("daily_loss_size")
     }
     #[test]
+    fn official_three_day_daily_loss_size_recovery_usdm() {
+        check_protected_usdm("daily_loss_size_recovery")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_size_recovery_usdm() {
+        check_protected_usdm("daily_drawdown_size_recovery")
+    }
+    #[test]
+    fn official_three_day_daily_loss_size_staged_recovery_usdm() {
+        check_protected_usdm("daily_loss_size_staged_recovery")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_size_staged_recovery_usdm() {
+        check_protected_usdm("daily_drawdown_size_staged_recovery")
+    }
+    #[test]
+    fn official_three_day_daily_size_retrigger_usdm() {
+        check_protected_usdm("daily_size_retrigger")
+    }
+    #[test]
+    fn official_three_day_daily_size_recovery_mixed_usdm() {
+        check_protected_usdm("daily_size_recovery_mixed")
+    }
+    #[test]
     fn official_three_day_daily_drawdown_size_usdm() {
         check_protected_usdm("daily_drawdown_size")
     }
