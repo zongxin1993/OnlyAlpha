@@ -260,10 +260,68 @@ impl DrawdownPause {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DailySizeTier {
+    pub trigger_bps: i64,
+    pub size_bps: i64,
+}
+
+/// 当前最深档首次触线时的收盘原件，日内反弹或创新高时不改写。
+#[derive(Debug, Clone)]
+pub struct DailySizeHit {
+    pub stage: usize,
+    pub tier: DailySizeTier,
+    pub trigger_ns: i64,
+    pub basis: OnlyDecimal,
+    pub equity: OnlyDecimal,
+    pub jumped: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct DailySizeState {
+    pub loss: Option<DailySizeHit>,
+    pub drawdown: Option<DailySizeHit>,
+    /// 上一日有生效档位时，仅在新日首根收盘记录一次。
+    pub restored: bool,
+}
+
+impl DailySizeState {
+    pub fn active(&self) -> bool {
+        self.loss.is_some() || self.drawdown.is_some()
+    }
+}
+
+fn daily_size(
+    tiers: [Option<DailySizeTier>; 2],
+    prior: Option<&DailySizeHit>,
+    at_ns: i64,
+    equity: &OnlyDecimal,
+    basis: &OnlyDecimal,
+) -> Option<DailySizeHit> {
+    let stage = prior.map_or(0, |hit| hit.stage);
+    for (index, tier) in tiers.into_iter().enumerate().skip(stage).rev() {
+        if let Some(tier) = tier
+            && daily_reached(equity, basis, tier.trigger_bps)
+        {
+            return Some(DailySizeHit {
+                stage: index + 1,
+                tier,
+                trigger_ns: at_ns,
+                basis: basis.clone(),
+                equity: equity.clone(),
+                jumped: index > stage,
+            });
+        }
+    }
+    prior.cloned()
+}
+
 /// 未命中的开仓限制视作原计划的 100%。
 #[derive(Debug, Clone, Copy)]
 pub struct SizeControl {
     pub exit_bps: Option<i64>,
+    pub daily_loss_bps: Option<i64>,
+    pub daily_drawdown_bps: Option<i64>,
     pub loss_bps: Option<i64>,
     pub drawdown_bps: Option<i64>,
     pub probe_bps: Option<i64>,
@@ -276,12 +334,21 @@ impl SizeControl {
             .min(self.loss_bps.unwrap_or(10000))
             .min(self.drawdown_bps.unwrap_or(10000))
             .min(self.probe_bps.unwrap_or(10000))
+            .min(self.daily_loss_bps.unwrap_or(10000))
+            .min(self.daily_drawdown_bps.unwrap_or(10000))
     }
 }
 
 impl Management {
     pub fn controls_size(self) -> bool {
-        self.drawdown.is_some() || self.loss_sizes[0].is_some() || self.reentry.controls_size()
+        self.drawdown.is_some()
+            || self.loss_sizes[0].is_some()
+            || self.reentry.controls_size()
+            || self.has_daily_size()
+    }
+
+    pub fn has_daily_size(self) -> bool {
+        self.daily_loss_sizes[0].is_some() || self.daily_drawdown_sizes[0].is_some()
     }
 
     pub fn has_daily_reduction(self) -> bool {
@@ -322,6 +389,7 @@ pub struct EntryStatus {
     pub day_open: OnlyDecimal,
     pub day_high: OnlyDecimal,
     pub daily_exit: Option<DailyExit>,
+    pub daily_size: DailySizeState,
     pub drawdown: Option<DrawdownState>,
     pub consecutive_losses: i64,
     pub loss_stage: usize,
@@ -344,6 +412,12 @@ impl EntryStatus {
     ) -> SizeControl {
         SizeControl {
             exit_bps: reentry.size_bps,
+            daily_loss_bps: self.daily_size.loss.as_ref().map(|hit| hit.tier.size_bps),
+            daily_drawdown_bps: self
+                .daily_size
+                .drawdown
+                .as_ref()
+                .map(|hit| hit.tier.size_bps),
             probe_bps: self
                 .drawdown
                 .as_ref()
@@ -404,6 +478,23 @@ impl EntryClock {
         let day_high = today
             .filter(|s| &s.day_high > equity)
             .map_or(equity, |s| &s.day_high);
+        let daily_size = DailySizeState {
+            loss: daily_size(
+                rules.daily_loss_sizes,
+                today.and_then(|s| s.daily_size.loss.as_ref()),
+                at_ns,
+                equity,
+                day_open,
+            ),
+            drawdown: daily_size(
+                rules.daily_drawdown_sizes,
+                today.and_then(|s| s.daily_size.drawdown.as_ref()),
+                at_ns,
+                equity,
+                day_high,
+            ),
+            restored: today.is_none() && last.is_some_and(|s| s.daily_size.active()),
+        };
         let mut active = Vec::new();
         if rules.max_daily_entries.is_some_and(|n| daily_entries >= n) {
             active.push("daily-entry-limit");
@@ -540,6 +631,7 @@ impl EntryClock {
             day_open: day_open.clone(),
             day_high: day_high.clone(),
             daily_exit,
+            daily_size,
             drawdown,
             consecutive_losses,
             loss_stage,

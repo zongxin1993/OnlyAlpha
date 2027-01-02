@@ -1417,12 +1417,25 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn daily_size_spot_mean_never_replaces_a_pending_buy() {
+        check_pending_mean([
+            ("daily_loss_trigger_bps", 100),
+            ("daily_loss_size_bps", 5000),
+        ]);
+        check_pending_mean([
+            ("daily_drawdown_trigger_bps", 100),
+            ("daily_drawdown_size_bps", 5000),
+        ]);
+    }
+
     fn check_pending_mean(limits: [(&str, i64); 2]) {
-        let expected = if limits[0].0.ends_with("_reduce_bps") {
-            "买单在途"
-        } else {
-            "risk-no-increase"
-        };
+        let expected =
+            if limits[0].0.ends_with("_reduce_bps") || limits[0].0.ends_with("_trigger_bps") {
+                "买单在途"
+            } else {
+                "risk-no-increase"
+            };
         use crate::worker::minute::{calculation, pages};
         // 固定数量且不分档，第一笔买单跨段未成交。再次看多不能增加原委托。
         let (mut request, dataset) = mean_window(132, "58000", "59000");

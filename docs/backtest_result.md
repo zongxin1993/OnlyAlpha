@@ -104,7 +104,11 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `blocked_reason` 依次报告 `cooldown`、`reentry-recovery` 或 `reentry-pullback`。`released_ns` 记录冷却和价格限制均已解除的首根收盘。此时可能仍在等待信号或其他风控解除。`REENTRY_BLOCKED` 筛选受限柱，`REENTRY_RELEASED` 筛选解除当根。`first_divergence.reentry_ns` 定位再入场状态或其信号确认进度的首次差异。
 
-启用调仓时，逐柱 `management.size_control` 记录 `exit_reason`、`exit_bps`、`consecutive_losses`、`loss_stage`、`loss_bps` 和 `effective_bps`。档位 0 表示未降档。单独设置缩量比例不产生再入场解除事件。退出比例省略和显式填写 10000 在调仓行为对比中等价。比例按万分比计，`source` 为 `EXIT`、`LOSS` 或两项同样严格时的 `BOTH`，未受限时为空。仅开仓计算当根填写 `original_quantity`、`adjusted_quantity` 及相应的 `original_budget`、`adjusted_budget`。固定数量没有金额预算。风险模式按止损风险金额报告，`risk_budget` 反映本次可用预算，`planned_risk` 按最终意图数量计算。
+启用调仓时，逐柱 `management.size_control` 记录 `exit_reason`、`exit_bps`、`consecutive_losses`、`loss_stage`、`loss_bps` 和 `effective_bps`。档位 0 表示未降档。单独设置缩量比例不产生再入场解除事件。退出比例省略和显式填写 10000 在调仓行为对比中等价。比例按万分比计，仅有退出和连亏限制时 `source` 为 `EXIT`、`LOSS` 或两项同样严格时的 `BOTH`，未受限时为空。仅开仓计算当根填写 `original_quantity`、`adjusted_quantity` 及相应的 `original_budget`、`adjusted_budget`。固定数量没有金额预算。风险模式按止损风险金额报告，`risk_budget` 反映本次可用预算，`planned_risk` 按最终意图数量计算。
+
+启用[日内开仓缩量](manual-backtest-strategy-validation.md#日内开仓缩量)时，`management.size_control.daily` 的 `loss` 和 `drawdown` 分别记录日亏损和日内回撤。未启用日内缩量时 `daily` 为空。未触线的来源为空。已触线的来源保留当日当前最深档 `stage`、首次进入该档的 `trigger_ns`、当时的基准和触线权益 `basis_equity`、`trigger_equity`、触发幅度 `threshold_bps` 和开仓比例 `size_bps`。`jumped` 表示直接进入二档，`binding` 表示当前比例等于所有限制的最小值，含并列。日内单项最严时 `source` 为 `DAILY_LOSS` 或 `DAILY_DRAWDOWN`，至少一个日内来源与其他来源并列最严时为 `MULTIPLE`。仍须核对禁开仓原因和实际委托。
+
+`DAILY_LOSS_SIZE`、`DAILY_DRAWDOWN_SIZE` 筛选各自首次触线或升档的收盘，`DAILY_SIZE_JUMP` 只返回直接进入二档的当根，`DAILY_SIZE_ACTIVE` 覆盖任一日内档生效期间。`DAILY_SIZE_RESTORED` 只返回上一日存在有效档位时的新日首根收盘（`daily.restored`），不保证其他限制都已解除。`first_divergence.daily_size_ns` 比较已生效的日内档位、触线证据、是否为最严比例和换日恢复，未触线的配置差异不提前产生首差。
 
 `SIZE_REDUCED` 只筛选取整后确实缩量的收盘（`reduced`），`SIZE_RESTORED` 筛选盈利退档当根（`restored`），`SIZE_BELOW_MINIMUM` 筛选缩量后低于交易下限的收盘（`below_minimum`）。`restored_ns` 保留最近一次实际退档的收盘时间。`minimum_reason` 按顺序区分不足数量步长 `BELOW_STEP`、低于最小数量 `MINIMUM_QUANTITY` 和低于最小名义金额 `MINIMUM_NOTIONAL`。缩量可以与低于下限同时出现。计划、受理与成交分别核对，未成交不计入持仓。对比用 `first_divergence.size_control_ns` 给出降仓或恢复状态的首次差异，可能早于下一笔委托。
 
@@ -116,7 +120,7 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `management.drawdown_control.pause` 在首次触发深度回撤前为空。触发后 `phase` 依次可取 `PAUSED`（暂停）、`PROBE`（允许试探）、`RECOVERING`（盈利后仍受试探比例限制）或 `RESUMED`（已解除本项限制）。`paused_ns`、`pause_equity`、`remaining_bars` 记录最近一次暂停的时刻、当时总权益和含当根的剩余柱数。计时归零后，原增险单尚未终结，或原仓尚未清空且未达到解除线时仍暂停。重新暂停和解除分别记录 `repaused_ns`、`resumed_ns`。
 
-`probe_count` 为本轮实际试探建仓次数，进入下一轮试探时归零。`probe_opened_ns` 为最近一次建仓可见的收盘，`probe_closed_ns` 和 `probe_pnl` 对应最近一次已清仓试探及其净盈亏。可试探时 `probe_size_bps` 为额外开仓上限，`probe_binding` 表示它是否为当前最小值（含并列）。试探独自最严时 `size_control.source` 为 `PROBE`，并列时保留其他限制的来源。实际开仓的数量、预算及成交仍从对应买入信号读取。
+`probe_count` 为本轮实际试探建仓次数，进入下一轮试探时归零。`probe_opened_ns` 为最近一次建仓可见的收盘，`probe_closed_ns` 和 `probe_pnl` 对应最近一次已清仓试探及其净盈亏。可试探时 `probe_size_bps` 为额外开仓上限，`probe_binding` 表示它是否为当前最小值（含并列）。试探独自最严时 `size_control.source` 为 `PROBE`，与日内缩量并列时用 `MULTIPLE`，其余并列情况保留其他限制的来源。实际开仓的数量、预算及成交仍从对应买入信号读取。
 
 `management.drawdown_control.position` 在本轮实仓首次触发持仓保护前及归零后为空。`reduce_trigger_ns` 和 `exit_trigger_ns` 分别为首次减仓、清仓触线收盘，跨两线直接清仓时只记清仓。`basis_quantity` 是两档共用的减仓基准，`stage` 是最深已触发档，直接清仓时为空。`jumped` 表示两档在同一收盘首次触发。`stages` 仅列已触发档，每项用 `stage` 和 `trigger_ns` 标出档位和首次触线收盘。顶层目标、达标和成交字段取最深档。
 

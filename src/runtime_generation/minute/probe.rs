@@ -684,7 +684,11 @@ mod tests {
         } else {
             let (quantity, funding, equity) = if size == "0.01" || size["notional"] == "600" {
                 ("0.01", "-0.11084941", "841.31664959")
-            } else if size["equity_bps"] == 4000 {
+            } else if size["equity_bps"] == 4000
+                || (size["risk_bps"] == 2
+                    && projected["minute"]["model"]["management"]["max_position_bps"] == 4000)
+            {
+                // 首根开盘尚无策略决策。风险预算模板的基准按冻结的 40% 名义上限建仓。
                 ("0.006", "-0.06650965", "904.78998975")
             } else {
                 // 其余模板为固定 0.003 或 200 USDT 预算（含风险仓位上限）。
@@ -1097,6 +1101,30 @@ mod tests {
     #[test]
     fn official_three_day_daily_loss_exit_usdm() {
         check_protected_usdm("daily_loss_exit")
+    }
+    #[test]
+    fn official_three_day_daily_loss_size_usdm() {
+        check_protected_usdm("daily_loss_size")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_size_usdm() {
+        check_protected_usdm("daily_drawdown_size")
+    }
+    #[test]
+    fn official_three_day_daily_loss_size_ladder_usdm() {
+        check_protected_usdm("daily_loss_size_ladder")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_size_ladder_usdm() {
+        check_protected_usdm("daily_drawdown_size_ladder")
+    }
+    #[test]
+    fn official_three_day_daily_size_restore_usdm() {
+        check_protected_usdm("daily_size_restore")
+    }
+    #[test]
+    fn official_three_day_daily_size_mixed_usdm() {
+        check_protected_usdm("daily_size_mixed")
     }
     #[test]
     fn official_three_day_daily_loss_reduce_usdm() {

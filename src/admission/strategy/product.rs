@@ -1287,6 +1287,14 @@ pub(super) mod tests {
             ("second_drawdown_reduce_bps", "800"),
             ("second_drawdown_reduce_close_bps", "7500"),
             ("drawdown_exit_bps", "900"),
+            ("daily_loss_trigger_bps", "50"),
+            ("daily_loss_size_bps", "7500"),
+            ("second_daily_loss_trigger_bps", "150"),
+            ("second_daily_loss_size_bps", "4000"),
+            ("daily_drawdown_trigger_bps", "50"),
+            ("daily_drawdown_size_bps", "7500"),
+            ("second_daily_drawdown_trigger_bps", "150"),
+            ("second_daily_drawdown_size_bps", "4000"),
             ("daily_loss_reduce_bps", "100"),
             ("daily_loss_reduce_close_bps", "2500"),
             ("second_daily_loss_reduce_bps", "200"),
@@ -1401,6 +1409,10 @@ pub(super) mod tests {
             daily["strategy_parameters"][limit] = json!({"integer":"50"});
             validate_strategy_plan(&daily).unwrap();
             let prefix = key.strip_prefix("exit_on_").unwrap();
+            daily["strategy_parameters"][format!("{prefix}_trigger_bps")] = json!({"integer":"10"});
+            assert!(validate_strategy_plan(&daily).is_err());
+            daily["strategy_parameters"][format!("{prefix}_size_bps")] = json!({"integer":"7000"});
+            validate_strategy_plan(&daily).unwrap();
             daily["strategy_parameters"][format!("{prefix}_reduce_bps")] = json!({"integer":"25"});
             assert!(validate_strategy_plan(&daily).is_err());
             daily["strategy_parameters"][format!("{prefix}_reduce_close_bps")] =

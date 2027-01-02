@@ -413,6 +413,30 @@ fn official_three_day_daily_loss_exit_spot() {
     check_compound_spot("daily_loss_exit")
 }
 #[test]
+fn official_three_day_daily_loss_size_spot() {
+    check_compound_spot("daily_loss_size")
+}
+#[test]
+fn official_three_day_daily_drawdown_size_spot() {
+    check_compound_spot("daily_drawdown_size")
+}
+#[test]
+fn official_three_day_daily_loss_size_ladder_spot() {
+    check_compound_spot("daily_loss_size_ladder")
+}
+#[test]
+fn official_three_day_daily_drawdown_size_ladder_spot() {
+    check_compound_spot("daily_drawdown_size_ladder")
+}
+#[test]
+fn official_three_day_daily_size_restore_spot() {
+    check_compound_spot("daily_size_restore")
+}
+#[test]
+fn official_three_day_daily_size_mixed_spot() {
+    check_compound_spot("daily_size_mixed")
+}
+#[test]
 fn official_three_day_daily_loss_reduce_spot() {
     check_compound_spot("daily_loss_reduce")
 }
@@ -495,6 +519,37 @@ fn check_compound_spot(example: &str) {
     calculation::validate_verified(metadata, &result, replay, check)
         .unwrap();
     crate::publication::check_signal_page(&result, &submitted, false, 3);
+    if example == "daily_loss_size" {
+        check_daily_size_replay(&submitted,&result);
+    }
+}
+
+fn check_daily_size_replay(submitted: &Value,result: &Value) {
+    use crate::worker::minute::{calculation,retained};
+    use onlyalpha_domain::execution_history::{decode_page_body,encode_page_body};
+    // 用首笔未缩量的数量替换第二笔。重算观察页摘要后，仍须与成交簿、账户快照和逐柱决策一致。
+    let page=&result["causal_evidence"]["observations"][0];
+    let original=onlyalpha_json::parse_record(&decode_page_body(&page["body"],1<<20).unwrap(),1<<20).unwrap();
+    let mut buys = original.as_array().unwrap().iter().enumerate().filter(|(_,row)|row["intent"]["side"]=="BUY");
+    let (_,first)=buys.next().unwrap();
+    let (index,second)=buys.next().unwrap();
+    assert_ne!(first["intent"]["quantity"],second["intent"]["quantity"]);
+    for (scope,field,code) in [
+        ("account","total_equity","MINUTE_RETAINED_ACCOUNT"),
+        ("decision","target_quantity","MINUTE_RETAINED_DECISION"),
+        ("intent","quantity","MINUTE_RETAINED_INTENT"),
+    ] {
+        let mut altered=result.clone();
+        let mut rows=original.clone();
+        assert_ne!(rows[index][scope][field],first[scope][field]);
+        rows[index][scope][field]=first[scope][field].clone();
+        let raw=onlyalpha_json::compact_text(&rows);
+        let page=&mut altered["causal_evidence"]["observations"][0];
+        page["sha256"]=json!(sha256_hex(raw.as_bytes()));
+        page["body"]=encode_page_body(raw.as_bytes());
+        let (metadata,replay)=retained(submitted).unwrap();
+        assert_eq!(calculation::validate_verified(metadata,&altered,replay,|_|()).unwrap_err(),code);
+    }
 }
 
 fn check_condition_spot(example: &str) {
