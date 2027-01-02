@@ -24,6 +24,8 @@
 
 [再入场](src/reentry.rs)用 `Reentry` 描述各类 `AfterExit` 和价格检查 `PriceCheck`。`ReentryClock::advance` 按可见顺序输入收盘、成本、入场 ATR 和实际清仓时的 `ClosingFill`，`state` 返回本次空仓的 `ReentryState`，`block` 给出冷却或价格限制。时序、持仓转换或成交不一致时返回错误。`Management::requires_conditions` 统一判断参数是否限于条件策略，按键出现与否校验。启用后逐柱先调用 `OrderClock::prepare_reentry`，将结果传给 `ConditionClock::advance_for_entry`，再经 `OrderClock::apply` 核对订单与风控。价格确认后保持到下一轮，成交关联由宿主负责。 `OrderClock::managed_exit` 返回本次实际由宿主触发的清仓原因。原生策略自行提交的平仓使用普通信号规则，作者填写的原因仅用于说明。
 
+[日内清仓](src/entry.rs)由 `EntryClock` 使用同一份收盘总权益推进。将 `exit_on_daily_loss` 或 `exit_on_daily_drawdown` 置 1 时必须设置对应的日亏损或日内回撤阈值。两项默认关闭。`EntryStatus.daily_exit` 以 `DailyExit` 记录首次触线的时间、权益、基准、基点和原因。原增险单未终结或仍有持仓时跨日保留。日内清仓按实际成交进入回撤类再入场规则。
+
 [开仓限制](src/entry.rs)由 `Management::manages_entries` 判断是否启用。`EntryClock::advance` 仅在单标的、初始空仓、无外部出入金的分钟模型中使用。按回调顺序传入冻结规则、收盘纳秒时刻、账户总权益与实际持仓状态，返回 `EntryStatus`。非递增时间和清仓时缺失原空仓权益均报错。`block` 返回首个有效原因，全部规则及变化供复盘使用。每次回放从空状态重新推进。原生回调的 [OpenOrder](src/callback.rs) 通过 `reduces_exposure` 标明在途单是否减仓，合约开平取规范执行意图。
 
 [开仓规模](src/sizing.rs)由 `StrategyParameter` 的 `Decimal`、`Notional`、`EquityBps` 或 `RiskBps` 表示。`risk_budget` 返回按权益计算的单笔预算，`managed_size` 分别按止损距离和名义上限向下取整后取较小量。`InstrumentContext::opening_block` 在 ATR 缺失、非正或止损距离无效时给出维持原因。`InstrumentContext::opening_quantity` 按买入限价、权益、乘数和数量步长换算。金额不足一步返回零，冻结规则缺失或标的不符时报错。`sizing::opening_hold_reason` 区分零手与换算数量超出目标精度，二者均维持原仓。动态参数只用于原生分钟策略。

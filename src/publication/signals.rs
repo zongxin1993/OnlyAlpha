@@ -225,6 +225,8 @@ impl Totals {
                 position["jumped"] == true && position["reduce_trigger_ns"] == row["timestamp_ns"]
             }
             "DRAWDOWN_EXIT" => row["reason"] == "drawdown-exit",
+            "DAILY_LOSS_EXIT" => row["reason"] == "daily-loss-exit",
+            "DAILY_DRAWDOWN_EXIT" => row["reason"] == "daily-drawdown-exit",
             "DRAWDOWN_BELOW_MINIMUM" => row["reason"] == "drawdown-below-minimum",
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
             "REENTRY_RELEASED" => {
@@ -258,6 +260,8 @@ impl Totals {
                                 | "drawdown-reduce"
                                 | "drawdown-reduce-2"
                                 | "drawdown-exit"
+                                | "daily-loss-exit"
+                                | "daily-drawdown-exit"
                                 | "partial-take-profit"
                                 | "partial-take-profit-2"
                                 | "stop-loss"
@@ -873,9 +877,11 @@ impl HoldingTrace {
         let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
-            let pending_buy = if rules
-                .drawdown
-                .is_some_and(|plan| plan.pause.is_some() || plan.protects_position())
+            let pending_buy = if rules.exit_on_daily_loss
+                || rules.exit_on_daily_drawdown
+                || rules
+                    .drawdown
+                    .is_some_and(|plan| plan.pause.is_some() || plan.protects_position())
             {
                 match array(&row["open_orders"])? {
                     [] => false,
@@ -1003,6 +1009,12 @@ impl HoldingTrace {
             }
             json!({
                 "daily_entries":state.daily_entries.to_string(),
+                "daily_exit":state.daily_exit.as_ref().map(|d|json!({
+                    "reason":d.reason,"trigger_ns":d.trigger_ns.to_string(),
+                    "trigger_equity":show(&d.equity),"basis_equity":show(&d.basis),
+                    "threshold_bps":d.threshold_bps,"pending_buy":pending_buy,
+                    "carried":state.active.contains(&"daily-exit-pending")
+                })),
                 "day_open_equity":show(&state.day_open),"day_high_equity":show(&state.day_high),
                 "consecutive_losses":state.consecutive_losses.to_string(),
                 "loss_cooldown_remaining":state.loss_cooldown_remaining.to_string(),

@@ -17,7 +17,7 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 96] = [
+pub const PARAMETERS: [&str; 98] = [
     "drawdown_reduce_bps",
     "drawdown_reduce_close_bps",
     "second_drawdown_reduce_bps",
@@ -97,6 +97,8 @@ pub const PARAMETERS: [&str; 96] = [
     "max_daily_entries",
     "max_daily_loss_bps",
     "max_daily_drawdown_bps",
+    "exit_on_daily_loss",
+    "exit_on_daily_drawdown",
     "max_consecutive_losses",
     "loss_cooldown_bars",
     "entry_start_minute",
@@ -188,6 +190,8 @@ pub struct Management {
     pub max_daily_entries: Option<i64>,
     pub max_daily_loss_bps: Option<i64>,
     pub max_daily_drawdown_bps: Option<i64>,
+    pub exit_on_daily_loss: bool,
+    pub exit_on_daily_drawdown: bool,
     pub max_consecutive_losses: Option<i64>,
     pub loss_cooldown_bars: Option<i64>,
     /// UTC 日内分钟，左闭右开。开始大于结束表示跨午夜。
@@ -238,6 +242,8 @@ impl Management {
                     | "rearm_after_signal"
                     | "fresh_reentry_confirm"
                     | "staged_size_restore"
+                    | "exit_on_daily_loss"
+                    | "exit_on_daily_drawdown"
                     | "cancel_on_reverse" => matches!(value, 0 | 1),
                     "breakeven_after_partial"
                     | "stagnation_after_partial"
@@ -456,6 +462,17 @@ impl Management {
         {
             return Err(StrategyError::InvalidDefinition("invalid loss size ladder"));
         }
+        let exit_on_daily_loss = read("exit_on_daily_loss")? == Some(1);
+        let exit_on_daily_drawdown = read("exit_on_daily_drawdown")? == Some(1);
+        let max_daily_loss_bps = read("max_daily_loss_bps")?;
+        let max_daily_drawdown_bps = read("max_daily_drawdown_bps")?;
+        if (exit_on_daily_loss && max_daily_loss_bps.is_none())
+            || (exit_on_daily_drawdown && max_daily_drawdown_bps.is_none())
+        {
+            return Err(StrategyError::InvalidDefinition(
+                "daily exit requires its daily limit",
+            ));
+        }
         let drawdown = {
             let tier = |trigger, size, restore, default| -> StrategyResult<_> {
                 match (read(trigger)?, read(size)?, read(restore)?) {
@@ -513,6 +530,8 @@ impl Management {
                 .is_some_and(|(r, exit)| r.trigger_bps >= exit)
                 || (first.is_none() && (reduce.is_some() || exit_bps.is_some()))
                 || (exit_bps.is_none()
+                    && !exit_on_daily_loss
+                    && !exit_on_daily_drawdown
                     && [
                         "drawdown_cooldown_bars",
                         "drawdown_reentry_size_bps",
@@ -645,8 +664,10 @@ impl Management {
                 _ => return Err(StrategyError::InvalidDefinition("invalid UTC entry window")),
             },
             max_daily_entries: read("max_daily_entries")?,
-            max_daily_loss_bps: read("max_daily_loss_bps")?,
-            max_daily_drawdown_bps: read("max_daily_drawdown_bps")?,
+            max_daily_loss_bps,
+            max_daily_drawdown_bps,
+            exit_on_daily_loss,
+            exit_on_daily_drawdown,
             max_consecutive_losses: read("max_consecutive_losses")?,
             loss_cooldown_bars: read("loss_cooldown_bars")?,
             stop_atr_milli: read("stop_atr_milli")?,
@@ -1224,10 +1245,12 @@ impl OrderClock {
         if rules.reentry.tracks_exit() && !self.reentry.prepared(minute_time()?) {
             return Err(StrategyError::InvalidInput("missing reentry observation"));
         }
-        let guarded = rules
-            .drawdown
-            .is_some_and(|plan| plan.pause.is_some() || plan.protects_position());
-        let (entry_block, size_bps) = if rules.manages_entries() {
+        let guarded = rules.exit_on_daily_loss
+            || rules.exit_on_daily_drawdown
+            || rules
+                .drawdown
+                .is_some_and(|plan| plan.pause.is_some() || plan.protects_position());
+        let (entry_block, size_bps, daily_exit) = if rules.manages_entries() {
             let status = self.entries.advance(
                 rules,
                 minute_time()?,
@@ -1251,9 +1274,10 @@ impl OrderClock {
             (
                 status.block(),
                 status.size_control(rules, &self.reentry).effective_bps(),
+                status.daily_exit.as_ref().map(|d| d.reason),
             )
         } else {
-            (None, 10000)
+            (None, 10000, None)
         };
         // 只跟随可见持仓变化。卖出意图、撤单和未确认委托都不能启动冷却。
         let cost = self
@@ -1292,6 +1316,7 @@ impl OrderClock {
                 .for_position(filled)
                 .exit_reason(&self.holding, cost.zip(close), self.entry_atr.as_ref())?
                 .or(self.drawdown_position.exit_ns.map(|_| "drawdown-exit"))
+                .or(daily_exit)
         } else {
             None
         };
@@ -1436,6 +1461,13 @@ impl OrderClock {
             {
                 pending.cancelling = true;
                 return Ok(InstrumentDecision::cancel_entry());
+            }
+            // 现货目标量会扣除在途量。合约直接返回订单，日内清仓等待原卖单时不能再发一单。
+            if daily_exit.is_some()
+                && order.reduces_exposure
+                && execution.is_some_and(|e| e.reduces_exposure())
+            {
+                return InstrumentDecision::hold("daily-exit-pending");
             }
             return match blocked {
                 Some(reason) => InstrumentDecision::hold(reason),

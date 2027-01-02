@@ -175,7 +175,11 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params.get("second_drawdown_reduce_bps").is_some() {
+    if params["exit_on_daily_loss"]["integer"] == 1
+        || params["exit_on_daily_drawdown"]["integer"] == 1
+    {
+        check_daily_exits(&rows, &members, &verified_stats(), params);
+    } else if params.get("second_drawdown_reduce_bps").is_some() {
         check_drawdown_ladder(&rows, &members, &verified_stats(), params, perpetual);
     } else if params.get("drawdown_reduce_bps").is_some()
         || params.get("drawdown_exit_bps").is_some()
@@ -984,6 +988,111 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_daily_exits(rows: &[Value], members: &[Member], stats: &Value, params: &Value) {
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let loss = params["max_daily_loss_bps"]["integer"].as_i64();
+    let drawdown = params["max_daily_drawdown_bps"]["integer"].as_i64();
+    let mut first = None;
+    let mut open = n(&rows[0]["management"]["equity"]);
+    let mut high = open.clone();
+    let mut stopped = false;
+    // 仅用每根已入账权益按 UTC 日界重建两条线，不从策略的触发状态选取预期。
+    for (i, row) in rows.iter().enumerate() {
+        let state = &row["management"];
+        let control = &state["entry_control"];
+        let equity = n(&state["equity"]);
+        let held = n(&state["position_quantity"]);
+        if (i + 1) % 1440 == 0 {
+            open = equity.clone();
+            high = open.clone();
+            stopped = false;
+        }
+        high = high.max(equity.clone());
+        assert_eq!(n(&control["day_open_equity"]), open);
+        assert_eq!(n(&control["day_high_equity"]), high);
+        let hit = |base: &BigDecimal, limit: Option<i64>| {
+            limit.is_some_and(|bps| (base - &equity) * 10000_i64 >= base * bps)
+        };
+        let due = if hit(&open, loss) {
+            Some(("daily-loss-exit", &open, loss.unwrap()))
+        } else if hit(&high, drawdown) {
+            Some(("daily-drawdown-exit", &high, drawdown.unwrap()))
+        } else {
+            None
+        };
+        let trigger = &control["daily_exit"];
+        if stopped {
+            assert_ne!(row["action"], "BUY", "day lock at {i}");
+        }
+        if held > 0
+            && let Some((reason, base, bps)) = due
+        {
+            assert_eq!(trigger["reason"], reason, "trigger at {i}");
+            assert_eq!(n(&trigger["basis_equity"]), *base);
+            assert_eq!(trigger["threshold_bps"], bps);
+            assert_eq!(n(&trigger["trigger_equity"]), equity);
+            assert_eq!(trigger["trigger_ns"], row["timestamp_ns"]);
+            assert_eq!(row["reason"], reason);
+            assert_eq!(row["action"], "SELL");
+            assert_eq!(n(&row["order_quantity"]), held);
+            assert_eq!(row["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+            assert_eq!(rows[i + 1]["management"]["position_quantity"], "0");
+            first.get_or_insert(i);
+        } else {
+            assert!(trigger.is_null(), "unexpected daily exit at {i}: {trigger}");
+        }
+        stopped |= due.is_some();
+    }
+    let i = first.expect("expected a daily exit");
+    let reason = if loss.is_some() {
+        "daily-loss-exit"
+    } else {
+        "daily-drawdown-exit"
+    };
+    assert_eq!(rows[i]["reason"], reason);
+    let filter = if loss.is_some() {
+        "DAILY_LOSS_EXIT"
+    } else {
+        "DAILY_DRAWDOWN_EXIT"
+    };
+    let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+    assert_eq!(page["items"][0], rows[i]);
+    let ordinary =
+        signals::report(test_projection(), members, stats, "SIGNAL_EXIT", 0, 10).unwrap();
+    assert!(
+        array(&ordinary["items"])
+            .unwrap()
+            .iter()
+            .all(|r| r["reason"] != reason)
+    );
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    assert!(trace.compare(&trace).unwrap()["daily_exit_ns"].is_null());
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    let cycle = array(&details["items"])
+        .unwrap()
+        .iter()
+        .find(|r| r["cycle"] == rows[i]["lifecycle"]["cycle"])
+        .unwrap();
+    assert_eq!(cycle["attribution"]["exit"]["signal"]["reason"], reason);
+    assert_eq!(cycle["attribution"]["exit"]["trade"], rows[i]["trades"][0]);
+    if params.get("drawdown_reentry_size_bps").is_some() {
+        let flat = &rows[i + 1]["management"]["reentry"];
+        assert_eq!(flat["exit_reason"], reason);
+        assert_eq!(flat["cooldown_bars"], "3");
+        assert_eq!(
+            rows[1439]["management"]["entry_control"]["active_rules"],
+            json!(["outside-entry-window"])
+        );
+        let next = rows[1440..].iter().find(|r| r["action"] == "BUY").unwrap();
+        assert_eq!(next["management"]["size_control"]["effective_bps"], 6000);
+        assert_eq!(
+            n(&next["order_quantity"]),
+            "0.006".parse::<BigDecimal>().unwrap()
+        );
+    }
 }
 
 #[cfg(test)]

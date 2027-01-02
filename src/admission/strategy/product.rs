@@ -1287,6 +1287,10 @@ pub(super) mod tests {
             ("second_drawdown_reduce_bps", "800"),
             ("second_drawdown_reduce_close_bps", "7500"),
             ("drawdown_exit_bps", "900"),
+            ("max_daily_loss_bps", "300"),
+            ("exit_on_daily_loss", "1"),
+            ("max_daily_drawdown_bps", "500"),
+            ("exit_on_daily_drawdown", "1"),
             ("drawdown_cooldown_bars", "5"),
             ("drawdown_reentry_size_bps", "6000"),
         ] {
@@ -1376,6 +1380,21 @@ pub(super) mod tests {
     fn optional_order_parameters_keep_the_full_frozen_plan() {
         let (mut plan, _) = inputs();
         let rules = strategy_requirements(&plan["target"]).unwrap();
+        for (key, limit) in [
+            ("exit_on_daily_loss", "max_daily_loss_bps"),
+            ("exit_on_daily_drawdown", "max_daily_drawdown_bps"),
+        ] {
+            assert_eq!(rules["optional_parameters"][key], "integer");
+            let mut daily = plan.clone();
+            daily["strategy_parameters"][key] = json!({"integer":"0"});
+            validate_strategy_plan(&daily).unwrap();
+            daily["strategy_parameters"][key] = json!({"integer":"1"});
+            assert!(validate_strategy_plan(&daily).is_err());
+            daily["strategy_parameters"][limit] = json!({"integer":"50"});
+            validate_strategy_plan(&daily).unwrap();
+            daily["strategy_parameters"][key] = json!({"integer":"2"});
+            assert!(validate_strategy_plan(&daily).is_err());
+        }
         for (k, n) in [
             ("max_pending_bars", "2"),
             ("cancel_on_reverse", "1"),

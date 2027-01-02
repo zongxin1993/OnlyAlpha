@@ -527,14 +527,17 @@ fn mean_target(
             if array(&row["account"], "positions")?.is_empty()
                 && !array(row, "open_orders")?.is_empty()
             {
-                // 动态数量和分档策略在回调内主动等待。固定量 R 策略由订单时钟拦截增仓。
+                // 动态数量和分档策略在回调内主动等待。固定量 R 和日内清仓策略由订单时钟拦截增仓。
                 if run.model["quantity"].is_object()
                     || management.partial.is_some()
                     || management.controls_size()
                 {
                     return Ok(("买单在途", None));
                 }
-                if management.uses_r() {
+                if management.uses_r()
+                    || management.exit_on_daily_loss
+                    || management.exit_on_daily_drawdown
+                {
                     return Ok(("risk-no-increase", None));
                 }
             }
@@ -743,7 +746,7 @@ fn check_observations(
             ))?;
         }
         // 重新按执行原件的成交簿和同刻账户快照推进，不采信回调自报的次数或盈亏。
-        let (entry_block, size_bps) = if management.manages_entries() {
+        let (entry_block, size_bps, daily_exit) = if management.manages_entries() {
             let status = checked(entries.advance(
                 management,
                 at,
@@ -767,9 +770,10 @@ fn check_observations(
             (
                 status.block(),
                 status.size_control(management, &reentry).effective_bps(),
+                status.daily_exit.as_ref().map(|exit| exit.reason),
             )
         } else {
-            (None, 10000)
+            (None, 10000, None)
         };
         let reverse;
         let (mut open, mut close, mut reason, mut target, mut blocked) = if mean {
@@ -912,7 +916,10 @@ fn check_observations(
             let original = decimal(&fill["quantity"], "value")?;
             let held_quantity = book.remaining.as_ref().unwrap_or(&original);
             if let Some(pending) = book.pending {
-                pending_partial = (management.partial.is_some() || protection.is_some())
+                pending_partial = (management.partial.is_some()
+                    || protection.is_some()
+                    || management.exit_on_daily_loss
+                    || management.exit_on_daily_drawdown)
                     && pending["request"]["side"] == "SELL"
                     && decimal(&pending["request"]["quantity"], "value")? < *held_quantity;
             }
@@ -921,7 +928,8 @@ fn check_observations(
                 Some((&cost, visible)),
                 entry_atr.as_ref(),
             ))?
-            .or(guard.exit_ns.map(|_| "drawdown-exit"));
+            .or(guard.exit_ns.map(|_| "drawdown-exit"))
+            .or(daily_exit);
             if pending_partial {
                 deferred_exit = deferred_exit.or(exit).or(reverse.then_some("signal-exit"));
                 reason = "partial-pending";

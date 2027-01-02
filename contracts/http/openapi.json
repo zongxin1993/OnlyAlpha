@@ -687,6 +687,12 @@
               }
             ]
           },
+          "daily_exit_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drawdown_control_ns": {
             "type": [
               "string",
@@ -826,6 +832,7 @@
           "condition",
           "condition_ns",
           "cycle",
+          "daily_exit_ns",
           "drawdown_control_ns",
           "drawdown_pause_ns",
           "drawdown_position_ns",
@@ -2738,6 +2745,43 @@
         ],
         "type": "object"
       },
+      "DailyExit": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_equity": {
+            "type": "string"
+          },
+          "carried": {
+            "type": "boolean"
+          },
+          "pending_buy": {
+            "type": "boolean"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "threshold_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "trigger_equity": {
+            "type": "string"
+          },
+          "trigger_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "basis_equity",
+          "carried",
+          "pending_buy",
+          "reason",
+          "threshold_bps",
+          "trigger_equity",
+          "trigger_ns"
+        ],
+        "type": "object"
+      },
       "DirectoryQuery": {
         "additionalProperties": false,
         "properties": {
@@ -3095,6 +3139,16 @@
           "daily_entries": {
             "type": "string"
           },
+          "daily_exit": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailyExit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "day_high_equity": {
             "type": "string"
           },
@@ -3132,6 +3186,7 @@
           "cancel_requested",
           "consecutive_losses",
           "daily_entries",
+          "daily_exit",
           "day_high_equity",
           "day_open_equity",
           "ended_rules",
@@ -6679,6 +6734,8 @@
           "SECOND_DRAWDOWN_REDUCE",
           "DRAWDOWN_REDUCE_JUMP",
           "DRAWDOWN_EXIT",
+          "DAILY_LOSS_EXIT",
+          "DAILY_DRAWDOWN_EXIT",
           "DRAWDOWN_BELOW_MINIMUM",
           "COOLDOWN",
           "MAX_HOLDING",

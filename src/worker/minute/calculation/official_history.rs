@@ -712,7 +712,11 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         | "drawdown_reduce_ladder"
         | "drawdown_reduce_jump"
         | "drawdown_reduce_ladder_exit"
-        | "drawdown_reduce_mixed" => check_equity_sales,
+        | "drawdown_reduce_mixed"
+        | "daily_loss_exit"
+        | "daily_drawdown_exit"
+        | "daily_risk_exit"
+        | "daily_exit_recovery" => check_equity_sales,
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"
@@ -1188,6 +1192,8 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "stop_size_bps",
         "loss_size_bps",
         "drawdown_size_bps",
+        "exit_on_daily_loss",
+        "exit_on_daily_drawdown",
         "stop_cooldown_bars",
         "fresh_reentry_confirm",
         "recovery_r_milli",

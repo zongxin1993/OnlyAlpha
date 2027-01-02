@@ -1916,6 +1916,152 @@ fn with_pending_partial(check: impl for<'a> FnOnce(InstrumentContext<'a>, &'a Re
 }
 
 #[test]
+fn daily_exit_does_not_duplicate_an_accepted_full_sale() {
+    with_pending_partial(|ctx, rest| {
+        let mut params = ctx.params.clone();
+        params.remove("partial_close_bps");
+        params.remove("partial_take_profit_bps");
+        params.insert("max_daily_loss_bps".into(), StrategyParameter::Integer(300));
+        params.insert("exit_on_daily_loss".into(), StrategyParameter::Integer(1));
+        let policy = Management::parse(&params).unwrap();
+        let mut sale = ctx.open_orders[0].clone();
+        sale.remaining_quantity = Some(rest.quantity().clone());
+        let mut c = OrderClock::new(ExitMode::ContractOrder);
+        let initial = InstrumentContext {
+            params: &params,
+            position: Some(rest),
+            open_orders: &[],
+            ..ctx
+        };
+        c.apply(policy, &initial, InstrumentDecision::hold("idle").unwrap())
+            .unwrap();
+        let now = OnlyTimestamp::from_unix_nanos(120_000_000_000_i64.into());
+        let pending = InstrumentContext {
+            account: AccountSummary {
+                timestamp: &now,
+                total_equity: &"97".parse().unwrap(),
+                ..initial.account
+            },
+            time: DecisionTime {
+                as_of: &now,
+                visible_until: &now,
+                calendar_version: "test",
+            },
+            open_orders: &[sale],
+            ..initial
+        };
+        let sell = LongAction::Close(rest.quantity().clone())
+            .contract_decision(&pending, ["open", "close", "hold"])
+            .unwrap();
+        let action = c.apply(policy, &pending, sell).unwrap();
+        assert!(action.order_intent().is_none());
+        assert_eq!(action.reason(), "daily-exit-pending");
+    });
+}
+
+#[test]
+fn daily_exit_waits_for_the_original_order_and_closes_only_visible_lots() {
+    with_pending_partial(|ctx, rest| {
+        let mut params = ctx.params.clone();
+        params.remove("partial_close_bps");
+        params.remove("partial_take_profit_bps");
+        for (key, value) in [
+            ("max_daily_loss_bps", 300),
+            ("exit_on_daily_loss", 1),
+            ("max_daily_drawdown_bps", 300),
+            ("exit_on_daily_drawdown", 1),
+            ("stop_loss_bps", 500),
+        ] {
+            params.insert(key.into(), StrategyParameter::Integer(value));
+        }
+        let policy = Management::parse(&params).unwrap();
+        for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+            let step = |c: &mut OrderClock,
+                        t: i64,
+                        nav: &str,
+                        price: &str,
+                        position: Option<&ReadonlyPosition>,
+                        orders: &[OpenOrder]| {
+                let now = OnlyTimestamp::from_unix_nanos((t * 60_000_000_000).into());
+                let view = InstrumentContext {
+                    params: &params,
+                    open_orders: orders,
+                    position,
+                    time: DecisionTime {
+                        as_of: &now,
+                        visible_until: &now,
+                        calendar_version: "test",
+                    },
+                    account: AccountSummary {
+                        timestamp: &now,
+                        total_equity: &nav.parse().unwrap(),
+                        ..ctx.account
+                    },
+                    limit_basis: Some(LimitBasis {
+                        close: &price.parse().unwrap(),
+                        ..ctx.limit_basis.unwrap()
+                    }),
+                    ..ctx
+                };
+                c.apply(policy, &view, InstrumentDecision::hold("idle").unwrap())
+                    .unwrap()
+            };
+            for buy in [true, false] {
+                let mut c = OrderClock::new(mode);
+                step(&mut c, 1436, "100", "100", None, &[]);
+                let start = if buy { None } else { ctx.position };
+                let mut order = ctx.open_orders[0].clone();
+                if buy {
+                    order.side = OnlyOrderSide::Buy;
+                    order.reduces_exposure = false;
+                    order.remaining_quantity = Some("2".parse().unwrap());
+                }
+                assert_eq!(
+                    step(&mut c, 1437, "100", "100", start, &[]).reason(),
+                    "idle"
+                );
+                order.status = OpenOrderStatus::Unknown;
+                assert_eq!(
+                    step(&mut c, 1438, "97", "100", start, &[order.clone()]).reason(),
+                    "order-unconfirmed"
+                );
+                order.status = OpenOrderStatus::Known(OnlyOrderStatus::Accepted);
+                assert_eq!(
+                    step(&mut c, 1439, "99", "100", start, &[order.clone()]).reason(),
+                    if buy {
+                        "risk-entry-cancel"
+                    } else {
+                        "partial-exit-cancel"
+                    }
+                );
+                order.status = OpenOrderStatus::Known(OnlyOrderStatus::PendingCancel);
+                assert_eq!(
+                    step(&mut c, 1440, "102", "100", start, &[order]).reason(),
+                    "cancel-pending"
+                );
+                let close = step(&mut c, 1441, "102", "100", Some(rest), &[]);
+                assert_eq!(close.reason(), "daily-loss-exit");
+                if mode == ExitMode::SpotTarget {
+                    assert!(close.quantity().unwrap().is_zero());
+                } else {
+                    assert_eq!(
+                        close.order_intent().unwrap().contract_quantity(),
+                        Some(rest.quantity())
+                    );
+                }
+                assert_eq!(step(&mut c, 1442, "102", "100", None, &[]).reason(), "idle");
+            }
+            let mut c = OrderClock::new(mode);
+            step(&mut c, 1, "100", "100", ctx.position, &[]);
+            assert_eq!(
+                step(&mut c, 2, "97", "94", ctx.position, &[]).reason(),
+                "stop-loss"
+            );
+        }
+    });
+}
+
+#[test]
 fn exit_signal_survives_partial_cancellation_and_rechecks_actual_quantity() {
     with_pending_partial(|mut ctx, rest| {
         let policy = Management::parse(ctx.params).unwrap();

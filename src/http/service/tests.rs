@@ -450,7 +450,7 @@ pub(super) fn report_examples() -> [(&'static str, &'static str, Value, Value); 
     let compare = json!({"left":publication,"right":publication});
     let comparison = json!({"left":details,"right":details,"same_inputs":true,"input_differences":[],
         "configuration_changes":{"management":[],"conditions":[],"size_changed":false,"left_size":{"decimal":"0.003"},"right_size":{"decimal":"0.003"}},
-        "left_risk":null,"right_risk":null,"first_divergence":{"entry_control_ns":null,"partial_exit_ns":null,"risk_progress_ns":null,"time_exit_ns":null,"reentry_ns":null,"size_control_ns":null,"drawdown_control_ns":null,"drawdown_pause_ns":null,"drawdown_probe_ns":null,"drawdown_position_ns":null,"sizing_ns":null,"protection_ns":null,"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
+        "left_risk":null,"right_risk":null,"first_divergence":{"entry_control_ns":null,"daily_exit_ns":null,"partial_exit_ns":null,"risk_progress_ns":null,"time_exit_ns":null,"reentry_ns":null,"size_control_ns":null,"drawdown_control_ns":null,"drawdown_pause_ns":null,"drawdown_probe_ns":null,"drawdown_position_ns":null,"sizing_ns":null,"protection_ns":null,"condition":null,"condition_ns":null,"position":null,"cycle":null,"signal":null,"signal_ns":null,"order_ns":null,"terminal_ns":null,"trade_ns":null,"position_ns":null,"fee_ns":null,"nav_ns":null},"same_strategy_revision":true,"changed_strategy_parameters":[],"changed_factor_bindings":[],
         "differences":{"final_equity":"0.00000000","net_pnl":"0.00000000","maximum_drawdown":"0.00000000",
             "trade_count":"0","fees":{"USDT":"0.00000000"},"funding":null}});
     let filters = json!({"strategy_id":null,"strategy_revision_fingerprint":null,"market":null,
@@ -986,6 +986,8 @@ fn check_report_responses() {
         "SECOND_DRAWDOWN_REDUCE",
         "DRAWDOWN_REDUCE_JUMP",
         "DRAWDOWN_EXIT",
+        "DAILY_LOSS_EXIT",
+        "DAILY_DRAWDOWN_EXIT",
         "DRAWDOWN_BELOW_MINIMUM",
     ] {
         filtered["filter"] = json!(filter);
@@ -1685,7 +1687,7 @@ fn strict_grants_and_exact_protocol_values() {
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
     let items = listing["items"].as_array().unwrap();
-    assert_eq!(items.len(), 54);
+    assert_eq!(items.len(), 58);
     for (id, key, expected) in [
         ("risk_profit_lock", "profit_lock_r_milli", "500"),
         ("risk_trailing", "trailing_stop_r_milli", "1000"),
@@ -1715,6 +1717,10 @@ fn strict_grants_and_exact_protocol_values() {
         ("drawdown_exit", "drawdown_exit_bps", "3"),
         ("drawdown_reduce_exit", "drawdown_exit_bps", "5"),
         ("drawdown_exit_recovery", "drawdown_cooldown_bars", "3"),
+        ("daily_loss_exit", "exit_on_daily_loss", "1"),
+        ("daily_drawdown_exit", "exit_on_daily_drawdown", "1"),
+        ("daily_risk_exit", "max_daily_loss_bps", "1"),
+        ("daily_exit_recovery", "drawdown_reentry_size_bps", "6000"),
         ("drawdown_reduce_ladder", "second_drawdown_reduce_bps", "4"),
         ("drawdown_reduce_jump", "drawdown_reduce_bps", "1"),
         ("drawdown_reduce_ladder_exit", "drawdown_exit_bps", "5"),
