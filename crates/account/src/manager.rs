@@ -10,7 +10,11 @@ fn journal_record(
     original: Option<&Arc<Value>>,
 ) -> Result<Arc<Value>, Error> {
     match original {
-        Some(raw) if raw.as_ref() == command.as_ref() => Ok(Arc::clone(raw)),
+        Some(raw)
+            if std::ptr::eq(raw.as_ref(), command.as_ref()) || raw.as_ref() == command.as_ref() =>
+        {
+            Ok(Arc::clone(raw))
+        }
         Some(_) => Err(err("PERFORMANCE_HISTORY_CONFLICT")),
         None => Ok(Arc::new(command.into_owned())),
     }
@@ -377,7 +381,8 @@ impl Manager {
         }
         let mut command = input.clone();
         command["payload"] = effect.replay_input();
-        self.apply_command(&command, Some(effect))
+        let original = Arc::new(command);
+        self.apply_original(&original, Some(effect), Some(&original))
     }
     pub fn apply_margin(
         &mut self,
@@ -847,7 +852,12 @@ impl Manager {
                 }
                 if result["configuration"] != self.config["position_configuration"]
                     || (self.checkpoint_version != 6
-                        && result["trades"] != serde_json::to_value(self.trade_lineage())?)
+                        && !result["trades"].as_object().is_some_and(|trades| {
+                            trades.len() == self.state.position_trades.len()
+                                && self
+                                    .position_trades()
+                                    .all(|(id, trade)| trades.get(id) == Some(trade))
+                        }))
                 {
                     return Err(err("ACCOUNT_VALUATION_SOURCE_RELATION"));
                 }

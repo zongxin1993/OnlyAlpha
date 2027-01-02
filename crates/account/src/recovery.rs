@@ -145,10 +145,11 @@ fn expand_command<'a>(
     }
     let payload = &encoded["payload"];
     let reference = text(&payload["position_ref"])?;
-    Ok(Cow::Owned(with_payload(
-        encoded,
-        json!({"schema_version":1,"intent":payload["intent"],"position":checkpoint["positions"][reference]}),
-    )?))
+    Ok(Cow::Owned(with_payload(encoded, {
+        let mut original = json!({"schema_version":1,"intent":payload["intent"]});
+        original["position"] = checkpoint["positions"][reference].clone();
+        original
+    })?))
 }
 
 impl Manager {
@@ -520,6 +521,8 @@ impl Manager {
                     .trade_evidence(text(&input["payload"]["trade"])?)
                     .map_err(|e| Error(e.0))?;
                 candidate.apply_position_trade(input, &evidence)?;
+            } else if let Cow::Owned(expanded) = command {
+                candidate.replay_minute_command(&Arc::new(expanded))?;
             } else {
                 candidate.apply_inner(input)?;
             }

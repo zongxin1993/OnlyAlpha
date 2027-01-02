@@ -4,7 +4,10 @@ use bigdecimal::{RoundingMode, Zero};
 use onlyalpha_domain::execution_history::{ReceiptIndex, TradeRelationMatch};
 use onlyalpha_domain::{identifiers::OnlyInstrumentId, numeric::OnlyDecimal};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, OnceLock},
+};
 
 /// The value of a nonzero cash position under a validated Position valuation.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,16 +23,26 @@ pub struct CashPositionValue {
 /// let forged = ValuationEffect { input: serde_json::json!({}), result: serde_json::json!({"market_value":"999.00"}) };
 /// ```
 pub struct ValuationEffect {
-    input: Value,
+    input: OnceLock<Value>,
     result: Value,
-    prefix: Option<crate::PositionPrefix>,
+    source: ValuationSource,
+}
+
+// 本次估值仍逐项核验意图，只有导出原件时才展开不可变持仓与成交记录。
+enum ValuationSource {
+    Checkpoint {
+        position: Arc<Value>,
+        trades: Arc<Value>,
+    },
+    Prefix(Box<crate::PositionPrefix>),
 }
 impl ValuationEffect {
     pub fn record(&self) -> Value {
         let mut result = self.result.clone();
-        if let Some(prefix) = &self.prefix {
-            result["trades"] = prefix.trade_records();
-        }
+        result["trades"] = match &self.source {
+            ValuationSource::Checkpoint { trades, .. } => trades.as_ref().clone(),
+            ValuationSource::Prefix(prefix) => prefix.trade_records(),
+        };
         result
     }
     /// 核对完整的成交关系。只有两边都未变的已核对页可复用，其余按键和值精确比较。
@@ -38,21 +51,39 @@ impl ValuationEffect {
         trades: &ReceiptIndex<String, Value>,
         checked: &mut TradeRelationMatch,
     ) -> Option<&Value> {
-        self.prefix
-            .as_ref()?
+        self.position_prefix()?
             .matches_trades(trades, checked)
             .then_some(&self.result)
     }
+    fn build_input(&self) -> Value {
+        let intent = &self.result["intent"];
+        let mut input = json!({"schema_version":1});
+        match &self.source {
+            ValuationSource::Checkpoint { position, .. } => {
+                input["position"] = position.as_ref().clone()
+            }
+            ValuationSource::Prefix(prefix) => {
+                input["position_ref"] = prefix.reference(&intent["position_evidence"])
+            }
+        }
+        input["intent"] = intent.clone();
+        input
+    }
     pub fn replay_input(&self) -> Value {
-        self.input.clone()
+        self.input
+            .get()
+            .map_or_else(|| self.build_input(), Clone::clone)
     }
     /// 借用与 `replay_input` 完全相同的原件，供调用方逐项核对估值来源。
     pub fn replay_input_ref(&self) -> &Value {
-        &self.input
+        self.input.get_or_init(|| self.build_input())
     }
     /// checkpoint6 的精确原件。原估值格式不携带此字段。
     pub fn position_prefix(&self) -> Option<&crate::PositionPrefix> {
-        self.prefix.as_ref()
+        match &self.source {
+            ValuationSource::Prefix(prefix) => Some(prefix),
+            ValuationSource::Checkpoint { .. } => None,
+        }
     }
     pub fn rederive(proof: &Value) -> Result<Self, Error> {
         ValuationReplay::default().rederive(proof)
@@ -87,33 +118,29 @@ impl Manager {
             crate::finite::check_item(intent)?;
         }
         let (mut market, cost) = self.mark_position_values(intent, None)?;
-        let input = if let Some(prefix) = &self.finite {
-            json!({"schema_version":1,"position_ref":prefix.reference(&intent["position_evidence"]),"intent":intent})
+        let source = if let Some(prefix) = &self.finite {
+            ValuationSource::Prefix(Box::new(prefix.clone()))
         } else {
-            let checkpoint = self.checkpoint_record()?.0;
-            json!({"schema_version":1,"position":checkpoint.as_ref(),"intent":intent})
+            let checkpoint = self.cached_checkpoint()?;
+            let trades = &checkpoint.valuation_trades;
+            if trades.get().is_none() {
+                let _ = trades.set(Arc::new(self.trade_lineage()?.0));
+            }
+            ValuationSource::Checkpoint {
+                position: Arc::clone(&checkpoint.record),
+                trades: Arc::clone(trades.get().expect("validated position trades")),
+            }
         };
         let unrealized = &market - &cost;
         if self.config["schema_version"] == 2 {
             market = unrealized
                 .with_scale_round(i64::from(self.currency.precision()), RoundingMode::HalfEven);
         }
-        let mut result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
-        if self.finite.is_none() {
-            let trades = &self.cached_checkpoint()?.valuation_trades;
-            result["trades"] = match trades.get() {
-                Some(checked) => checked.clone(),
-                None => {
-                    let checked = self.trade_lineage()?.0;
-                    let _ = trades.set(checked.clone());
-                    checked
-                }
-            };
-        }
+        let result = json!({"schema_version":1,"scope":self.config,"configuration":hash(&self.config),"intent":intent,"market_value":rounded(&market,self.currency.precision()),"unrealized_pnl":unrealized.normalized().to_plain_string()});
         Ok(ValuationEffect {
-            input,
+            input: OnceLock::new(),
             result,
-            prefix: self.finite.clone(),
+            source,
         })
     }
 
