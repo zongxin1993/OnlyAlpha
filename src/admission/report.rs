@@ -231,6 +231,9 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "DRAWDOWN_PROBE"
                         | "DRAWDOWN_REPAUSED"
                         | "DRAWDOWN_RESUMED"
+                        | "DRAWDOWN_REDUCE"
+                        | "DRAWDOWN_EXIT"
+                        | "DRAWDOWN_BELOW_MINIMUM"
                         | "COOLDOWN"
                         | "MAX_HOLDING"
                         | "SIGNAL_EXIT"
@@ -792,6 +795,9 @@ mod tests {
             "DRAWDOWN_PROBE",
             "DRAWDOWN_REPAUSED",
             "DRAWDOWN_RESUMED",
+            "DRAWDOWN_REDUCE",
+            "DRAWDOWN_EXIT",
+            "DRAWDOWN_BELOW_MINIMUM",
             "COOLDOWN",
             "SIGNAL_EXIT",
             "ENTRY_RISK",

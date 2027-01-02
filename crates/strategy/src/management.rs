@@ -17,7 +17,13 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 88] = [
+pub const PARAMETERS: [&str; 94] = [
+    "drawdown_reduce_bps",
+    "drawdown_reduce_close_bps",
+    "drawdown_exit_bps",
+    "drawdown_cooldown_bars",
+    "drawdown_reentry_size_bps",
+    "rearm_after_drawdown",
     "drawdown_pause_bps",
     "drawdown_pause_bars",
     "drawdown_resume_bps",
@@ -216,12 +222,14 @@ impl Management {
             None => Ok(None),
             Some(StrategyParameter::Integer(value))
                 if match name {
-                    "stop_cooldown_bars"
+                    "drawdown_cooldown_bars"
+                    | "stop_cooldown_bars"
                     | "take_profit_cooldown_bars"
                     | "protection_cooldown_bars"
                     | "time_cooldown_bars"
                     | "signal_cooldown_bars" => *value >= 0,
-                    "rearm_after_stop"
+                    "rearm_after_drawdown"
+                    | "rearm_after_stop"
                     | "rearm_after_take_profit"
                     | "rearm_after_protection"
                     | "rearm_after_time"
@@ -241,6 +249,9 @@ impl Management {
                     | "second_drawdown_restore_bps"
                     | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
+                    | "drawdown_reduce_bps"
+                    | "drawdown_exit_bps"
+                    | "drawdown_reentry_size_bps"
                     | "drawdown_pause_bps"
                     | "drawdown_trigger_bps"
                     | "second_drawdown_trigger_bps"
@@ -259,6 +270,7 @@ impl Management {
                     | "second_loss_size_bps"
                     | "drawdown_size_bps"
                     | "drawdown_probe_size_bps"
+                    | "drawdown_reduce_close_bps"
                     | "second_drawdown_size_bps"
                     | "partial_close_bps"
                     | "second_partial_close_bps" => (1..10000).contains(value),
@@ -469,6 +481,39 @@ impl Management {
                 first.map_or(0, |v| v.trigger_bps),
             )?;
             let confirm = read("drawdown_restore_confirm_bars")?;
+            let reduce = match (
+                read("drawdown_reduce_bps")?,
+                read("drawdown_reduce_close_bps")?,
+            ) {
+                (None, None) => None,
+                (Some(trigger_bps), Some(close_bps)) => Some(crate::entry::DrawdownReduction {
+                    trigger_bps,
+                    close_bps,
+                }),
+                _ => {
+                    return Err(StrategyError::InvalidDefinition(
+                        "incomplete drawdown reduction",
+                    ));
+                }
+            };
+            let exit_bps = read("drawdown_exit_bps")?;
+            if reduce
+                .zip(exit_bps)
+                .is_some_and(|(r, exit)| r.trigger_bps >= exit)
+                || (first.is_none() && (reduce.is_some() || exit_bps.is_some()))
+                || (exit_bps.is_none()
+                    && [
+                        "drawdown_cooldown_bars",
+                        "drawdown_reentry_size_bps",
+                        "rearm_after_drawdown",
+                    ]
+                    .iter()
+                    .any(|key| params.contains_key(*key)))
+            {
+                return Err(StrategyError::InvalidDefinition(
+                    "invalid drawdown position protection",
+                ));
+            }
             let pause = match (
                 read("drawdown_pause_bps")?,
                 read("drawdown_pause_bars")?,
@@ -514,6 +559,8 @@ impl Management {
                         second,
                         confirm_bars: confirm.unwrap_or(1),
                         pause,
+                        reduce,
+                        exit_bps,
                     })
                 }
                 None if second.is_none() && confirm.is_none() => None,
@@ -542,6 +589,11 @@ impl Management {
             loss_sizes: [first_size, second_size],
             staged_size_restore: restore == Some(1),
             reentry: Reentry {
+                drawdown: after(
+                    "drawdown_cooldown_bars",
+                    "rearm_after_drawdown",
+                    "drawdown_reentry_size_bps",
+                )?,
                 stop: after("stop_cooldown_bars", "rearm_after_stop", "stop_size_bps")?,
                 take_profit: after(
                     "take_profit_cooldown_bars",
@@ -673,6 +725,7 @@ impl Management {
                 | "rearm_after_protection"
                 | "rearm_after_time"
                 | "rearm_after_signal"
+                | "rearm_after_drawdown"
                 | "fresh_reentry_confirm"
         )
     }
@@ -1056,6 +1109,7 @@ pub struct OrderClock {
     risk_cost: Option<OnlyDecimal>,
     mode: ExitMode,
     partial: Option<PartialPosition>,
+    drawdown_position: crate::partial::DrawdownPosition,
     entries: crate::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     pending: Option<PendingOrder>,
@@ -1070,6 +1124,7 @@ impl OrderClock {
             risk_cost: None,
             mode,
             partial: None,
+            drawdown_position: Default::default(),
             entries: Default::default(),
             entry_atr: None,
             pending: None,
@@ -1157,7 +1212,9 @@ impl OrderClock {
         if rules.reentry.tracks_exit() && !self.reentry.prepared(minute_time()?) {
             return Err(StrategyError::InvalidInput("missing reentry observation"));
         }
-        let guarded = rules.drawdown.is_some_and(|plan| plan.pause.is_some());
+        let guarded = rules
+            .drawdown
+            .is_some_and(|plan| plan.pause.is_some() || plan.protects_position());
         let (entry_block, size_bps) = if rules.manages_entries() {
             let status = self.entries.advance(
                 rules,
@@ -1168,6 +1225,17 @@ impl OrderClock {
                 }),
                 ctx.open_orders.iter().any(|o| !o.reduces_exposure),
             )?;
+            if let Some(plan) = rules.drawdown.filter(|p| p.protects_position()) {
+                self.drawdown_position.observe(
+                    plan,
+                    status,
+                    long.map(|p| p.quantity()),
+                    opening.is_some(),
+                    ctx.limit_basis
+                        .and_then(|b| b.rules)
+                        .filter(|r| r.instrument_id() == ctx.instrument),
+                )?;
+            }
             (
                 status.block(),
                 status.size_control(rules, &self.reentry).effective_bps(),
@@ -1208,27 +1276,37 @@ impl OrderClock {
         };
         let watch_partial = ctx.should_observe_exit();
         let exit = if long.is_some() && (order.is_none() || watch_partial) {
-            rules.for_position(filled).exit_reason(
-                &self.holding,
-                cost.zip(close),
-                self.entry_atr.as_ref(),
-            )?
+            rules
+                .for_position(filled)
+                .exit_reason(&self.holding, cost.zip(close), self.entry_atr.as_ref())?
+                .or(self.drawdown_position.exit_ns.map(|_| "drawdown-exit"))
         } else {
             None
         };
         // 只把同标的、覆盖全部实仓的退出信号延续到撤单后。
         // 原生回调也能明确要求只卖一部分，不能将其放大为整仓退出。
-        let exiting = if self.mode == ExitMode::SpotTarget {
-            decision.quantity().is_some_and(OnlyDecimal::is_zero)
+        let (exiting, reducing) = if self.mode == ExitMode::SpotTarget {
+            (
+                decision.quantity().is_some_and(OnlyDecimal::is_zero),
+                decision
+                    .quantity()
+                    .is_some_and(|q| long.is_some_and(|p| q < p.quantity())),
+            )
         } else {
-            decision.order_intent().is_some_and(|intent| {
-                intent.instrument() == ctx.instrument
-                    && intent.side() == OnlyOrderSide::Sell
-                    && intent
-                        .execution_intent()
-                        .is_some_and(|e| e.reduces_exposure())
-                    && long.is_some_and(|p| intent.contract_quantity() == Some(p.quantity()))
-            })
+            let sell = decision
+                .order_intent()
+                .filter(|intent| {
+                    intent.instrument() == ctx.instrument
+                        && intent.side() == OnlyOrderSide::Sell
+                        && intent
+                            .execution_intent()
+                            .is_some_and(|e| e.reduces_exposure())
+                })
+                .and_then(|intent| intent.contract_quantity());
+            (
+                long.is_some_and(|p| sell == Some(p.quantity())),
+                sell.is_some_and(|q| long.is_some_and(|p| q <= p.quantity())),
+            )
         };
         let execution = decision
             .order_intent()
@@ -1331,6 +1409,8 @@ impl OrderClock {
             if !order.reduces_exposure
                 && (entry_block.is_some()
                     || reentry_block.is_some()
+                    || self.drawdown_position.needs_reduction()
+                    || self.drawdown_position.exit_ns.is_some()
                     || (guarded && order.side != OnlyOrderSide::Buy))
             {
                 pending.cancelling = true;
@@ -1392,6 +1472,26 @@ impl OrderClock {
             self.managed_exit = Some(reason);
             return Ok(close);
         }
+        let mut minimum = None;
+        if let Some(p) = long
+            && self.drawdown_position.needs_reduction()
+            && !exiting
+        {
+            let grid = ctx
+                .limit_basis
+                .and_then(|b| b.rules)
+                .filter(|r| r.instrument_id() == ctx.instrument)
+                .ok_or(BAD_PRICE)?;
+            let limit = ctx.limit_price(OnlyOrderSide::Sell)?;
+            if let Some(change) = self.drawdown_position.split(p.quantity(), &limit, grid)? {
+                return change.decision("drawdown-reduce", self.mode, ctx);
+            }
+            // 回撤卖量不足下限时仍保留原生减仓，或继续检查独立止盈。
+            if reducing {
+                return Ok(decision);
+            }
+            minimum = Some("drawdown-below-minimum");
+        }
         if let (Some(p), Some(state)) = (long, self.partial.as_mut())
             // 数量异常回升时不能按回升后的持仓重复卖出。
             && p.quantity() == &state.lowest
@@ -1417,7 +1517,7 @@ impl OrderClock {
                 return match partial.split(&state.initial, p.quantity(), &sell, grid)? {
                     Some(change) => {
                         let target = change.remaining.clone();
-                        let intent = change.decision(stage, self.mode, ctx)?;
+                        let intent = change.decision(stage.reason(), self.mode, ctx)?;
                         state.expected = Some(ExpectedReduction {
                             stage,
                             before: p.quantity().clone(),
@@ -1425,11 +1525,11 @@ impl OrderClock {
                         });
                         Ok(intent)
                     }
-                    None => InstrumentDecision::hold("partial-below-minimum"),
+                    None => InstrumentDecision::hold(minimum.unwrap_or("partial-below-minimum")),
                 };
             }
         }
-        if let Some(reason) = blocked {
+        if let Some(reason) = minimum.or(blocked) {
             if long.is_none() {
                 self.entry_atr = None;
             }

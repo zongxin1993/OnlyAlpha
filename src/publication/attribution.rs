@@ -134,10 +134,11 @@ impl Round {
             self.trailing_ns = row["timestamp_ns"].clone();
         }
         // 按原减仓单的撤单时刻取线。超时和保护可同柱发生，确认时峰值可能已上移。
-        if row["reason"]
-            .as_str()
-            .and_then(PartialStage::from_reason)
-            .is_some()
+        if row["reason"] == "drawdown-reduce"
+            || row["reason"]
+                .as_str()
+                .and_then(PartialStage::from_reason)
+                .is_some()
         {
             self.partial_cancel_ns = row["lifecycle"]["cancel_requested_ns"].clone();
         }
@@ -274,13 +275,22 @@ impl Round {
             }
             "SELL" => {
                 ensure(!self.entry.is_null() && self.exit.is_null())?;
-                if let Some(stage) = stage {
-                    let last = self.partial_exits.last().and_then(|leg| {
+                if stage.is_some() || row["reason"] == "drawdown-reduce" {
+                    let last = self.partial_exits.iter().rev().find_map(|leg| {
                         leg["signal"]["reason"]
                             .as_str()
                             .and_then(PartialStage::from_reason)
                     });
-                    ensure(Some(stage) > last)?;
+                    if stage.is_some() {
+                        ensure(stage > last)?;
+                    } else {
+                        ensure(
+                            !self
+                                .partial_exits
+                                .iter()
+                                .any(|leg| leg["signal"]["reason"] == "drawdown-reduce"),
+                        )?;
+                    }
                     let sold = decimal(&fill["quantity"])?;
                     ensure(sold > 0 && sold < self.remaining()?)?;
                     self.partial_exits.push(leg);
@@ -402,7 +412,9 @@ impl RiskSummary {
                     self.entry = Some((at, row["management"]["planned_risk"].clone()));
                 }
                 "SELL" => {
-                    if PartialStage::from_reason(text(&row["reason"])?).is_some() {
+                    if row["reason"] == "drawdown-reduce"
+                        || PartialStage::from_reason(text(&row["reason"])?).is_some()
+                    {
                         ensure(
                             self.entry.is_some()
                                 && position.get("closed").is_none()

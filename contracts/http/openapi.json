@@ -699,6 +699,12 @@
               "null"
             ]
           },
+          "drawdown_position_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drawdown_probe_ns": {
             "type": [
               "string",
@@ -822,6 +828,7 @@
           "cycle",
           "drawdown_control_ns",
           "drawdown_pause_ns",
+          "drawdown_position_ns",
           "drawdown_probe_ns",
           "entry_control_ns",
           "fee_ns",
@@ -2783,6 +2790,16 @@
               }
             ]
           },
+          "position": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DrawdownPosition"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "reduced": {
             "type": "boolean"
           },
@@ -2834,6 +2851,7 @@
           "high_water_mark",
           "new_high",
           "pause",
+          "position",
           "reduced",
           "reduced_ns",
           "required_bars",
@@ -2918,6 +2936,63 @@
           "remaining_bars",
           "repaused_ns",
           "resumed_ns"
+        ],
+        "type": "object"
+      },
+      "DrawdownPosition": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "exit_trigger_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filled_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filled_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reached_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reduce_trigger_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "target_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "basis_quantity",
+          "exit_trigger_ns",
+          "filled_ns",
+          "filled_quantity",
+          "reached_ns",
+          "reduce_trigger_ns",
+          "target_quantity"
         ],
         "type": "object"
       },
@@ -6534,6 +6609,9 @@
           "DRAWDOWN_PROBE",
           "DRAWDOWN_REPAUSED",
           "DRAWDOWN_RESUMED",
+          "DRAWDOWN_REDUCE",
+          "DRAWDOWN_EXIT",
+          "DRAWDOWN_BELOW_MINIMUM",
           "COOLDOWN",
           "MAX_HOLDING",
           "SIGNAL_EXIT",

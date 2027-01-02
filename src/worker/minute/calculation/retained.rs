@@ -229,7 +229,10 @@ impl<'a> CallbackBook<'a> {
                         )?;
                         let stage = self.pending_stage.take();
                         if sold == before {
-                            require(stage.is_none(), "MINUTE_POSITION_QUANTITY")?;
+                            require(
+                                stage.is_none() && self.pending_reason != Some("drawdown-reduce"),
+                                "MINUTE_POSITION_QUANTITY",
+                            )?;
                             self.closing_fill = Some(onlyalpha_strategy::reentry::ClosingFill {
                                 reason: self
                                     .pending_reason
@@ -241,8 +244,12 @@ impl<'a> CallbackBook<'a> {
                             self.filled_stage = None;
                             None
                         } else {
-                            require(stage > self.filled_stage, "MINUTE_PARTIAL_STAGE")?;
-                            self.filled_stage = stage;
+                            if self.pending_reason.take() == Some("drawdown-reduce") {
+                                require(stage.is_none(), "MINUTE_PARTIAL_STAGE")?;
+                            } else {
+                                require(stage > self.filled_stage, "MINUTE_PARTIAL_STAGE")?;
+                                self.filled_stage = stage;
+                            }
                             self.remaining = Some(checked(
                                 onlyalpha_domain::numeric::only_subtract(&before, &sold),
                             )?);
@@ -341,6 +348,45 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
         matched.observe(&input, spot).unwrap();
         assert_eq!(matched.filled_stage, Some(PartialStage::Second));
         assert_eq!(matched.remaining, Some("0.9".parse().unwrap()));
+        let mut protected = CallbackBook {
+            pending_stage: None,
+            pending_reason: Some("drawdown-reduce"),
+            filled_stage: Some(PartialStage::First),
+            ..book()
+        };
+        protected.observe(&input, spot).unwrap();
+        assert_eq!(protected.filled_stage, Some(PartialStage::First));
+        assert_eq!(protected.remaining, matched.remaining);
+        // 同轮第二张受理单只能卖余仓。由两次整单回报确认减仓与最终归零。
+        let exit = json!({"order":"exit","request":{"side":"SELL","quantity":{"value":"0.9"}}});
+        let sale = json!({"payload":{"fill":{"quantity":{"value":"0.9"},"price":{"value":"98"}}}});
+        let mut closing = json!({"op":"FILL","payload":{"order":"exit"}});
+        if spot {
+            closing["broker_record"] = sale;
+        } else {
+            closing["payload"]["broker"] = json!({"record":sale});
+        }
+        assert!(protected.long.is_some() && protected.closing_fill.is_none());
+        protected.pending = Some(&exit);
+        protected.pending_reason = Some("drawdown-exit");
+        protected.observe(&closing, spot).unwrap();
+        assert!(
+            protected.long.is_none()
+                && protected.remaining.is_none()
+                && protected.filled_stage.is_none()
+        );
+        let closed = protected.closing_fill.unwrap();
+        assert_eq!(closed.reason, "drawdown-exit");
+        assert_eq!(closed.price, "98".parse().unwrap());
+        let mut wrong = CallbackBook {
+            pending_stage: None,
+            pending_reason: Some("drawdown-exit"),
+            ..book()
+        };
+        assert_eq!(
+            wrong.observe(&input, spot).unwrap_err(),
+            "MINUTE_PARTIAL_STAGE"
+        );
     }
 }
 
@@ -581,6 +627,8 @@ fn check_observations(
     let mut previous = None;
     let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
     let mut entries = onlyalpha_strategy::entry::EntryClock::default();
+    let protection = management.drawdown.filter(|p| p.protects_position());
+    let mut guard = onlyalpha_strategy::partial::DrawdownPosition::default();
     let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
         Some(checked(
             onlyalpha_strategy::conditions::Conditions::from_record(&run.model["conditions"]),
@@ -670,6 +718,19 @@ fn check_observations(
                 book.long.is_some(),
                 book.pending.is_some_and(|p| p["request"]["side"] == "BUY"),
             ))?;
+            if let Some(plan) = protection {
+                let held = book
+                    .long
+                    .map(|f| decimal(&f["quantity"], "value"))
+                    .transpose()?;
+                checked(guard.observe(
+                    plan,
+                    status,
+                    book.remaining.as_ref().or(held.as_ref()),
+                    book.pending.is_some_and(|p| p["request"]["side"] == "BUY"),
+                    relative_rules.as_ref(),
+                ))?;
+            }
             (
                 status.block(),
                 status.size_control(management, &reentry).effective_bps(),
@@ -818,7 +879,7 @@ fn check_observations(
             let original = decimal(&fill["quantity"], "value")?;
             let held_quantity = book.remaining.as_ref().unwrap_or(&original);
             if let Some(pending) = book.pending {
-                pending_partial = management.partial.is_some()
+                pending_partial = (management.partial.is_some() || protection.is_some())
                     && pending["request"]["side"] == "SELL"
                     && decimal(&pending["request"]["quantity"], "value")? < *held_quantity;
             }
@@ -826,7 +887,8 @@ fn check_observations(
                 &holding,
                 Some((&cost, visible)),
                 entry_atr.as_ref(),
-            ))?;
+            ))?
+            .or(guard.exit_ns.map(|_| "drawdown-exit"));
             if pending_partial {
                 deferred_exit = deferred_exit.or(exit).or(reverse.then_some("signal-exit"));
                 reason = "partial-pending";
@@ -840,32 +902,49 @@ fn check_observations(
                 target = spot.then(|| "0".to_string());
             } else if book.pending.is_none()
                 && !close
-                && let Some((stage, partial)) = checked(management.partial_target(
-                    &cost,
-                    visible,
-                    entry_atr.as_ref(),
-                    book.filled_stage,
-                ))?
+                && (guard.needs_reduction() || management.partial.is_some())
             {
                 let rules = relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?;
-                let split = checked(partial.split(
-                    &original,
-                    held_quantity,
-                    &expected_limit(run, row, false)?,
-                    rules,
-                ))?;
-                target = None;
-                if let Some(split) = split {
-                    if spot {
-                        target = Some(
-                            canonical_decimal(&split.remaining).ok_or("MINUTE_TARGET_QUANTITY")?,
-                        );
-                    }
+                let mut reduction = None;
+                let mut minimum = None;
+                if guard.needs_reduction() {
+                    reduction = checked(guard.split(
+                        held_quantity,
+                        &expected_limit(run, row, false)?,
+                        rules,
+                    ))?
+                    .map(|s| (s, "drawdown-reduce"));
+                    minimum = Some("drawdown-below-minimum");
+                }
+                if reduction.is_none()
+                    && let Some((stage, partial)) = checked(management.partial_target(
+                        &cost,
+                        visible,
+                        entry_atr.as_ref(),
+                        book.filled_stage,
+                    ))?
+                {
+                    reduction = checked(partial.split(
+                        &original,
+                        held_quantity,
+                        &expected_limit(run, row, false)?,
+                        rules,
+                    ))?
+                    .map(|s| (s, stage.reason()));
+                    minimum.get_or_insert("partial-below-minimum");
+                }
+                if let Some((split, why)) = reduction {
+                    target = if spot {
+                        Some(canonical_decimal(&split.remaining).ok_or("MINUTE_TARGET_QUANTITY")?)
+                    } else {
+                        None
+                    };
                     close = true;
-                    reason = stage.reason();
+                    reason = why;
                     partial_quantity = Some(split.sell);
-                } else {
-                    reason = "partial-below-minimum";
+                } else if let Some(why) = minimum {
+                    target = None;
+                    reason = why;
                 }
             }
         } else {
@@ -897,7 +976,9 @@ fn check_observations(
                 Some("pending-timeout")
             } else if pending_partial && deferred_exit.is_some() {
                 Some("partial-exit-cancel")
-            } else if entry_block.is_some() && pending["request"]["side"] == "BUY" {
+            } else if (entry_block.is_some() || guard.needs_reduction() || guard.exit_ns.is_some())
+                && pending["request"]["side"] == "BUY"
+            {
                 Some("risk-entry-cancel")
             } else if management.cancel_on_reverse && reverse && pending["request"]["side"] == "BUY"
             {

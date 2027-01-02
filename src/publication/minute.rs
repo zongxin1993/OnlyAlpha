@@ -175,7 +175,9 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params.get("drawdown_trigger_bps").is_some() {
+    if params.get("drawdown_reduce_bps").is_some() || params.get("drawdown_exit_bps").is_some() {
+        check_drawdown_position(&rows, &members, &verified_stats(), params, perpetual);
+    } else if params.get("drawdown_trigger_bps").is_some() {
         check_drawdown_control(
             &rows,
             &members,
@@ -978,6 +980,136 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_drawdown_position(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    let reduce = params.get("drawdown_reduce_bps").is_some();
+    let exit = params.get("drawdown_exit_bps").is_some();
+    let recovery = params.get("drawdown_pause_bps").is_some();
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let q = |v: &str| v.parse::<BigDecimal>().unwrap();
+    let step = q(if perpetual { "0.001" } else { "0.00001" });
+    let mut peak = q("0");
+    let mut first = [None; 2];
+    let mut reduced = false;
+    let mut legs = 0;
+    // 四个模板均按可见总权益手工核算，整单成交在下一收盘才可见。
+    for (i, r) in rows.iter().enumerate() {
+        let m = &r["management"];
+        let d = &m["drawdown_control"];
+        let g = &d["position"];
+        let nav = n(&m["equity"]);
+        peak = peak.max(nav.clone());
+        assert_eq!(n(&d["high_water_mark"]), peak);
+        let drop = (&peak - nav) * q("10000");
+        let held = n(&m["position_quantity"]);
+        if held == 0 {
+            assert!(g.is_null());
+            reduced = false;
+            continue;
+        }
+        let due = exit && drop >= &peak * q(if reduce { "5" } else { "3" });
+        if due {
+            assert_eq!(g["exit_trigger_ns"], r["timestamp_ns"], "exit {i}");
+            assert_eq!(r["reason"], "drawdown-exit");
+            assert_eq!(n(&r["order_quantity"]), held);
+            first[1].get_or_insert(i);
+        } else if reduce && !reduced && drop >= &peak * q("2") {
+            assert_eq!(r["reason"], "drawdown-reduce", "reduce {i}");
+            let sale = n(&r["order_quantity"]);
+            assert!(sale > 0 && &sale * q("2") <= held && (&sale + &step) * q("2") > held);
+            assert_eq!(g["reduce_trigger_ns"], r["timestamp_ns"]);
+            assert_eq!(n(&g["basis_quantity"]), held);
+            assert_eq!(n(&g["target_quantity"]), &held - &sale);
+            assert!(g["filled_quantity"].is_null());
+            let next = &rows[i + 1];
+            let p = &next["management"]["drawdown_control"]["position"];
+            assert_eq!(p["filled_ns"], next["timestamp_ns"]);
+            assert_eq!(p["reached_ns"], next["timestamp_ns"]);
+            assert_eq!(n(&p["filled_quantity"]), sale);
+            assert_eq!(n(&next["management"]["position_quantity"]), held - sale);
+            first[0].get_or_insert(i);
+            reduced = true;
+        } else {
+            assert_ne!(r["reason"], "drawdown-reduce");
+            assert_ne!(r["reason"], "drawdown-exit");
+        }
+        if r["action"] == "SELL" && r["order_status"] == "FILLED" {
+            assert_eq!(r["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+            if rows[i + 1]["management"]["position_quantity"] != "0" {
+                legs += 1;
+            }
+        }
+    }
+    assert_eq!(first.map(|i| i.is_some()), [reduce, exit]);
+    for (filter, i) in ["DRAWDOWN_REDUCE", "DRAWDOWN_EXIT"].into_iter().zip(first) {
+        if let Some(i) = i {
+            let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+            assert_eq!(page["items"][0], rows[i]);
+        }
+    }
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    assert_eq!(trace.risk["partial_exit_count"], legs.to_string());
+    assert!(trace.compare(&trace).unwrap()["drawdown_position_ns"].is_null());
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    // 首次回撤减仓与首次回撤清仓可能来自不同轮次，分别按受理单的周期核对成交。
+    let attribution = |i: usize| {
+        &array(&details["items"])
+            .unwrap()
+            .iter()
+            .find(|item| item["cycle"] == rows[i]["lifecycle"]["cycle"])
+            .unwrap()["attribution"]
+    };
+    if let Some(i) = first[0] {
+        let sales = array(&attribution(i)["partial_exits"]).unwrap();
+        if !exit && !perpetual {
+            assert_eq!(sales[0]["signal"]["reason"], "partial-take-profit");
+            assert_eq!(n(&rows[i]["management"]["position_quantity"]), q("0.008"));
+        } else if !exit {
+            // 永续首笔开仓费用已计入权益，2 基点回撤先于止盈。减仓不应授权止盈档。
+            assert_eq!(sales[0]["signal"]["reason"], "drawdown-reduce");
+            assert_eq!(n(&rows[i]["management"]["position_quantity"]), q("0.01"));
+            assert!(rows[i + 1]["management"]["partial_exit"]["stages"][0]["filled_ns"].is_null());
+        }
+        let leg = sales
+            .iter()
+            .find(|leg| leg["trade"]["order_id"] == rows[i]["order_id"])
+            .unwrap();
+        assert_eq!(leg["signal"]["reason"], "drawdown-reduce");
+        assert_eq!(leg["trade"], rows[i]["trades"][0]);
+    }
+    if let Some(i) = first[1] {
+        assert_eq!(attribution(i)["exit"]["trade"], rows[i]["trades"][0]);
+        if recovery {
+            let flat = &rows[i + 1]["management"];
+            assert_eq!(flat["reentry"]["exit_reason"], "drawdown-exit");
+            assert_eq!(flat["reentry"]["cooldown_bars"], "3");
+            assert_eq!(flat["drawdown_control"]["pause"]["phase"], "PAUSED");
+            let next = rows[i + 1..]
+                .iter()
+                .position(|r| r["action"] == "BUY")
+                .unwrap()
+                + i
+                + 1;
+            assert!(next >= i + 4);
+            assert_eq!(
+                rows[next]["management"]["size_control"]["effective_bps"],
+                5000
+            );
+            assert_eq!(n(&rows[next]["order_quantity"]), q("0.005"));
+            assert_eq!(
+                rows[next + 1]["management"]["drawdown_control"]["pause"]["probe_count"],
+                "1"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

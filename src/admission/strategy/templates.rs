@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 46] = [
+const CATALOG: [(&str, &str); 50] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -49,6 +49,10 @@ const CATALOG: [(&str, &str); 46] = [
     ("drawdown_probe", "暂停后按受限金额试探开仓"),
     ("drawdown_probe_retry", "风险预算试探亏损后延长暂停"),
     ("drawdown_recovery", "权益回撤暂停后分步恢复"),
+    ("drawdown_reduce", "权益回撤减仓与分批止盈"),
+    ("drawdown_exit", "权益深度回撤清仓"),
+    ("drawdown_reduce_exit", "权益回撤先减仓再清仓"),
+    ("drawdown_exit_recovery", "回撤清仓后暂停与试探恢复"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -105,7 +109,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_pause"
         | "drawdown_probe"
         | "drawdown_probe_retry"
-        | "drawdown_recovery" => "partial_profit",
+        | "drawdown_recovery"
+        | "drawdown_reduce"
+        | "drawdown_exit"
+        | "drawdown_reduce_exit"
+        | "drawdown_exit_recovery" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -237,6 +245,10 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
                 pause(3, 4, 2, 5000, 3, 8);
                 "drawdown_restore"
             }
+            "drawdown_exit_recovery" => {
+                pause(3, 4, 2, 5000, 3, 8);
+                variant
+            }
             other => other,
         };
         params["buy_offset_bps"] = integer(0);
@@ -271,6 +283,34 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             }
         }
         match variant {
+            "drawdown_reduce"
+            | "drawdown_exit"
+            | "drawdown_reduce_exit"
+            | "drawdown_exit_recovery" => {
+                params[key] = json!({"decimal":"0.01"});
+                params["buy_offset_bps"] = integer(1);
+                params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                params["drawdown_size_bps"] = integer(8000);
+                if matches!(variant, "drawdown_reduce" | "drawdown_reduce_exit") {
+                    params["drawdown_reduce_bps"] = integer(2);
+                    params["drawdown_reduce_close_bps"] = integer(5000);
+                }
+                if variant == "drawdown_reduce" {
+                    params["partial_take_profit_bps"] = integer(8);
+                    params["partial_close_bps"] = integer(2000);
+                } else {
+                    params["drawdown_exit_bps"] = integer(if variant == "drawdown_reduce_exit" {
+                        5
+                    } else {
+                        3
+                    });
+                    if variant == "drawdown_exit_recovery" {
+                        params["drawdown_cooldown_bars"] = integer(3);
+                        params["rearm_after_drawdown"] = integer(1);
+                        params["drawdown_reentry_size_bps"] = integer(6000);
+                    }
+                }
+            }
             "drawdown_size" | "drawdown_ladder" | "drawdown_restore" => {
                 params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
                 params["conditions"]["exit"]["items"][0]["op"] = json!("GT");

@@ -218,6 +218,9 @@ impl Totals {
             "DRAWDOWN_PROBE" => now("probe_opened_ns"),
             "DRAWDOWN_REPAUSED" => now("repaused_ns"),
             "DRAWDOWN_RESUMED" => now("resumed_ns"),
+            "DRAWDOWN_REDUCE" => row["reason"] == "drawdown-reduce",
+            "DRAWDOWN_EXIT" => row["reason"] == "drawdown-exit",
+            "DRAWDOWN_BELOW_MINIMUM" => row["reason"] == "drawdown-below-minimum",
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
             "REENTRY_RELEASED" => {
                 !row["timestamp_ns"].is_null()
@@ -247,6 +250,8 @@ impl Totals {
                         row["reason"].as_str(),
                         Some(
                             "take-profit"
+                                | "drawdown-reduce"
+                                | "drawdown-exit"
                                 | "partial-take-profit"
                                 | "partial-take-profit-2"
                                 | "stop-loss"
@@ -500,6 +505,14 @@ pub(super) fn price_r(
         .to_plain_string())
 }
 
+// 整单回测按原受理单跟踪。无对应成交的终态不能解释仓位减少。
+struct PendingDrawdown {
+    request_id: String,
+    before: OnlyDecimal,
+    sell: OnlyDecimal,
+    applied: Option<i64>,
+}
+
 // 只读已经逐笔复核的持仓快照。峰值始于开仓成交可见的第一根收盘。
 #[derive(Default)]
 struct HoldingTrace {
@@ -511,6 +524,9 @@ struct HoldingTrace {
     first_at: Option<i64>,
     second_at: Option<i64>,
     pending_reduction: Option<(PartialStage, OnlyDecimal)>,
+    guard: onlyalpha_strategy::partial::DrawdownPosition,
+    pending_drawdown: Option<PendingDrawdown>,
+    drawdown_fill: Option<(i64, OnlyDecimal)>,
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     holding: HoldingClock,
@@ -554,6 +570,96 @@ fn time_report(clock: &HoldingClock, plan: TimeExits, maximum: Option<i64>) -> V
 }
 
 impl HoldingTrace {
+    // 受理单已经与本次决策核对。跨页时也按原单取成交，仅在入账收盘公开。
+    fn bind_sale(
+        &mut self,
+        at: i64,
+        signal: &Value,
+        order: &Value,
+        trades: &BTreeMap<String, Value>,
+    ) -> Result<()> {
+        let before = decimal(&signal["management"]["position_quantity"])?;
+        let sell = decimal(&signal["order_quantity"])?;
+        let reason = text(&signal["reason"])?;
+        let reduce = reason == "drawdown-reduce";
+        if !reduce && sell != before {
+            return Ok(());
+        }
+        let id = text(&order["order_id"]["value"])?;
+        let mut applied = None;
+        if order["status"] == "FILLED" {
+            let fill = trades.get(id).ok_or(Error::MissingEvidence)?;
+            let ns = text(&fill["applied_ns"])?
+                .parse::<i64>()
+                .map_err(|_| Error::Integrity)?;
+            ensure(
+                ns > at
+                    && fill["order_id"] == id
+                    && text(&fill["trade_id"])? == text(&order["last_trade_id"]["value"])?
+                    && fill["side"] == "SELL"
+                    && decimal(&fill["quantity"])? == sell,
+            )?;
+            applied = Some(ns);
+            if !reduce {
+                ensure(self.closing.is_none())?;
+                self.closing = Some((
+                    ns,
+                    onlyalpha_strategy::reentry::ClosingFill {
+                        reason: reason.to_owned(),
+                        price: decimal(&fill["price"])?,
+                    },
+                ));
+            }
+        } else {
+            ensure(!trades.contains_key(id))?;
+        }
+        if reduce {
+            ensure(
+                self.pending_drawdown.is_none()
+                    && self.drawdown_fill.is_none()
+                    && sell < before
+                    && !sell.is_negative()
+                    && !sell.is_zero(),
+            )?;
+            self.pending_drawdown = Some(PendingDrawdown {
+                request_id: text(&order["request_id"]["value"])?.to_owned(),
+                before,
+                sell,
+                applied,
+            });
+        }
+        Ok(())
+    }
+
+    fn observe_reduction(&mut self, at: i64, quantity: &str, orders: &[Value]) -> Result<()> {
+        let Some(pending) = &self.pending_drawdown else {
+            return Ok(());
+        };
+        let held = decimal(&json!(quantity))?;
+        if let [order] = orders {
+            ensure(
+                order["request_id"] == pending.request_id
+                    && held == pending.before
+                    && pending.applied.is_none_or(|ns| ns > at),
+            )?;
+            return Ok(());
+        }
+        ensure(orders.is_empty())?;
+        if let Some(ns) = pending.applied {
+            ensure(
+                ns == at
+                    && onlyalpha_domain::numeric::only_subtract(&pending.before, &pending.sell)
+                        .map_err(|_| Error::Integrity)?
+                        == held,
+            )?;
+            self.drawdown_fill = Some((at, pending.sell.clone()));
+        } else {
+            ensure(held == pending.before)?;
+        }
+        self.pending_drawdown = None;
+        Ok(())
+    }
+
     fn observe(
         &mut self,
         row: &Value,
@@ -571,6 +677,8 @@ impl HoldingTrace {
                 self.first_at = None;
                 self.second_at = None;
                 self.pending_reduction = None;
+                ensure(self.pending_drawdown.is_none())?;
+                self.drawdown_fill = None;
                 if self.holding.held.is_some() {
                     self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
@@ -642,6 +750,9 @@ impl HoldingTrace {
             .map_err(|_| Error::Integrity)?
             .flatten();
 
+        if self.pending_drawdown.is_some() {
+            self.observe_reduction(at, quantity, array(&row["open_orders"])?)?;
+        }
         let partial_exit = if let (Some(plan), Some(cost)) = (rules.partial, cost.as_ref()) {
             let held = decimal(&positions[0]["quantity"])?;
             let initial = self.initial_quantity.get_or_insert_with(|| held.clone());
@@ -664,7 +775,7 @@ impl HoldingTrace {
                 }
                 self.pending_reduction = None;
             }
-            ensure(sold.is_zero() == self.first_at.is_none())?;
+            ensure(sold.is_zero() == (self.first_at.is_none() && self.drawdown_fill.is_none()))?;
             if array(&row["open_orders"])?.is_empty() {
                 self.pending_reduction = None;
             }
@@ -749,7 +860,10 @@ impl HoldingTrace {
         let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
-            let pending_buy = if rules.drawdown.is_some_and(|plan| plan.pause.is_some()) {
+            let pending_buy = if rules
+                .drawdown
+                .is_some_and(|plan| plan.pause.is_some() || plan.protects_position())
+            {
                 match array(&row["open_orders"])? {
                     [] => false,
                     [order] if order["side"] == "BUY" => true,
@@ -794,7 +908,30 @@ impl HoldingTrace {
                             "resumed_ns":p.resumed_ns.map(|v|v.to_string())
                         })
                     });
+                    let mut position = Value::Null;
+                    if plan.protects_position() {
+                        let held = positions
+                            .first()
+                            .map(|p| decimal(&p["quantity"]))
+                            .transpose()?;
+                        self.guard
+                            .observe(plan, state, held.as_ref(), pending_buy, grid)
+                            .map_err(|_| Error::Integrity)?;
+                        let g = &self.guard;
+                        if g.reduce_ns.is_some() || g.exit_ns.is_some() {
+                            position = json!({
+                                "reduce_trigger_ns":g.reduce_ns.map(|n| n.to_string()),
+                                "exit_trigger_ns":g.exit_ns.map(|n| n.to_string()),
+                                "basis_quantity":g.before.as_ref().map(show),
+                                "target_quantity":g.target.as_ref().map(show),
+                                "reached_ns":g.reached_ns.map(|n| n.to_string()),
+                                "filled_ns":self.drawdown_fill.as_ref().map(|(n,_)| n.to_string()),
+                                "filled_quantity":self.drawdown_fill.as_ref().map(|(_,q)| show(q))
+                            });
+                        }
+                    }
                     drawdown_control = json!({
+                        "position":position,
                         "pause":pause,
                         "high_water_mark":show(&d.high),"high_ns":d.high_ns.to_string(),
                         "new_high":d.new_high,"underwater_bars":d.underwater_bars.to_string(),
@@ -1173,6 +1310,7 @@ fn minute(
                     }
                     Some("risk-entry-cancel") => json!("RISK_ENTRY_CANCEL"),
                     Some("partial-below-minimum") => json!("PARTIAL_BELOW_MINIMUM"),
+                    Some("drawdown-below-minimum") => json!("DRAWDOWN_BELOW_MINIMUM"),
                     Some("partial-pending") => json!("PENDING_ORDER"),
                     Some("partial-exit-cancel") => json!("PARTIAL_EXIT_CANCEL"),
                     Some("cooldown") => json!("COOLDOWN"),
@@ -1275,34 +1413,15 @@ fn minute(
             let id = &order["order_id"]["value"];
             if order["status"] == "FILLED" {
                 signal.fill(id, &order["last_trade_id"]["value"], &intent["quantity"])?;
-                if detail
-                    && (management.reentry.enabled() || management.controls_size())
-                    && intent["side"] == "SELL"
-                    && decimal(&intent["quantity"])?
-                        == decimal(&signal.row["management"]["position_quantity"])?
-                {
-                    let fill = trades.get(text(id)?).ok_or(Error::MissingEvidence)?;
-                    let applied = text(&fill["applied_ns"])?
-                        .parse::<i64>()
-                        .map_err(|_| Error::Integrity)?;
-                    ensure(
-                        applied > at
-                            && history.closing.is_none()
-                            && fill["trade_id"] == order["last_trade_id"]["value"]
-                            && fill["side"] == "SELL"
-                            && decimal(&fill["quantity"])? == decimal(&intent["quantity"])?,
-                    )?;
-                    history.closing = Some((
-                        applied,
-                        onlyalpha_strategy::reentry::ClosingFill {
-                            reason: text(&row["decision"]["reason"])?.to_owned(),
-                            price: decimal(&fill["price"])?,
-                        },
-                    ));
-                }
             } else {
                 ensure(order.get("last_trade_id") == Some(&Value::Null))?;
                 signal.row["order_id"] = json!(text(id)?);
+            }
+            if detail
+                && (management.reentry.enabled() || management.controls_size())
+                && intent["side"] == "SELL"
+            {
+                history.bind_sale(at, &signal.row, order, trades)?;
             }
             Ok(signal)
         })
@@ -1523,6 +1642,67 @@ mod tests {
             assert_eq!(size["adjusted_quantity"], "4999999999999999999999999999.5");
             assert_eq!(size["original_quantity"], size["adjusted_quantity"]);
             assert_eq!(size["reduced"], false);
+        }
+    }
+
+    #[test]
+    fn drawdown_reduction_requires_the_original_fill_at_the_visible_close() {
+        // 受控时钟与整单模型。仓位变化相同，成交原件或时间不符时仍须拒绝。
+        let signal = json!({"management":{"position_quantity":"10"},
+            "order_quantity":"4","reason":"drawdown-reduce"});
+        let order = json!({"order_id":{"value":"o"},"request_id":{"value":"r"},
+            "status":"FILLED","last_trade_id":{"value":"t"}});
+        let fill =
+            json!({"order_id":"o","trade_id":"t","side":"SELL","quantity":"4","applied_ns":"3"});
+        let trades = BTreeMap::from([("o".to_owned(), fill)]);
+        let bind = |o: &Value, t: &BTreeMap<String, Value>| {
+            let mut history = HoldingTrace::default();
+            history.bind_sale(1, &signal, o, t).map(|_| history)
+        };
+        let mut history = bind(&order, &trades).unwrap();
+        history
+            .observe_reduction(2, "10", &[json!({"request_id":"r"})])
+            .unwrap();
+        assert!(history.drawdown_fill.is_none());
+        history.observe_reduction(3, "6", &[]).unwrap();
+        assert_eq!(history.drawdown_fill, Some((3, "4".parse().unwrap())));
+        assert!(bind(&order, &BTreeMap::new()).is_err());
+        for (field, value) in [
+            ("order_id", "other"),
+            ("trade_id", "other"),
+            ("side", "BUY"),
+            ("quantity", "3"),
+            ("applied_ns", "1"),
+            ("applied_ns", "invalid"),
+        ] {
+            let mut bad = trades.clone();
+            bad.get_mut("o").unwrap()[field] = json!(value);
+            assert!(bind(&order, &bad).is_err(), "{field}");
+        }
+        for (at, held) in [(2, "6"), (4, "6"), (3, "5")] {
+            assert!(
+                bind(&order, &trades)
+                    .unwrap()
+                    .observe_reduction(at, held, &[])
+                    .is_err()
+            );
+        }
+        assert!(
+            bind(&order, &trades)
+                .unwrap()
+                .observe_reduction(2, "10", &[json!({"request_id":"other"})])
+                .is_err()
+        );
+        for status in ["CANCELLED", "EXPIRED", "FAILED"] {
+            let mut unfilled = order.clone();
+            unfilled["status"] = json!(status);
+            unfilled["last_trade_id"] = Value::Null;
+            assert!(bind(&unfilled, &trades).is_err());
+            let mut history = bind(&unfilled, &BTreeMap::new()).unwrap();
+            assert!(history.observe_reduction(3, "6", &[]).is_err());
+            let mut history = bind(&unfilled, &BTreeMap::new()).unwrap();
+            history.observe_reduction(3, "10", &[]).unwrap();
+            assert!(history.drawdown_fill.is_none() && history.pending_drawdown.is_none());
         }
     }
 

@@ -705,6 +705,9 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         | "drawdown_probe"
         | "drawdown_probe_retry"
         | "drawdown_recovery" => check_sized_rounds,
+        "drawdown_reduce" | "drawdown_exit" | "drawdown_reduce_exit" | "drawdown_exit_recovery" => {
+            check_equity_sales
+        }
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"
@@ -807,6 +810,51 @@ fn check_recovery(events: &[&Value], spot: bool) {
     assert!(rounds.iter().all(|e| e["op"] != "TERMINAL"));
     check_reentry(rounds);
     check_weighted_orders(pending, spot, &[], Some((4320, "BUY")));
+}
+
+fn check_equity_sales(events: &[&Value]) {
+    // 成交载荷只有量价。用成交对应的已受理委托取方向，未成交单不改变实仓。
+    let quantity = |record: &Value| {
+        record["quantity"]["value"]
+            .as_str()
+            .unwrap()
+            .parse::<bigdecimal::BigDecimal>()
+            .unwrap()
+    };
+    let mut admitted = std::collections::BTreeMap::new();
+    let mut held = bigdecimal::BigDecimal::from(0);
+    let mut fills = 0;
+    for e in events {
+        let payload = &e["payload"];
+        if e["op"] == "ADMIT" {
+            assert!(
+                admitted
+                    .insert(payload["order"].as_str().unwrap(), &payload["request"])
+                    .is_none()
+            );
+        } else if e["op"] == "FILL" {
+            let order = admitted.remove(payload["order"].as_str().unwrap()).unwrap();
+            let record = if e["broker_record"].is_object() {
+                &e["broker_record"]
+            } else {
+                &payload["broker"]["record"]
+            };
+            // 成交按标的精度记录，委托按规范十进制记录，数值必须精确相同。
+            let qty = quantity(&record["payload"]["fill"]);
+            assert_eq!(qty, quantity(order));
+            assert!(qty > 0);
+            if order["side"] == "BUY" {
+                assert_eq!(held, 0);
+                held = qty;
+            } else {
+                assert_eq!(order["side"], "SELL");
+                assert!(qty <= held);
+                held -= qty;
+            }
+            fills += 1;
+        }
+    }
+    assert!(fills >= 2);
 }
 
 fn check_sized_rounds(events: &[&Value]) {
