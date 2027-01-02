@@ -1405,7 +1405,24 @@ mod tests {
         ]);
     }
 
+    #[test]
+    fn daily_reduction_spot_mean_keeps_the_pending_buy_and_visible_quantity() {
+        check_pending_mean([
+            ("daily_loss_reduce_bps", 100),
+            ("daily_loss_reduce_close_bps", 3000),
+        ]);
+        check_pending_mean([
+            ("daily_drawdown_reduce_bps", 100),
+            ("daily_drawdown_reduce_close_bps", 3000),
+        ]);
+    }
+
     fn check_pending_mean(limits: [(&str, i64); 2]) {
+        let expected = if limits[0].0.ends_with("_reduce_bps") {
+            "买单在途"
+        } else {
+            "risk-no-increase"
+        };
         use crate::worker::minute::{calculation, pages};
         // 固定数量且不分档，第一笔买单跨段未成交。再次看多不能增加原委托。
         let (mut request, dataset) = mean_window(132, "58000", "59000");
@@ -1440,7 +1457,7 @@ mod tests {
         assert!(
             rows[20..]
                 .iter()
-                .any(|row| row["decision"]["reason"] == "risk-no-increase"
+                .any(|row| row["decision"]["reason"] == expected
                     && row["decision"]["target_quantity"].is_null())
         );
         assert_eq!(result["economic_result"]["execution"]["trade_count"], 0);

@@ -14,8 +14,10 @@ impl InstrumentStrategy for MovingAverageStrategy {
             return InstrumentDecision::hold("均线缺值");
         };
         if fast > slow {
-            if ctx.params.contains_key("partial_close_bps")
-                || onlyalpha_strategy::management::Management::parse(ctx.params)?.controls_size()
+            let management = onlyalpha_strategy::management::Management::parse(ctx.params)?;
+            if management.partial.is_some()
+                || management.controls_size()
+                || management.has_daily_reduction()
                 || ctx
                     .params
                     .get("target_quantity")

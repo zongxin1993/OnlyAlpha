@@ -1287,6 +1287,14 @@ pub(super) mod tests {
             ("second_drawdown_reduce_bps", "800"),
             ("second_drawdown_reduce_close_bps", "7500"),
             ("drawdown_exit_bps", "900"),
+            ("daily_loss_reduce_bps", "100"),
+            ("daily_loss_reduce_close_bps", "2500"),
+            ("second_daily_loss_reduce_bps", "200"),
+            ("second_daily_loss_reduce_close_bps", "5000"),
+            ("daily_drawdown_reduce_bps", "100"),
+            ("daily_drawdown_reduce_close_bps", "2500"),
+            ("second_daily_drawdown_reduce_bps", "200"),
+            ("second_daily_drawdown_reduce_close_bps", "5000"),
             ("max_daily_loss_bps", "300"),
             ("exit_on_daily_loss", "1"),
             ("max_daily_drawdown_bps", "500"),
@@ -1391,6 +1399,19 @@ pub(super) mod tests {
             daily["strategy_parameters"][key] = json!({"integer":"1"});
             assert!(validate_strategy_plan(&daily).is_err());
             daily["strategy_parameters"][limit] = json!({"integer":"50"});
+            validate_strategy_plan(&daily).unwrap();
+            let prefix = key.strip_prefix("exit_on_").unwrap();
+            daily["strategy_parameters"][format!("{prefix}_reduce_bps")] = json!({"integer":"25"});
+            assert!(validate_strategy_plan(&daily).is_err());
+            daily["strategy_parameters"][format!("{prefix}_reduce_close_bps")] =
+                json!({"integer":"3000"});
+            validate_strategy_plan(&daily).unwrap();
+            daily["strategy_parameters"][format!("second_{prefix}_reduce_bps")] =
+                json!({"integer":"50"});
+            daily["strategy_parameters"][format!("second_{prefix}_reduce_close_bps")] =
+                json!({"integer":"6000"});
+            assert!(validate_strategy_plan(&daily).is_err());
+            daily["strategy_parameters"][limit] = json!({"integer":"51"});
             validate_strategy_plan(&daily).unwrap();
             daily["strategy_parameters"][key] = json!({"integer":"2"});
             assert!(validate_strategy_plan(&daily).is_err());

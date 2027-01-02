@@ -175,7 +175,11 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params["exit_on_daily_loss"]["integer"] == 1
+    if params.get("daily_loss_reduce_bps").is_some()
+        || params.get("daily_drawdown_reduce_bps").is_some()
+    {
+        check_daily_reductions(&rows, &members, &verified_stats(), params, perpetual);
+    } else if params["exit_on_daily_loss"]["integer"] == 1
         || params["exit_on_daily_drawdown"]["integer"] == 1
     {
         check_daily_exits(&rows, &members, &verified_stats(), params);
@@ -988,6 +992,211 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_daily_reductions(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let mixed = params.get("partial_close_bps").is_some();
+    let buy = rows.iter().find(|row| row["action"] == "BUY").unwrap();
+    crate::http::assert_signal_row(buy);
+    assert_eq!(buy["management"]["size_control"].is_object(), mixed);
+    for row in rows.iter().filter(|r| r["action"] == "SELL") {
+        crate::http::assert_signal_row(row);
+    }
+    let loss = !mixed && params.get("daily_loss_reduce_bps").is_some();
+    let ladder = params.get("second_daily_loss_reduce_bps").is_some()
+        || params.get("second_daily_drawdown_reduce_bps").is_some();
+    let exit = params["exit_on_daily_loss"]["integer"] == 1;
+    let first = if loss {
+        "daily-loss-reduce"
+    } else {
+        "daily-drawdown-reduce"
+    };
+    let second = if loss {
+        "daily-loss-reduce-2"
+    } else {
+        "daily-drawdown-reduce-2"
+    };
+    let mut expected = Vec::new();
+    if mixed {
+        expected.push("partial-take-profit");
+    } else {
+        expected.push(first);
+    }
+    if ladder {
+        expected.push(second);
+    }
+    if exit {
+        expected.push("daily-loss-exit");
+    }
+    let sales: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["lifecycle"]["cycle"] == "1" && r["action"] == "SELL")
+        .collect();
+    let actual: Vec<_> = sales
+        .iter()
+        .map(|(_, r)| text(&r["reason"]).unwrap())
+        .collect();
+    assert_eq!(
+        actual.get(..expected.len()),
+        Some(expected.as_slice()),
+        "首轮卖单 {actual:?}"
+    );
+    let mut open = n(&rows[0]["management"]["equity"]);
+    let mut high = open.clone();
+    let mut basis = None;
+    let mut touched = std::collections::BTreeMap::new();
+    let mut sold = 0;
+    // 仅用已入账权益和交易步长重算触线及成交，不以策略上报的档位选择预期。
+    for (i, r) in rows.iter().enumerate() {
+        let m = &r["management"];
+        let c = &m["entry_control"];
+        let g = &c["daily_reduction"];
+        let equity = n(&m["equity"]);
+        let held = n(&m["position_quantity"]);
+        if (i + 1) % 1440 == 0 {
+            open = equity.clone();
+            high = equity.clone();
+        }
+        high = high.max(equity.clone());
+        assert_eq!(n(&c["day_open_equity"]), open);
+        assert_eq!(n(&c["day_high_equity"]), high);
+        if held == 0 {
+            assert!(g.is_null());
+            basis = None;
+            touched.clear();
+            continue;
+        }
+        let closing = exit
+            && (&open - &equity) * 10000_i64
+                >= &open * params["max_daily_loss_bps"]["integer"].as_i64().unwrap();
+        if !closing {
+            for (key, name, base) in [
+                ("daily_loss", "daily-loss-reduce", &open),
+                ("second_daily_loss", "daily-loss-reduce-2", &open),
+                ("daily_drawdown", "daily-drawdown-reduce", &high),
+                ("second_daily_drawdown", "daily-drawdown-reduce-2", &high),
+            ] {
+                let Some(line) = params[format!("{key}_reduce_bps")]["integer"].as_i64() else {
+                    continue;
+                };
+                if (base - &equity) * 10000_i64 >= base * line {
+                    let initial = basis.get_or_insert_with(|| held.clone());
+                    let bps = params[format!("{key}_reduce_close_bps")]["integer"]
+                        .as_i64()
+                        .unwrap();
+                    let scale = if perpetual { 3 } else { 5 };
+                    let target =
+                        &*initial - (&*initial * bps / BigDecimal::from(10000)).with_scale(scale);
+                    touched
+                        .entry(name)
+                        .or_insert((i, base.clone(), line, bps, target));
+                }
+            }
+        }
+        let Some(initial) = &basis else {
+            assert!(g.is_null());
+            continue;
+        };
+        assert_eq!(n(&g["basis_quantity"]), *initial);
+        let levels = array(&g["stages"]).unwrap();
+        assert_eq!(levels.len(), touched.len());
+        for level in levels {
+            let name = text(&level["reason"]).unwrap();
+            let (t, base, line, bps, target) = &touched[name];
+            assert_eq!(level["trigger_ns"], rows[*t]["timestamp_ns"]);
+            assert_eq!(n(&level["basis_equity"]), *base);
+            assert_eq!(
+                n(&level["trigger_equity"]),
+                n(&rows[*t]["management"]["equity"])
+            );
+            assert_eq!(level["threshold_bps"], *line);
+            assert_eq!(level["cumulative_close_bps"], *bps);
+            assert_eq!(n(&level["target_quantity"]), *target);
+            let reached = rows[*t..=i]
+                .iter()
+                .find(|row| n(&row["management"]["position_quantity"]) <= *target);
+            assert_eq!(
+                level["reached_ns"],
+                reached.map_or(Value::Null, |row| row["timestamp_ns"].clone())
+            );
+            // 从原受理单和已可见成交推导归属。跳档或其他来源先达标的档位不得伪造卖量。
+            if let Some(sale) = rows[*t..i]
+                .iter()
+                .find(|row| row["reason"] == name && row["order_status"] == "FILLED")
+            {
+                assert_eq!(level["filled_ns"], sale["trades"][0]["applied_ns"]);
+                assert_eq!(n(&level["filled_quantity"]), n(&sale["order_quantity"]));
+            } else {
+                assert!(level["filled_ns"].is_null() && level["filled_quantity"].is_null());
+            }
+            if r["reason"] == name {
+                assert_eq!(n(&r["order_quantity"]), &held - target);
+                assert_eq!(r["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+                assert_eq!(n(&rows[i + 1]["management"]["position_quantity"]), *target);
+                assert!(level["filled_ns"].is_null());
+                sold += 1;
+            }
+        }
+    }
+    assert!(sold > 0);
+    let filter = if loss {
+        "DAILY_LOSS_REDUCE"
+    } else {
+        "DAILY_DRAWDOWN_REDUCE"
+    };
+    let page = signals::report(test_projection(), members, stats, filter, 0, 10).unwrap();
+    let first_sale = sales[usize::from(mixed)].1;
+    assert_eq!(&page["items"][0], first_sale);
+    if ladder {
+        let page = signals::report(
+            test_projection(),
+            members,
+            stats,
+            "SECOND_DAILY_REDUCE",
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(&page["items"][0], sales[1].1);
+    }
+    if mixed {
+        let page = signals::report(
+            test_projection(),
+            members,
+            stats,
+            "DAILY_REDUCE_JUMP",
+            0,
+            10,
+        )
+        .unwrap();
+        assert_eq!(&page["items"][0], first_sale);
+    }
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    assert!(trace.compare(&trace).unwrap()["daily_reduction_ns"].is_null());
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    let attribution = &array(&details["items"])
+        .unwrap()
+        .iter()
+        .find(|item| item["cycle"] == "1")
+        .unwrap()["attribution"];
+    let partial = array(&attribution["partial_exits"]).unwrap();
+    assert_eq!(partial.len(), expected.len() - usize::from(exit));
+    for (leg, (_, row)) in partial.iter().zip(&sales) {
+        assert_eq!(leg["trade"], row["trades"][0]);
+        assert_eq!(leg["signal"]["reason"], row["reason"]);
+    }
+    if exit {
+        assert_eq!(attribution["exit"]["signal"]["reason"], "daily-loss-exit");
+    }
 }
 
 #[cfg(test)]

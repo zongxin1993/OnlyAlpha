@@ -713,6 +713,12 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         | "drawdown_reduce_jump"
         | "drawdown_reduce_ladder_exit"
         | "drawdown_reduce_mixed"
+        | "daily_loss_reduce"
+        | "daily_drawdown_reduce"
+        | "daily_loss_reduce_ladder"
+        | "daily_drawdown_reduce_ladder"
+        | "daily_reduce_exit"
+        | "daily_reduce_mixed"
         | "daily_loss_exit"
         | "daily_drawdown_exit"
         | "daily_risk_exit"
@@ -1192,6 +1198,8 @@ pub(crate) fn check_weighted_window(request: &Value, replay: &dyn super::MinuteR
         "stop_size_bps",
         "loss_size_bps",
         "drawdown_size_bps",
+        "daily_loss_reduce_bps",
+        "daily_drawdown_reduce_bps",
         "exit_on_daily_loss",
         "exit_on_daily_drawdown",
         "stop_cooldown_bars",

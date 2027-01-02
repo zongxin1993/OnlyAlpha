@@ -285,13 +285,16 @@ impl Round {
             "SELL" => {
                 ensure(!self.entry.is_null() && self.exit.is_null())?;
                 if stage.is_some() || drawdown.is_some() {
-                    // 两套档位分别按受理单的原因递增，成交可以交错出现。
+                    // 止盈与各风险来源按原受理单独立递增，成交可以交错出现。
                     for prior in &self.partial_exits {
                         let reason = text(&prior["signal"]["reason"])?;
                         if stage.is_some() {
                             ensure(stage > PartialStage::from_reason(reason))?;
-                        } else {
-                            ensure(drawdown > DrawdownStage::from_reason(reason))?;
+                        } else if let (Some(current), Some(previous)) =
+                            (drawdown, DrawdownStage::from_reason(reason))
+                            && current.source() == previous.source()
+                        {
+                            ensure(current.number() > previous.number())?;
                         }
                     }
                     let sold = decimal(&fill["quantity"])?;

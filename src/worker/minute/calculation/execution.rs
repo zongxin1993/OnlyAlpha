@@ -175,12 +175,13 @@ pub(super) fn run(
     );
     let mean = run.model["entry_point"] == crate::admission::MOVING_AVERAGE_ENTRY;
     // 固定量缩减后，卖出时的名义额可能低于市场下限。逐单合法性仍由留存复演核对。
+    let management = checked(onlyalpha_strategy::management::Management::parse(
+        run.definition.params(),
+    ))?;
     let variable_lots = run.model.get("offsets_bps").is_some()
         || run.model["quantity"].is_object()
-        || checked(onlyalpha_strategy::management::Management::parse(
-            run.definition.params(),
-        ))?
-        .controls_size();
+        || management.controls_size()
+        || management.has_daily_reduction();
     let continuous = mean
         || run.model["entry_point"] == crate::admission::USDM_MEAN_ENTRY
         || run.model.get("weights_q18").is_some()

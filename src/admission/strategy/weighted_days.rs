@@ -413,6 +413,30 @@ fn official_three_day_daily_loss_exit_spot() {
     check_compound_spot("daily_loss_exit")
 }
 #[test]
+fn official_three_day_daily_loss_reduce_spot() {
+    check_compound_spot("daily_loss_reduce")
+}
+#[test]
+fn official_three_day_daily_drawdown_reduce_spot() {
+    check_compound_spot("daily_drawdown_reduce")
+}
+#[test]
+fn official_three_day_daily_loss_reduce_ladder_spot() {
+    check_compound_spot("daily_loss_reduce_ladder")
+}
+#[test]
+fn official_three_day_daily_drawdown_reduce_ladder_spot() {
+    check_compound_spot("daily_drawdown_reduce_ladder")
+}
+#[test]
+fn official_three_day_daily_reduce_exit_spot() {
+    check_compound_spot("daily_reduce_exit")
+}
+#[test]
+fn official_three_day_daily_reduce_mixed_spot() {
+    check_compound_spot("daily_reduce_mixed")
+}
+#[test]
 fn official_three_day_daily_drawdown_exit_spot() {
     check_compound_spot("daily_drawdown_exit")
 }

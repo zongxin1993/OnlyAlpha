@@ -94,6 +94,7 @@ impl SpotLimitPolicy {
         if management.partial.is_none()
             && management.stop_atr_milli.is_none()
             && !management.controls_size()
+            && !management.has_daily_reduction()
             && !params
                 .get("target_quantity")
                 .is_some_and(StrategyParameter::dynamic_size)

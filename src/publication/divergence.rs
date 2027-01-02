@@ -73,6 +73,7 @@ fn position_difference(a: &[(i64, Box<str>)], b: &[(i64, Box<str>)]) -> Value {
 #[derive(Clone, Copy)]
 enum ManagedSale {
     DrawdownReduce,
+    DailyReduce,
     DrawdownExit,
     DailyExit,
     PartialProfit,
@@ -81,6 +82,12 @@ enum ManagedSale {
 impl ManagedSale {
     fn from_reason(reason: &str) -> Option<Self> {
         match reason {
+            r if DrawdownStage::from_reason(r).is_some_and(|s| {
+                s.source() != onlyalpha_strategy::partial::ReductionSource::Account
+            }) =>
+            {
+                Some(Self::DailyReduce)
+            }
             r if DrawdownStage::from_reason(r).is_some() => Some(Self::DrawdownReduce),
             "drawdown-exit" => Some(Self::DrawdownExit),
             "daily-loss-exit" | "daily-drawdown-exit" => Some(Self::DailyExit),
@@ -92,7 +99,10 @@ impl ManagedSale {
     }
 
     fn partial(self) -> bool {
-        matches!(self, Self::DrawdownReduce | Self::PartialProfit)
+        matches!(
+            self,
+            Self::DrawdownReduce | Self::DailyReduce | Self::PartialProfit
+        )
     }
 }
 
@@ -120,6 +130,7 @@ pub(crate) struct Trace {
     managed_sale: Option<(ManagedSale, i64)>,
     entry_control: Vec<Point>,
     daily_exit: Vec<Point>,
+    daily_reduction: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
     fees: Vec<Point>,
@@ -128,7 +139,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(18)
+            .checked_mul(19)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -166,6 +177,7 @@ impl Trace {
             managed_sale: None,
             entry_control: Vec::with_capacity(bars),
             daily_exit: Vec::with_capacity(bars),
+            daily_reduction: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
             fees: Vec::with_capacity(fills),
@@ -189,6 +201,8 @@ impl Trace {
         let drawdown = &state["drawdown_control"];
         let pause = &drawdown["pause"];
         let position = &drawdown["position"];
+        let control = &state["entry_control"];
+        let reduction = &control["daily_reduction"];
         let reason = row["reason"].as_str();
         let sale = reason.and_then(ManagedSale::from_reason);
         // 单挂单模型只按原受理单及其终态时刻归属等待和撤单。
@@ -209,22 +223,30 @@ impl Trace {
             })
             .map(|(sale, _)| sale);
         // 永续直接返回合约卖量，余仓目标由已复核的回撤保护状态提供。
-        let target = if perpetual && matches!(sale, Some(ManagedSale::DrawdownReduce)) {
-            &position["target_quantity"]
-        } else {
-            &row["target_quantity"]
+        let target = match (perpetual, sale) {
+            (true, Some(ManagedSale::DrawdownReduce)) => &position["target_quantity"],
+            (true, Some(ManagedSale::DailyReduce)) => {
+                // 同柱可触发多个来源。按原单原因定位本次目标，不能用最后列出的档位。
+                let mut matches = array(&reduction["stages"])?
+                    .iter()
+                    .filter(|step| step["reason"] == row["reason"]);
+                let target = &matches.next().ok_or(Error::Integrity)?["target_quantity"];
+                ensure(target.is_string() && matches.next().is_none())?;
+                target
+            }
+            _ => &row["target_quantity"],
         };
         let terms = [target, &row["order_quantity"], &row["limit_price"]];
         if !position.is_null() {
             // 只有回撤清仓已触线时，原分批止盈单的撤回才与回撤有关。
             let pending = waiting.is_some_and(|s| {
                 matches!(s, ManagedSale::DrawdownReduce | ManagedSale::DrawdownExit)
-                    || (matches!(s, ManagedSale::PartialProfit)
+                    || (matches!(s, ManagedSale::PartialProfit | ManagedSale::DailyReduce)
                         && !position["exit_trigger_ns"].is_null())
             });
             let action = reason.filter(|r| {
                 pending
-                    || DrawdownStage::from_reason(r).is_some()
+                    || matches!(sale, Some(ManagedSale::DrawdownReduce))
                     || matches!(*r, "drawdown-exit" | "drawdown-below-minimum")
             });
             self.drawdown_position
@@ -317,7 +339,10 @@ impl Trace {
                 || waiting.is_some_and(ManagedSale::partial)
                 || matches!(
                     *r,
-                    "partial-no-increase" | "partial-below-minimum" | "drawdown-below-minimum"
+                    "partial-no-increase"
+                        | "partial-below-minimum"
+                        | "drawdown-below-minimum"
+                        | "daily-reduce-below-minimum"
                 )
         });
         if !partial.is_null() || partial_action.is_some() {
@@ -326,7 +351,27 @@ impl Trace {
                 &json!([partial, partial_action, reducing.then_some(terms)]),
             ));
         }
-        let control = &state["entry_control"];
+        let daily_reduce = matches!(sale, Some(ManagedSale::DailyReduce));
+        let pending_reduce = matches!(waiting, Some(ManagedSale::DailyReduce));
+        if !reduction.is_null() || daily_reduce || pending_reduce {
+            let action = reason.filter(|r| {
+                daily_reduce
+                    || pending_reduce
+                    || *r == "daily-reduce-below-minimum"
+                    || (reduction["pending_buy"] == true
+                        && matches!(
+                            *r,
+                            "risk-entry-cancel"
+                                | "cancel-pending"
+                                | "pending-timeout"
+                                | "order-unconfirmed"
+                        ))
+            });
+            self.daily_reduction.push(point(
+                at,
+                &json!([reduction, action, daily_reduce.then_some(terms)]),
+            ));
+        }
         let daily = &control["daily_exit"];
         let daily_sale = matches!(sale, Some(ManagedSale::DailyExit));
         if !daily.is_null() || daily_sale || matches!(waiting, Some(ManagedSale::DailyExit)) {
@@ -350,7 +395,7 @@ impl Trace {
             ));
         }
         // 比较实际生效的开仓限制，未触发的配置只出现在参数差异中。
-        if !control["paused_since_ns"].is_null() {
+        if !control["paused_since_ns"].is_null() || control["cancel_requested"] == true {
             self.entry_control.push(point(
                 at,
                 &json!([
@@ -565,6 +610,7 @@ impl Trace {
         Ok(
             json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
             "daily_exit_ns":first(&self.daily_exit,&other.daily_exit),
+            "daily_reduction_ns":first(&self.daily_reduction,&other.daily_reduction),
             "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
             "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
             "time_exit_ns":first(&self.time_exit,&other.time_exit),
@@ -683,6 +729,43 @@ fn partial_exit_includes_drawdown_sales_without_a_profit_ladder() {
 
 #[cfg(test)]
 #[test]
+fn partial_exit_compares_the_selected_daily_target_on_perpetual_orders() {
+    // 模拟合约步长一手。持仓 10 或 11 手，二档累计减半都卖 5 手，但目标余仓不同。
+    let trace = |held: &str, target: &str| {
+        let mut t = Trace::sample();
+        t.decision(json!({"timestamp_ns":"7","reason":"daily-loss-reduce-2","action":"SELL",
+            "order_quantity":"5","limit_price":"100","target_quantity":null,
+            "management":{"position_quantity":held,"entry_control":{"daily_reduction":{"basis_quantity":held,"stages":[
+                {"reason":"daily-loss-reduce","target_quantity":"8"},
+                {"reason":"daily-loss-reduce-2","target_quantity":target},
+                {"reason":"daily-drawdown-reduce","target_quantity":"9"}
+            ]}}}}),true).unwrap();
+        t
+    };
+    let a = trace("10", "5");
+    let d = a.compare(&trace("11", "6")).unwrap();
+    assert_eq!(d["daily_reduction_ns"], "7");
+    assert_eq!(d["partial_exit_ns"], "7");
+    assert!(d["drawdown_position_ns"].is_null());
+    assert!(a.compare(&a).unwrap()["partial_exit_ns"].is_null());
+    let stage = json!({"reason":"daily-loss-reduce-2","target_quantity":"5"});
+    for (stages, expected) in [
+        (json!([]), Error::Integrity),
+        (
+            json!([{"reason":"daily-loss-reduce","target_quantity":"5"}]),
+            Error::Integrity,
+        ),
+        (json!([stage, stage]), Error::Mismatch),
+    ] {
+        let mut t = Trace::sample();
+        let row = json!({"timestamp_ns":"7","reason":"daily-loss-reduce-2","action":"SELL",
+            "order_quantity":"5","limit_price":"100","management":{"entry_control":{"daily_reduction":{"stages":stages}}}});
+        assert_eq!(t.decision(row, true), Err(expected));
+    }
+}
+
+#[cfg(test)]
+#[test]
 fn drawdown_first_difference_waits_for_the_second_trigger() {
     let trace = |target: &str, sell: &str| {
         let mut t = Trace::reserve(&super::report_manager(), 2, 0).unwrap();
@@ -730,7 +813,8 @@ fn drawdown_wait_follows_the_accepted_sale_when_profit_taking_is_also_enabled() 
             json!({"timestamp_ns":"7","reason":sale,"action":"SELL","order_id":"original",
             "order_quantity":if matches!(sale,"condition-close"|"drawdown-exit"|"daily-loss-exit") {"0.010"} else {"0.005"},
             "lifecycle":{"terminal_ns":"10"},
-            "management":{"drawdown_control":{"position":position}}}),
+            "management":{"drawdown_control":{"position":position},
+            "entry_control":{"daily_reduction":sale.starts_with("daily-").then_some(json!({"stages":[{"reason":sale,"target_quantity":"0.005"}]}))}}}),
             true,
         )
         .unwrap();
@@ -758,12 +842,24 @@ fn drawdown_wait_follows_the_accepted_sale_when_profit_taking_is_also_enabled() 
         ("daily-loss-exit", true, "condition-hold", Value::Null),
         ("drawdown-reduce", false, "partial-pending", json!("8")),
         ("drawdown-reduce-2", false, "partial-pending", json!("8")),
+        ("daily-loss-reduce", false, "partial-pending", Value::Null),
+        (
+            "daily-drawdown-reduce-2",
+            true,
+            "partial-exit-cancel",
+            json!("8"),
+        ),
         ("drawdown-exit", false, "condition-hold", json!("8")),
     ] {
         let a = trace(sale, wait, exit);
         let b = trace(sale, "pending-timeout", exit);
         let diff = a.compare(&b).unwrap();
         assert_eq!(diff["drawdown_position_ns"], expected);
+        if matches!(sale, "daily-loss-reduce" | "daily-drawdown-reduce-2") {
+            assert_eq!(diff["daily_reduction_ns"], "8");
+        } else {
+            assert!(diff["daily_reduction_ns"].is_null());
+        }
         if matches!(
             sale,
             "condition-close" | "drawdown-exit" | "daily-loss-exit"
@@ -1136,6 +1232,48 @@ fn daily_exit_ignores_ordinary_holds_but_tracks_pending_actions() {
         a.compare(&trace("pending-timeout")).unwrap()["daily_exit_ns"],
         "8"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn daily_reduction_can_cancel_an_entry_without_pausing_entries() {
+    let (mut a, mut b) = (Trace::sample(), Trace::sample());
+    for (trace, cancel) in [(&mut a, true), (&mut b, false)] {
+        trace.decision(json!({"timestamp_ns":"11","reason":if cancel {"risk-entry-cancel"} else {"condition-hold"},
+          "management":{"entry_control":{"paused_since_ns":null,"active_rules":[],"blocked":false,"cancel_requested":cancel,
+            "daily_reduction":cancel.then_some(json!({"pending_buy":true,"basis_quantity":null}))}}}),false).unwrap();
+    }
+    let d = a.compare(&b).unwrap();
+    assert_eq!(d["entry_control_ns"], "11");
+    assert_eq!(d["daily_reduction_ns"], "11");
+    assert!(d["daily_exit_ns"].is_null());
+}
+
+#[cfg(test)]
+#[test]
+fn daily_reduction_differences_track_trigger_evidence_separately_from_sales() {
+    let (mut a, mut b) = (Trace::sample(), Trace::sample());
+    for (trace, basis) in [(&mut a, "100"), (&mut b, "105")] {
+        trace
+            .decision(
+                json!({"timestamp_ns":"7","reason":"condition-hold",
+           "management":{"entry_control":{"daily_reduction":{"basis_quantity":"10",
+             "stages":[{"trigger_ns":"7","basis_equity":basis,"target_quantity":"7"}]}}}}),
+                false,
+            )
+            .unwrap();
+    }
+    let d = a.compare(&b).unwrap();
+    assert_eq!(d["daily_reduction_ns"], "7");
+    for key in [
+        "daily_exit_ns",
+        "entry_control_ns",
+        "partial_exit_ns",
+        "drawdown_position_ns",
+        "signal_ns",
+    ] {
+        assert!(d[key].is_null(), "{key}");
+    }
 }
 
 #[cfg(test)]
