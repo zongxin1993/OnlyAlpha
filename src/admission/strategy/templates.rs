@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 70] = [
+const CATALOG: [(&str, &str); 76] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -65,6 +65,21 @@ const CATALOG: [(&str, &str); 70] = [
     (
         "daily_size_mixed",
         "日内缩量与连亏和账户回撤共同限制风险预算",
+    ),
+    ("daily_loss_size_recovery", "日亏损收窄后恢复开仓"),
+    ("daily_drawdown_size_recovery", "日内回撤修复后恢复开仓"),
+    (
+        "daily_loss_size_staged_recovery",
+        "日亏损收窄后逐档恢复开仓",
+    ),
+    (
+        "daily_drawdown_size_staged_recovery",
+        "日内回撤修复后逐档恢复开仓",
+    ),
+    ("daily_size_retrigger", "日内恢复后再次回撤缩量"),
+    (
+        "daily_size_recovery_mixed",
+        "日内分别恢复并保留连亏和账户回撤限制",
     ),
     ("daily_loss_reduce", "日亏损触线减仓"),
     ("daily_drawdown_reduce", "日内权益回撤减仓"),
@@ -147,6 +162,12 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "daily_drawdown_size_ladder"
         | "daily_size_restore"
         | "daily_size_mixed"
+        | "daily_loss_size_recovery"
+        | "daily_drawdown_size_recovery"
+        | "daily_loss_size_staged_recovery"
+        | "daily_drawdown_size_staged_recovery"
+        | "daily_size_retrigger"
+        | "daily_size_recovery_mixed"
         | "daily_loss_reduce"
         | "daily_drawdown_reduce"
         | "daily_loss_reduce_ladder"
@@ -325,7 +346,61 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
                 params["second_loss_size_bps"] = integer(4000);
             }
         }
+        // 00:00 收盘只更新新日基准，避免三日窗口末端再挂一笔无下一开盘的买单。
+        let daily_size_orders = |params: &mut Value, holding, confirm: u64, enter_on_fall: bool| {
+            params["entry_start_minute"] = integer(1);
+            params["entry_end_minute"] = integer(1440);
+            params["max_daily_entries"] = integer(2);
+            params["max_holding_bars"] = integer(holding);
+            params["buy_offset_bps"] = integer(1);
+            params["sell_offset_bps"] = integer(-2);
+            params["conditions"]["exit"]["confirm_bars"] = json!(confirm);
+            if enter_on_fall {
+                params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+            }
+        };
         match variant {
+            "daily_loss_size_recovery"
+            | "daily_drawdown_size_recovery"
+            | "daily_loss_size_staged_recovery"
+            | "daily_drawdown_size_staged_recovery"
+            | "daily_size_retrigger"
+            | "daily_size_recovery_mixed" => {
+                // 持有期间允许日内权益反弹。两来源各自确认，退档只影响下一笔新开仓。
+                let mixed = variant == "daily_size_recovery_mixed";
+                let retrigger = variant == "daily_size_retrigger";
+                let staged = variant.contains("_staged_");
+                daily_size_orders(&mut params, if retrigger { 24 } else { 17 }, 30, true);
+                let sources: &[&str] = if mixed {
+                    &["loss", "drawdown"]
+                } else if variant.starts_with("daily_loss_") {
+                    &["loss"]
+                } else {
+                    &["drawdown"]
+                };
+                for &source in sources {
+                    params[format!("daily_{source}_trigger_bps")] = integer(1);
+                    params[format!("daily_{source}_size_bps")] =
+                        integer(if staged { 7500 } else { 5000 });
+                    params[format!("daily_{source}_restore_bps")] = integer(0);
+                    params[format!("daily_{source}_restore_confirm_bars")] =
+                        integer(if mixed && source == "drawdown" { 3 } else { 2 });
+                    if staged {
+                        params[format!("second_daily_{source}_trigger_bps")] =
+                            integer(if market == "BINANCE_SPOT" { 2 } else { 4 });
+                        params[format!("second_daily_{source}_size_bps")] = integer(4000);
+                        params[format!("second_daily_{source}_restore_bps")] = integer(1);
+                    }
+                }
+                if mixed {
+                    params["loss_size_after"] = integer(1);
+                    params["loss_size_bps"] = integer(7500);
+                    params["drawdown_trigger_bps"] = integer(1);
+                    params["drawdown_size_bps"] = integer(6000);
+                }
+                params[key] = json!({"decimal":"0.01"});
+            }
             "daily_loss_size"
             | "daily_drawdown_size"
             | "daily_loss_size_ladder"
@@ -334,17 +409,8 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             | "daily_size_mixed" => {
                 let spot = market == "BINANCE_SPOT";
                 let from_high = variant.starts_with("daily_drawdown_");
-                // 00:00 收盘只更新新日基准，避免三日窗口末端再挂一笔无下一开盘的买单。
-                params["entry_start_minute"] = integer(1);
-                params["entry_end_minute"] = integer(1440);
-                params["max_daily_entries"] = integer(2);
-                params["max_holding_bars"] = integer(if from_high { 10 } else { 2 });
-                params["buy_offset_bps"] = integer(1);
-                params["sell_offset_bps"] = integer(-2);
-                params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                daily_size_orders(&mut params, if from_high { 10 } else { 2 }, 10, !from_high);
                 if !from_high {
-                    params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
-                    params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
                     params["daily_loss_trigger_bps"] = integer(1);
                     params["daily_loss_size_bps"] = integer(5000);
                 } else {

@@ -225,6 +225,10 @@ fn parse<'a>(op: &str, body: &'a Value) -> Result<Query<'a>> {
                         | "DAILY_SIZE_JUMP"
                         | "DAILY_SIZE_ACTIVE"
                         | "DAILY_SIZE_RESTORED"
+                        | "DAILY_SIZE_CONFIRMING"
+                        | "DAILY_LOSS_SIZE_RECOVERED"
+                        | "DAILY_DRAWDOWN_SIZE_RECOVERED"
+                        | "DAILY_SIZE_RETRIGGERED"
                         | "SIZE_REDUCED"
                         | "SIZE_RESTORED"
                         | "SIZE_BELOW_MINIMUM"
@@ -803,6 +807,10 @@ mod tests {
             "DAILY_SIZE_JUMP",
             "DAILY_SIZE_ACTIVE",
             "DAILY_SIZE_RESTORED",
+            "DAILY_SIZE_CONFIRMING",
+            "DAILY_LOSS_SIZE_RECOVERED",
+            "DAILY_DRAWDOWN_SIZE_RECOVERED",
+            "DAILY_SIZE_RETRIGGERED",
             "SIZE_REDUCED",
             "SIZE_RESTORED",
             "SIZE_BELOW_MINIMUM",

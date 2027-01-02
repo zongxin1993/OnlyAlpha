@@ -2911,10 +2911,30 @@
               }
             ]
           },
+          "drawdown_recovery": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailySizeRecovery"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "loss": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/DailySizeHit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "loss_recovery": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailySizeRecovery"
               },
               {
                 "type": "null"
@@ -2927,7 +2947,9 @@
         },
         "required": [
           "drawdown",
+          "drawdown_recovery",
           "loss",
+          "loss_recovery",
           "restored"
         ],
         "type": "object"
@@ -2941,7 +2963,26 @@
           "binding": {
             "type": "boolean"
           },
+          "confirmed_bars": {
+            "type": "string"
+          },
           "jumped": {
+            "type": "boolean"
+          },
+          "required_bars": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "restore_bps": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "retriggered": {
             "type": "boolean"
           },
           "size_bps": {
@@ -2967,11 +3008,56 @@
         "required": [
           "basis_equity",
           "binding",
+          "confirmed_bars",
           "jumped",
+          "required_bars",
+          "restore_bps",
+          "retriggered",
           "size_bps",
           "stage",
           "threshold_bps",
           "trigger_equity",
+          "trigger_ns"
+        ],
+        "type": "object"
+      },
+      "DailySizeRecovery": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_equity": {
+            "type": "string"
+          },
+          "confirmed_bars": {
+            "type": "string"
+          },
+          "equity": {
+            "type": "string"
+          },
+          "from_stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "restore_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "to_stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "trigger_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "basis_equity",
+          "confirmed_bars",
+          "equity",
+          "from_stage",
+          "restore_bps",
+          "to_stage",
           "trigger_ns"
         ],
         "type": "object"
@@ -6929,6 +7015,10 @@
           "DAILY_SIZE_JUMP",
           "DAILY_SIZE_ACTIVE",
           "DAILY_SIZE_RESTORED",
+          "DAILY_SIZE_CONFIRMING",
+          "DAILY_LOSS_SIZE_RECOVERED",
+          "DAILY_DRAWDOWN_SIZE_RECOVERED",
+          "DAILY_SIZE_RETRIGGERED",
           "SIZE_REDUCED",
           "SIZE_RESTORED",
           "SIZE_BELOW_MINIMUM",

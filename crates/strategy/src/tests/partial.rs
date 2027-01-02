@@ -577,16 +577,22 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                 ("quantity".into(), size.clone()),
                 ("target_quantity".into(), size),
             ]);
-            for (pause, daily) in [
-                (false, None),
-                (true, None),
-                (false, Some("daily_loss")),
-                (true, Some("daily_drawdown")),
+            for (pause, daily, recover) in [
+                (false, None, false),
+                (true, None, false),
+                (false, Some("daily_loss"), false),
+                (true, Some("daily_drawdown"), false),
+                (false, Some("daily_loss"), true),
+                (false, Some("daily_drawdown"), true),
             ] {
                 let mut params = params.clone();
                 if let Some(source) = daily {
                     params.insert(format!("{source}_trigger_bps"), Integer(1000));
                     params.insert(format!("{source}_size_bps"), Integer(4000));
+                    if recover {
+                        params.insert(format!("{source}_restore_bps"), Integer(0));
+                        params.insert(format!("{source}_restore_confirm_bars"), Integer(2));
+                    }
                 }
                 if pause {
                     params.extend([
@@ -617,7 +623,11 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                             },
                             account: AccountSummary {
                                 timestamp: &at,
-                                total_equity: if n == 1 { &close } else { &equity },
+                                total_equity: if n == 1 || (recover && n >= 4) {
+                                    &close
+                                } else {
+                                    &equity
+                                },
                                 ..ctx.account
                             },
                             open_orders: if n == 4 || n == 5 {
@@ -652,7 +662,10 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                                 actual
                                     .quantity()
                                     .or_else(|| actual.order_intent()?.contract_quantity()),
-                                Some(&q(if pause || daily.is_some() {
+                                // 第四、五根确认恢复时原买单仍在途。第六根受连亏上限 75% 约束。
+                                Some(&q(if recover && n == 6 {
+                                    "0.37"
+                                } else if pause || daily.is_some() {
                                     probe
                                 } else {
                                     expected

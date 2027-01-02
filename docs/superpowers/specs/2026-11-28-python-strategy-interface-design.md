@@ -78,7 +78,7 @@
 
 [账户回撤减仓与清仓](../../manual-backtest-strategy-validation.md#账户回撤减仓与清仓)同样由宿主处理。两种语言都可在首档配置上追加 `second_drawdown_reduce_bps` 和 `second_drawdown_reduce_close_bps`。后者指定相对首次触线实仓基准的累计卖出比例。宿主只按最深档目标卖出差额，两种语言的回调均无需自行统计回撤或重复下单。减仓单在途时继续通过 `should_observe_exit` 传递全平信号。
 
-[日内开仓缩量](../../manual-backtest-strategy-validation.md#日内开仓缩量)由 Python 和 Rust 共用的宿主按收盘权益推进。`daily_loss_trigger_bps` 和 `daily_loss_size_bps` 指定日亏损首档，换用 `daily_drawdown` 前缀按当日最高权益判断。加 `second_` 前缀配置更深且开仓比例更低的二档。当日只收紧，换日解除。回调仍返回原开仓计划，宿主与其他限制取最小比例，已持仓和在途单不跟随调整。
+[日内开仓缩量](../../manual-backtest-strategy-validation.md#日内开仓缩量)由 Python 和 Rust 共用的宿主按收盘权益推进。`daily_loss_trigger_bps` 和 `daily_loss_size_bps` 指定日亏损首档，换用 `daily_drawdown` 前缀按当日最高权益判断。加 `second_` 前缀配置更深且开仓比例更低的二档。默认当日只收紧，换日解除。需要日内恢复时，对应档位用 `daily_loss_restore_bps`、`second_daily_loss_restore_bps` 指定恢复线，`daily_loss_restore_confirm_bars` 指定连续收盘数，默认 1。日内回撤按 `daily_drawdown` 前缀独立配置。权益不下降且跌幅回到线内（含等号）才确认，满额只退一档，退档后允许再次触发。回调仍返回原开仓计划，宿主与其他限制取最小比例，已持仓和在途单不跟随调整。
 
 [日内减仓](../../manual-backtest-strategy-validation.md#日内减仓)由宿主按冻结参数执行。`daily_loss_reduce_bps` 与 `daily_loss_reduce_close_bps` 控制日亏损首档，换用 `daily_drawdown` 前缀按当日最高权益判断。两类参数均可加 `second_` 前缀配置累计卖量更大的二档。Python 和 Rust 回调均由宿主管理原单等待、目标余仓、量步和清仓优先级。
 

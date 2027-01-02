@@ -991,6 +991,10 @@ fn check_report_responses() {
         "DAILY_SIZE_JUMP",
         "DAILY_SIZE_ACTIVE",
         "DAILY_SIZE_RESTORED",
+        "DAILY_SIZE_CONFIRMING",
+        "DAILY_LOSS_SIZE_RECOVERED",
+        "DAILY_DRAWDOWN_SIZE_RECOVERED",
+        "DAILY_SIZE_RETRIGGERED",
         "DAILY_LOSS_REDUCE",
         "DAILY_DRAWDOWN_REDUCE",
         "SECOND_DAILY_REDUCE",
@@ -1697,7 +1701,7 @@ fn strict_grants_and_exact_protocol_values() {
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
     let items = listing["items"].as_array().unwrap();
-    assert_eq!(items.len(), 70);
+    assert_eq!(items.len(), 76);
     for (id, key, expected) in [
         ("risk_profit_lock", "profit_lock_r_milli", "500"),
         ("risk_trailing", "trailing_stop_r_milli", "1000"),
@@ -1741,6 +1745,32 @@ fn strict_grants_and_exact_protocol_values() {
         ),
         ("daily_size_restore", "daily_loss_trigger_bps", "1"),
         ("daily_size_mixed", "daily_drawdown_size_bps", "5000"),
+        ("daily_loss_size_recovery", "daily_loss_restore_bps", "0"),
+        (
+            "daily_drawdown_size_recovery",
+            "daily_drawdown_restore_bps",
+            "0",
+        ),
+        (
+            "daily_loss_size_staged_recovery",
+            "second_daily_loss_restore_bps",
+            "1",
+        ),
+        (
+            "daily_drawdown_size_staged_recovery",
+            "second_daily_drawdown_restore_bps",
+            "1",
+        ),
+        (
+            "daily_size_retrigger",
+            "daily_drawdown_restore_confirm_bars",
+            "2",
+        ),
+        (
+            "daily_size_recovery_mixed",
+            "daily_drawdown_restore_confirm_bars",
+            "3",
+        ),
         ("daily_loss_reduce", "daily_loss_reduce_bps", "1"),
         (
             "daily_drawdown_reduce",

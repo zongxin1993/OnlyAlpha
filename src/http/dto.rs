@@ -1267,8 +1267,22 @@ record!(DailySizeHit {
     size_bps: i64,
     jumped: bool,
     binding: bool,
+    retriggered: bool,
+    restore_bps: Option<i64>,
+    required_bars: Option<String>,
+    confirmed_bars: String,
+});
+record!(DailySizeRecovery {
+    from_stage: u64,
+    to_stage: u64,
+    trigger_ns: String,
+    basis_equity: String,
+    equity: String,
+    restore_bps: i64,
+    confirmed_bars: String,
 });
 record!(DailySize {
+    loss_recovery:Option<DailySizeRecovery>,drawdown_recovery:Option<DailySizeRecovery>,
     loss:Option<DailySizeHit>,drawdown:Option<DailySizeHit>,restored:bool,
 });
 record!(SizeControl {
@@ -1370,6 +1384,10 @@ pub(super) enum SignalFilter {
     DailySizeJump,
     DailySizeActive,
     DailySizeRestored,
+    DailySizeConfirming,
+    DailyLossSizeRecovered,
+    DailyDrawdownSizeRecovered,
+    DailySizeRetriggered,
     SizeReduced,
     SizeRestored,
     SizeBelowMinimum,

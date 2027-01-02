@@ -27,6 +27,8 @@ impl InstrumentStrategy for ConditionalSpotStrategy {
         // 再配 second_drawdown_reduce_bps=500、second_drawdown_reduce_close_bps=6000 和 drawdown_exit_bps=800。
         // daily_loss_trigger_bps=100、daily_loss_size_bps=7500 时，当日亏损 1% 后新开仓按 75% 计算。
         // daily_drawdown_trigger_bps=200、daily_drawdown_size_bps=5000 时，日内回撤 2% 后上限为 50%。
+        // daily_loss_restore_bps=30、daily_loss_restore_confirm_bars=2 时，亏损收窄至 0.3% 且权益不降，连续两根退一档。
+        // 二档用 second_daily_loss_restore_bps。日内回撤按 daily_drawdown 前缀另设恢复线和确认根数。
         // daily_loss_reduce_bps=100、daily_loss_reduce_close_bps=3000 时日亏损 1% 减仓 30%。
         // second_daily_loss_reduce_bps=200、second_daily_loss_reduce_close_bps=6000 时累计减仓 60%。
         // 按当日最高权益计算时改用 daily_drawdown_reduce_bps 和 daily_drawdown_reduce_close_bps。

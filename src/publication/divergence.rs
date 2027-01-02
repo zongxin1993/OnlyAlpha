@@ -298,9 +298,19 @@ impl Trace {
         let daily_size = &size["daily"];
         if !daily_size["loss"].is_null()
             || !daily_size["drawdown"].is_null()
+            || daily_size["loss_recovery"].is_object()
+            || daily_size["drawdown_recovery"].is_object()
             || daily_size["restored"] == true
         {
-            self.daily_size.push(point(at, daily_size));
+            // 配置差异单独列出。到实际确认进度或退档发生分歧时再计为行为首差。
+            let mut evidence = daily_size.clone();
+            for key in ["loss", "drawdown", "loss_recovery", "drawdown_recovery"] {
+                if let Some(hit) = evidence.get_mut(key).and_then(Value::as_object_mut) {
+                    hit.remove("restore_bps");
+                    hit.remove("required_bars");
+                }
+            }
+            self.daily_size.push(point(at, &evidence));
         }
         // 尚未命中任何缩放限制时，参数差异不应提前成为交易行为首差。
         if size["effective_bps"]
@@ -1123,7 +1133,31 @@ fn daily_size_compares_only_active_evidence_or_rollover() {
         .unwrap()["daily_size_ns"]
             .is_null()
     );
+    let progress = |bars: &str, required: &str| {
+        trace(json!({"loss":{
+            "stage":1,"confirmed_bars":bars,"required_bars":required
+        }}))
+    };
+    for event in ["loss_recovery", "drawdown_recovery"] {
+        let retreat = |line: i64, stage: usize| {
+            let mut daily = json!({});
+            daily[event] = json!({"from_stage":stage,"to_stage":stage-1,
+                "restore_bps":line,"confirmed_bars":"2"});
+            trace(daily)
+        };
+        let a = retreat(30, 1);
+        assert!(a.compare(&retreat(50, 1)).unwrap()["daily_size_ns"].is_null());
+        assert_eq!(a.compare(&retreat(30, 2)).unwrap()["daily_size_ns"], "4");
+    }
+    let start = progress("0", "2");
+    assert!(start.compare(&progress("0", "3")).unwrap()["daily_size_ns"].is_null());
+    assert_eq!(
+        start.compare(&progress("1", "2")).unwrap()["daily_size_ns"],
+        "4"
+    );
     for daily in [
+        json!({"loss_recovery":{"from_stage":1,"to_stage":0}}),
+        json!({"drawdown_recovery":{"from_stage":1,"to_stage":0}}),
         json!({"loss":{"size_bps":5000,"binding":false}}),
         json!({"drawdown":{"size_bps":4000}}),
         json!({"restored":true}),
