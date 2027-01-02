@@ -2,6 +2,7 @@
 use super::{Error, Member, Result, analysis, array, content, ensure, pages, signals, text};
 use crate::memory::{MemoryCharge, MemoryManager, MemoryReservation};
 use onlyalpha_json::{Value, json};
+use onlyalpha_strategy::partial::DrawdownStage;
 use sha2::{Digest, Sha256};
 
 type Point = (i64, [u8; 32]);
@@ -79,7 +80,7 @@ enum ManagedSale {
 impl ManagedSale {
     fn from_reason(reason: &str) -> Option<Self> {
         match reason {
-            "drawdown-reduce" => Some(Self::DrawdownReduce),
+            r if DrawdownStage::from_reason(r).is_some() => Some(Self::DrawdownReduce),
             "drawdown-exit" => Some(Self::DrawdownExit),
             r if onlyalpha_strategy::partial::PartialStage::from_reason(r).is_some() => {
                 Some(Self::PartialProfit)
@@ -217,10 +218,8 @@ impl Trace {
             });
             let action = reason.filter(|r| {
                 pending
-                    || matches!(
-                        *r,
-                        "drawdown-reduce" | "drawdown-exit" | "drawdown-below-minimum"
-                    )
+                    || DrawdownStage::from_reason(r).is_some()
+                    || matches!(*r, "drawdown-exit" | "drawdown-below-minimum")
             });
             self.drawdown_position
                 .push(point(at, &json!([position, action, action.map(|_| terms)])));
@@ -655,6 +654,23 @@ fn partial_exit_includes_drawdown_sales_without_a_profit_ladder() {
 
 #[cfg(test)]
 #[test]
+fn drawdown_first_difference_waits_for_the_second_trigger() {
+    let trace = |target: &str, sell: &str| {
+        let mut t = Trace::reserve(&super::report_manager(), 2, 0).unwrap();
+        let first = json!({"stage":1,"trigger_ns":"5","target_quantity":"7"});
+        t.decision(json!({"timestamp_ns":"5","reason":"drawdown-reduce","order_quantity":"3",
+            "management":{"drawdown_control":{"position":{"stage":1,"stages":[first],"target_quantity":"7"}}}}),true).unwrap();
+        t.decision(json!({"timestamp_ns":"8","reason":"drawdown-reduce-2","order_quantity":sell,
+            "management":{"drawdown_control":{"position":{"stage":2,"stages":[first,{"stage":2,"trigger_ns":"8","target_quantity":target}],"target_quantity":target}}}}),true).unwrap();
+        t
+    };
+    let d = trace("4", "3").compare(&trace("3", "4")).unwrap();
+    assert_eq!(d["drawdown_position_ns"], "8");
+    assert_eq!(d["partial_exit_ns"], "8");
+}
+
+#[cfg(test)]
+#[test]
 fn partial_timeout_closes_the_remainder_without_a_new_partial_action() {
     let (mut left, mut right) = (Trace::sample(), Trace::sample());
     for (trace, reason) in [(&mut left, "partial-timeout"), (&mut right, "max-holding")] {
@@ -679,7 +695,7 @@ fn drawdown_wait_follows_the_accepted_sale_when_profit_taking_is_also_enabled() 
     let trace = |sale: &str, wait: &str, exit: bool| {
         let mut t = Trace::reserve(&super::report_manager(), 2, 0).unwrap();
         let position = json!({"reduce_trigger_ns":"6",
-            "target_quantity":(sale=="drawdown-reduce").then_some("0.005"),"reached_ns":null,
+            "target_quantity":DrawdownStage::from_reason(sale).is_some().then_some("0.005"),"reached_ns":null,
             "exit_trigger_ns":(sale=="drawdown-exit").then_some("7")});
         t.decision(
             json!({"timestamp_ns":"7","reason":sale,"action":"SELL","order_id":"original",
@@ -711,6 +727,7 @@ fn drawdown_wait_follows_the_accepted_sale_when_profit_taking_is_also_enabled() 
         ),
         ("condition-close", true, "condition-hold", Value::Null),
         ("drawdown-reduce", false, "partial-pending", json!("8")),
+        ("drawdown-reduce-2", false, "partial-pending", json!("8")),
         ("drawdown-exit", false, "condition-hold", json!("8")),
     ] {
         let a = trace(sale, wait, exit);

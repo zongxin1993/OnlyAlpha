@@ -175,7 +175,11 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params.get("drawdown_reduce_bps").is_some() || params.get("drawdown_exit_bps").is_some() {
+    if params.get("second_drawdown_reduce_bps").is_some() {
+        check_drawdown_ladder(&rows, &members, &verified_stats(), params, perpetual);
+    } else if params.get("drawdown_reduce_bps").is_some()
+        || params.get("drawdown_exit_bps").is_some()
+    {
         check_drawdown_position(&rows, &members, &verified_stats(), params, perpetual);
     } else if params.get("drawdown_trigger_bps").is_some() {
         check_drawdown_control(
@@ -980,6 +984,162 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_drawdown_ladder(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    let n = |v: &Value| analysis::decimal(v).unwrap();
+    let q = |v: &str| v.parse::<BigDecimal>().unwrap();
+    let jump = params["drawdown_reduce_bps"]["integer"] == 1;
+    let mixed = params.get("partial_close_bps").is_some();
+    let exit = params.get("drawdown_exit_bps").is_some();
+    // 按首轮真实持仓和交易步长独立核算。永续止盈后剩 8 手，30% 和 60% 分别累计卖 2 和 4 手。
+    let (basis, first, second) = match (perpetual, mixed) {
+        (true, true) => ("0.008", "0.006", "0.004"),
+        (true, false) => ("0.01", "0.007", "0.004"),
+        (false, true) => ("0.016", "0.0112", "0.0064"),
+        (false, false) => ("0.02", "0.014", "0.008"),
+    };
+    let mut expected = Vec::new();
+    if mixed {
+        expected.push("partial-take-profit");
+    }
+    if !jump {
+        expected.push("drawdown-reduce");
+    }
+    expected.push("drawdown-reduce-2");
+    let sales: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r["action"] == "SELL" && r["lifecycle"]["cycle"] == "1")
+        .collect();
+    let actual: Vec<_> = sales
+        .iter()
+        .map(|(_, r)| text(&r["reason"]).unwrap())
+        .collect();
+    assert_eq!(
+        actual.get(..expected.len()),
+        Some(expected.as_slice()),
+        "首轮卖单 {actual:?}"
+    );
+    if exit {
+        assert_eq!(actual[expected.len()], "drawdown-exit");
+    }
+    let mut high = q("0");
+    let mut touched = [None; 2];
+    let mut legs = 0;
+    for (i, r) in rows.iter().enumerate() {
+        let m = &r["management"];
+        let nav = n(&m["equity"]);
+        high = high.max(nav.clone());
+        let d = &m["drawdown_control"];
+        assert_eq!(n(&d["high_water_mark"]), high);
+        let g = &d["position"];
+        if n(&m["position_quantity"]) == 0 {
+            assert!(g.is_null());
+            continue;
+        }
+        if r["action"] == "SELL" && r["order_status"] == "FILLED" {
+            assert_eq!(r["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+            if n(&rows[i + 1]["management"]["position_quantity"]) > 0 {
+                legs += 1;
+            }
+        }
+        if i > sales[expected.len() - 1].0 + 1 {
+            continue;
+        }
+        let drop = (&high - nav) * q("10000");
+        for (idx, key) in ["drawdown_reduce_bps", "second_drawdown_reduce_bps"]
+            .iter()
+            .enumerate()
+        {
+            if drop >= &high * params[*key]["integer"].as_i64().unwrap() {
+                touched[idx].get_or_insert(i);
+            }
+        }
+        let count = touched.iter().flatten().count();
+        if count == 0 {
+            assert!(g.is_null());
+            continue;
+        }
+        assert_eq!(g["stage"], count);
+        assert_eq!(g["jumped"], jump);
+        assert_eq!(n(&g["basis_quantity"]), q(basis));
+        let levels = array(&g["stages"]).unwrap();
+        assert_eq!(levels.len(), count);
+        for (j, s) in levels.iter().enumerate() {
+            let t = touched[j].unwrap();
+            let target = q([first, second][j]);
+            assert_eq!(s["stage"], j + 1);
+            assert_eq!(s["trigger_ns"], rows[t]["timestamp_ns"]);
+            assert_eq!(n(&s["target_quantity"]), target);
+            if i == t {
+                assert!(
+                    s["reached_ns"].is_null()
+                        && s["filled_ns"].is_null()
+                        && s["filled_quantity"].is_null()
+                );
+            } else {
+                assert_eq!(s["reached_ns"], rows[t + 1]["timestamp_ns"]);
+                if jump && j == 0 {
+                    assert!(s["filled_ns"].is_null() && s["filled_quantity"].is_null());
+                } else {
+                    assert_eq!(s["filled_ns"], s["reached_ns"]);
+                    let sold = n(&rows[t]["management"]["position_quantity"]) - &target;
+                    assert_eq!(n(&s["filled_quantity"]), sold);
+                    assert_eq!(n(&rows[t]["order_quantity"]), sold);
+                    assert_eq!(n(&rows[t + 1]["management"]["position_quantity"]), target);
+                }
+            }
+        }
+        for field in [
+            "target_quantity",
+            "filled_ns",
+            "filled_quantity",
+            "reached_ns",
+        ] {
+            assert_eq!(g[field], levels.last().unwrap()[field]);
+        }
+    }
+    let [one, two] = touched.map(Option::unwrap);
+    assert_eq!(one == two, jump);
+    for (filter, i) in [
+        ("DRAWDOWN_REDUCE", one),
+        ("SECOND_DRAWDOWN_REDUCE", two),
+        ("DRAWDOWN_REDUCE_JUMP", one),
+    ] {
+        if filter == "DRAWDOWN_REDUCE_JUMP" && !jump {
+            continue;
+        }
+        let page = signals::report(test_projection(), members, stats, filter, 0, 1).unwrap();
+        assert_eq!(page["items"][0], rows[i]);
+    }
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    assert_eq!(trace.risk["partial_exit_count"], legs.to_string());
+    assert!(trace.compare(&trace).unwrap()["drawdown_position_ns"].is_null());
+    let details = analysis::analyze(test_projection(), members, stats, 0, 10).unwrap();
+    let attribution = &array(&details["items"])
+        .unwrap()
+        .iter()
+        .find(|item| item["cycle"] == "1")
+        .unwrap()["attribution"];
+    let partial = array(&attribution["partial_exits"]).unwrap();
+    assert_eq!(partial.len(), expected.len());
+    for (leg, (_, row)) in partial.iter().zip(&sales) {
+        assert_eq!(leg["trade"], row["trades"][0]);
+        assert_eq!(leg["signal"]["reason"], row["reason"]);
+    }
+    if exit {
+        let (_, row) = sales[expected.len()];
+        assert_eq!(n(&row["order_quantity"]), q(second));
+        assert_eq!(attribution["exit"]["trade"], row["trades"][0]);
+    }
 }
 
 #[cfg(test)]

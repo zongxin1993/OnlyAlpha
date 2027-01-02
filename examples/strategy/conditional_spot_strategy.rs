@@ -23,7 +23,9 @@ impl InstrumentStrategy for ConditionalSpotStrategy {
         // 配置初始止损后，progress_check_bars=10、progress_min_r_milli=500 表示第 10 根仍未达到 0.5R 时退出。
         // 配有初始止损时，stop_cooldown_bars=10、recovery_r_milli=500 表示止损清仓后等待 10 根且收盘恢复 0.5R。
         // stop_size_bps=5000 时，宿主将止损后的下一轮开仓规模降至 50%，再与连亏、权益回撤和试探上限取最小比例。
-        // 在回撤档位上配 drawdown_reduce_bps=300、drawdown_reduce_close_bps=5000、drawdown_exit_bps=600，宿主在回撤 3% 时减半、6% 时清仓。
+        // 在回撤档位上配 drawdown_reduce_bps=300、drawdown_reduce_close_bps=3000。
+        // 再配 second_drawdown_reduce_bps=500、second_drawdown_reduce_close_bps=6000 和 drawdown_exit_bps=800。
+        // 回撤 3% 时卖基准仓位的 30%，5% 时累计卖 60%，8% 时清仓。跳档时宿主只发一笔减仓单。
         conditions::action(ctx)?
             .spot_decision(ctx, ["condition-open", "condition-close", "condition-hold"])
     }

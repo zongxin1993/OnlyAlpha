@@ -705,9 +705,14 @@ pub(crate) fn compound_check(name: &str, spot: bool) -> fn(&[&Value]) {
         | "drawdown_probe"
         | "drawdown_probe_retry"
         | "drawdown_recovery" => check_sized_rounds,
-        "drawdown_reduce" | "drawdown_exit" | "drawdown_reduce_exit" | "drawdown_exit_recovery" => {
-            check_equity_sales
-        }
+        "drawdown_reduce"
+        | "drawdown_exit"
+        | "drawdown_reduce_exit"
+        | "drawdown_exit_recovery"
+        | "drawdown_reduce_ladder"
+        | "drawdown_reduce_jump"
+        | "drawdown_reduce_ladder_exit"
+        | "drawdown_reduce_mixed" => check_equity_sales,
         "risk_ladder" | "risk_staged" => check_partial,
         v if v.starts_with("partial_") => check_partial,
         "ema_daily"

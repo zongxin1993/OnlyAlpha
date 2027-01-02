@@ -2966,6 +2966,9 @@
               "null"
             ]
           },
+          "jumped": {
+            "type": "boolean"
+          },
           "reached_ns": {
             "type": [
               "string",
@@ -2977,6 +2980,20 @@
               "string",
               "null"
             ]
+          },
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/DrawdownReductionStep"
+            },
+            "type": "array"
           },
           "target_quantity": {
             "type": [
@@ -2990,9 +3007,58 @@
           "exit_trigger_ns",
           "filled_ns",
           "filled_quantity",
+          "jumped",
           "reached_ns",
           "reduce_trigger_ns",
+          "stage",
+          "stages",
           "target_quantity"
+        ],
+        "type": "object"
+      },
+      "DrawdownReductionStep": {
+        "additionalProperties": false,
+        "properties": {
+          "filled_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filled_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reached_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "trigger_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "filled_ns",
+          "filled_quantity",
+          "reached_ns",
+          "stage",
+          "target_quantity",
+          "trigger_ns"
         ],
         "type": "object"
       },
@@ -6610,6 +6676,8 @@
           "DRAWDOWN_REPAUSED",
           "DRAWDOWN_RESUMED",
           "DRAWDOWN_REDUCE",
+          "SECOND_DRAWDOWN_REDUCE",
+          "DRAWDOWN_REDUCE_JUMP",
           "DRAWDOWN_EXIT",
           "DRAWDOWN_BELOW_MINIMUM",
           "COOLDOWN",

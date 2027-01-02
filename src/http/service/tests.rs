@@ -983,6 +983,8 @@ fn check_report_responses() {
         "DRAWDOWN_REPAUSED",
         "DRAWDOWN_RESUMED",
         "DRAWDOWN_REDUCE",
+        "SECOND_DRAWDOWN_REDUCE",
+        "DRAWDOWN_REDUCE_JUMP",
         "DRAWDOWN_EXIT",
         "DRAWDOWN_BELOW_MINIMUM",
     ] {
@@ -1683,7 +1685,7 @@ fn strict_grants_and_exact_protocol_values() {
         .unwrap();
     let listing = crate::admission::templates::catalog(&query).unwrap();
     let items = listing["items"].as_array().unwrap();
-    assert_eq!(items.len(), 50);
+    assert_eq!(items.len(), 54);
     for (id, key, expected) in [
         ("risk_profit_lock", "profit_lock_r_milli", "500"),
         ("risk_trailing", "trailing_stop_r_milli", "1000"),
@@ -1713,6 +1715,14 @@ fn strict_grants_and_exact_protocol_values() {
         ("drawdown_exit", "drawdown_exit_bps", "3"),
         ("drawdown_reduce_exit", "drawdown_exit_bps", "5"),
         ("drawdown_exit_recovery", "drawdown_cooldown_bars", "3"),
+        ("drawdown_reduce_ladder", "second_drawdown_reduce_bps", "4"),
+        ("drawdown_reduce_jump", "drawdown_reduce_bps", "1"),
+        ("drawdown_reduce_ladder_exit", "drawdown_exit_bps", "5"),
+        (
+            "drawdown_reduce_mixed",
+            "second_drawdown_reduce_close_bps",
+            "6000",
+        ),
     ] {
         let template = items.iter().find(|item| item["template_id"] == id).unwrap();
         assert_eq!(template["strategy_parameters"][key]["integer"], expected);

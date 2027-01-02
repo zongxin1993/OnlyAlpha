@@ -9,7 +9,7 @@ use onlyalpha_domain::{base::OnlyDomainModel, numeric::OnlyDecimal};
 use onlyalpha_json::{Value, json, record_fields};
 use onlyalpha_strategy::{
     management::LockActivation,
-    partial::PartialStage,
+    partial::{DrawdownStage, PartialStage},
     timing::{HoldingClock, TimeExits},
 };
 use std::{collections::BTreeMap, ops::Range};
@@ -218,7 +218,12 @@ impl Totals {
             "DRAWDOWN_PROBE" => now("probe_opened_ns"),
             "DRAWDOWN_REPAUSED" => now("repaused_ns"),
             "DRAWDOWN_RESUMED" => now("resumed_ns"),
-            "DRAWDOWN_REDUCE" => row["reason"] == "drawdown-reduce",
+            "DRAWDOWN_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?).is_some(),
+            "SECOND_DRAWDOWN_REDUCE" => row["reason"] == DrawdownStage::Second.reason(),
+            "DRAWDOWN_REDUCE_JUMP" => {
+                let position = &row["management"]["drawdown_control"]["position"];
+                position["jumped"] == true && position["reduce_trigger_ns"] == row["timestamp_ns"]
+            }
             "DRAWDOWN_EXIT" => row["reason"] == "drawdown-exit",
             "DRAWDOWN_BELOW_MINIMUM" => row["reason"] == "drawdown-below-minimum",
             "REENTRY_BLOCKED" => !row["management"]["reentry"]["blocked_reason"].is_null(),
@@ -251,6 +256,7 @@ impl Totals {
                         Some(
                             "take-profit"
                                 | "drawdown-reduce"
+                                | "drawdown-reduce-2"
                                 | "drawdown-exit"
                                 | "partial-take-profit"
                                 | "partial-take-profit-2"
@@ -507,6 +513,7 @@ pub(super) fn price_r(
 
 // 整单回测按原受理单跟踪。无对应成交的终态不能解释仓位减少。
 struct PendingDrawdown {
+    stage: DrawdownStage,
     request_id: String,
     before: OnlyDecimal,
     sell: OnlyDecimal,
@@ -526,7 +533,7 @@ struct HoldingTrace {
     pending_reduction: Option<(PartialStage, OnlyDecimal)>,
     guard: onlyalpha_strategy::partial::DrawdownPosition,
     pending_drawdown: Option<PendingDrawdown>,
-    drawdown_fill: Option<(i64, OnlyDecimal)>,
+    drawdown_fills: [Option<(i64, OnlyDecimal)>; 2],
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     holding: HoldingClock,
@@ -581,8 +588,8 @@ impl HoldingTrace {
         let before = decimal(&signal["management"]["position_quantity"])?;
         let sell = decimal(&signal["order_quantity"])?;
         let reason = text(&signal["reason"])?;
-        let reduce = reason == "drawdown-reduce";
-        if !reduce && sell != before {
+        let reduce = DrawdownStage::from_reason(reason);
+        if reduce.is_none() && sell != before {
             return Ok(());
         }
         let id = text(&order["order_id"]["value"])?;
@@ -600,7 +607,7 @@ impl HoldingTrace {
                     && decimal(&fill["quantity"])? == sell,
             )?;
             applied = Some(ns);
-            if !reduce {
+            if reduce.is_none() {
                 ensure(self.closing.is_none())?;
                 self.closing = Some((
                     ns,
@@ -613,15 +620,18 @@ impl HoldingTrace {
         } else {
             ensure(!trades.contains_key(id))?;
         }
-        if reduce {
+        if let Some(stage) = reduce {
             ensure(
                 self.pending_drawdown.is_none()
-                    && self.drawdown_fill.is_none()
+                    && self.drawdown_fills[stage as usize..]
+                        .iter()
+                        .all(Option::is_none)
                     && sell < before
                     && !sell.is_negative()
                     && !sell.is_zero(),
             )?;
             self.pending_drawdown = Some(PendingDrawdown {
+                stage,
                 request_id: text(&order["request_id"]["value"])?.to_owned(),
                 before,
                 sell,
@@ -652,7 +662,7 @@ impl HoldingTrace {
                         .map_err(|_| Error::Integrity)?
                         == held,
             )?;
-            self.drawdown_fill = Some((at, pending.sell.clone()));
+            self.drawdown_fills[pending.stage as usize] = Some((at, pending.sell.clone()));
         } else {
             ensure(held == pending.before)?;
         }
@@ -678,7 +688,7 @@ impl HoldingTrace {
                 self.second_at = None;
                 self.pending_reduction = None;
                 ensure(self.pending_drawdown.is_none())?;
-                self.drawdown_fill = None;
+                self.drawdown_fills = Default::default();
                 if self.holding.held.is_some() {
                     self.entry_atr = None;
                     self.remaining = rules.cooldown_bars.unwrap_or_default();
@@ -775,7 +785,10 @@ impl HoldingTrace {
                 }
                 self.pending_reduction = None;
             }
-            ensure(sold.is_zero() == (self.first_at.is_none() && self.drawdown_fill.is_none()))?;
+            ensure(
+                sold.is_zero()
+                    == (self.first_at.is_none() && self.drawdown_fills.iter().all(Option::is_none)),
+            )?;
             if array(&row["open_orders"])?.is_empty() {
                 self.pending_reduction = None;
             }
@@ -918,15 +931,33 @@ impl HoldingTrace {
                             .observe(plan, state, held.as_ref(), pending_buy, grid)
                             .map_err(|_| Error::Integrity)?;
                         let g = &self.guard;
-                        if g.reduce_ns.is_some() || g.exit_ns.is_some() {
+                        if g.deepest().is_some() || g.exit_ns.is_some() {
+                            let stages: Vec<_> = DrawdownStage::ALL
+                                .into_iter()
+                                .filter_map(|stage| {
+                                    let step = g.step(stage)?;
+                                    let fill = self.drawdown_fills[stage as usize].as_ref();
+                                    Some(json!({
+                                        "stage":stage as usize + 1,
+                                        "trigger_ns":step.trigger_ns.to_string(),
+                                        "target_quantity":step.target.as_ref().map(show),
+                                        "reached_ns":step.reached_ns.map(|n| n.to_string()),
+                                        "filled_ns":fill.map(|(n,_)| n.to_string()),
+                                        "filled_quantity":fill.map(|(_,q)| show(q))
+                                    }))
+                                })
+                                .collect();
+                            let current = stages.last().unwrap_or(&Value::Null);
                             position = json!({
-                                "reduce_trigger_ns":g.reduce_ns.map(|n| n.to_string()),
+                                "reduce_trigger_ns":g.step(DrawdownStage::First).map(|s| s.trigger_ns.to_string()),
                                 "exit_trigger_ns":g.exit_ns.map(|n| n.to_string()),
                                 "basis_quantity":g.before.as_ref().map(show),
-                                "target_quantity":g.target.as_ref().map(show),
-                                "reached_ns":g.reached_ns.map(|n| n.to_string()),
-                                "filled_ns":self.drawdown_fill.as_ref().map(|(n,_)| n.to_string()),
-                                "filled_quantity":self.drawdown_fill.as_ref().map(|(_,q)| show(q))
+                                "stage":current["stage"],"jumped":g.jumped(),
+                                "target_quantity":current["target_quantity"],
+                                "reached_ns":current["reached_ns"],
+                                "filled_ns":current["filled_ns"],
+                                "filled_quantity":current["filled_quantity"],
+                                "stages":stages
                             });
                         }
                     }
@@ -1422,6 +1453,20 @@ fn minute(
                 && intent["side"] == "SELL"
             {
                 history.bind_sale(at, &signal.row, order, trades)?;
+                if let Some(pending) = &history.pending_drawdown {
+                    let target =
+                        onlyalpha_domain::numeric::only_subtract(&pending.before, &pending.sell)
+                            .map_err(|_| Error::Integrity)?;
+                    ensure(
+                        history.guard.exit_ns.is_none()
+                            && history.guard.deepest() == Some(pending.stage)
+                            && history
+                                .guard
+                                .step(pending.stage)
+                                .and_then(|s| s.target.as_ref())
+                                == Some(&target),
+                    )?;
+                }
             }
             Ok(signal)
         })
@@ -1663,9 +1708,37 @@ mod tests {
         history
             .observe_reduction(2, "10", &[json!({"request_id":"r"})])
             .unwrap();
-        assert!(history.drawdown_fill.is_none());
+        assert!(history.drawdown_fills[0].is_none());
         history.observe_reduction(3, "6", &[]).unwrap();
-        assert_eq!(history.drawdown_fill, Some((3, "4".parse().unwrap())));
+        assert_eq!(
+            history.drawdown_fills,
+            [Some((3, "4".parse().unwrap())), None]
+        );
+        assert!(history.bind_sale(1, &signal, &order, &trades).is_err());
+        // 同一轮第二档由另一张受理单成交。首档证据保持不变，倒退或重复归因都拒绝。
+        let second = json!({"management":{"position_quantity":"6"},
+            "order_quantity":"2","reason":"drawdown-reduce-2"});
+        let order2 = json!({"order_id":{"value":"o2"},"request_id":{"value":"r2"},
+            "status":"FILLED","last_trade_id":{"value":"t2"}});
+        let trades2 = BTreeMap::from([(
+            "o2".to_owned(),
+            json!({"order_id":"o2","trade_id":"t2","side":"SELL","quantity":"2","applied_ns":"4"}),
+        )]);
+        history.bind_sale(3, &second, &order2, &trades2).unwrap();
+        history.observe_reduction(4, "4", &[]).unwrap();
+        assert_eq!(
+            history.drawdown_fills,
+            [
+                Some((3, "4".parse().unwrap())),
+                Some((4, "2".parse().unwrap()))
+            ]
+        );
+        assert!(history.bind_sale(3, &second, &order2, &trades2).is_err());
+        let mut jump = HoldingTrace::default();
+        jump.bind_sale(3, &second, &order2, &trades2).unwrap();
+        jump.observe_reduction(4, "4", &[]).unwrap();
+        assert!(jump.drawdown_fills[0].is_none());
+        assert!(jump.bind_sale(1, &signal, &order, &trades).is_err());
         assert!(bind(&order, &BTreeMap::new()).is_err());
         for (field, value) in [
             ("order_id", "other"),
@@ -1702,7 +1775,10 @@ mod tests {
             assert!(history.observe_reduction(3, "6", &[]).is_err());
             let mut history = bind(&unfilled, &BTreeMap::new()).unwrap();
             history.observe_reduction(3, "10", &[]).unwrap();
-            assert!(history.drawdown_fill.is_none() && history.pending_drawdown.is_none());
+            assert!(
+                history.drawdown_fills.iter().all(Option::is_none)
+                    && history.pending_drawdown.is_none()
+            );
         }
     }
 

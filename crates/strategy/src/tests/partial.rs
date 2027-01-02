@@ -813,7 +813,11 @@ fn drawdown_never_sells_on_an_unexplained_position_increase() {
             .observe(plan, s, Some(&q(held)), opening, Some(&grid))
             .unwrap();
         if opening {
-            assert!(guard.target.is_none());
+            assert!(
+                guard
+                    .step(DrawdownStage::First)
+                    .is_none_or(|s| s.target.is_none())
+            );
             if guard.needs_reduction() {
                 assert!(guard.before.is_none());
                 assert!(guard.split(&q(held), &q("100"), &grid).is_err());
@@ -835,6 +839,128 @@ fn drawdown_never_sells_on_an_unexplained_position_increase() {
             .is_err()
     );
     assert!(guard.split(&q("9"), &q("100"), &grid).is_err());
+}
+
+#[test]
+fn drawdown_retries_the_same_trigger_after_a_missing_grid() {
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let params = [
+        ("drawdown_trigger_bps", 100),
+        ("drawdown_size_bps", 5000),
+        ("drawdown_reduce_bps", 300),
+        ("drawdown_reduce_close_bps", 3000),
+        ("second_drawdown_reduce_bps", 500),
+        ("second_drawdown_reduce_close_bps", 6000),
+    ]
+    .map(|(key, n)| (key.to_owned(), StrategyParameter::Integer(n)))
+    .into();
+    let rules = Management::parse(&params).unwrap();
+    let grid = limit_rules();
+    // 用同一收盘补齐缺失的网格。逐档和跳档都不能把计算失败当成不足一步。
+    for jump in [false, true] {
+        let mut entries = crate::entry::EntryClock::default();
+        let mut guard = DrawdownPosition::default();
+        let plan = rules.drawdown.unwrap();
+        for (i, nav) in [(1, "100"), (2, if jump { "99" } else { "97" })] {
+            let state = entries.advance(rules, i, &q(nav), true, false).unwrap();
+            guard
+                .observe(plan, state, Some(&q("10")), false, Some(&grid))
+                .unwrap();
+        }
+        let state = entries.advance(rules, 3, &q("95"), true, false).unwrap();
+        let held = q(if jump { "10" } else { "7" });
+        assert!(
+            guard
+                .observe(plan, state, Some(&held), false, None)
+                .is_err()
+        );
+        assert!(guard.step(DrawdownStage::Second).is_none());
+        assert_eq!(guard.before.is_none(), jump);
+        assert_eq!(guard.step(DrawdownStage::First).is_none(), jump);
+        guard
+            .observe(plan, state, Some(&held), false, Some(&grid))
+            .unwrap();
+        assert_eq!(guard.jumped(), jump);
+        assert_eq!(
+            guard.step(DrawdownStage::Second).unwrap().target,
+            Some(q("4"))
+        );
+        assert_eq!(
+            guard.split(&held, &q("100"), &grid).unwrap().unwrap().sell,
+            q(if jump { "6" } else { "3" })
+        );
+    }
+}
+
+#[test]
+fn drawdown_waits_for_the_buy_and_never_resells_rounded_lots() {
+    let q = |s: &str| s.parse::<OnlyDecimal>().unwrap();
+    let params = [
+        ("drawdown_trigger_bps", 100),
+        ("drawdown_size_bps", 5000),
+        ("drawdown_reduce_bps", 300),
+        ("drawdown_reduce_close_bps", 5000),
+        ("second_drawdown_reduce_bps", 500),
+        ("second_drawdown_reduce_close_bps", 5500),
+    ]
+    .map(|(key, n)| (key.to_owned(), StrategyParameter::Integer(n)))
+    .into();
+    let rules = Management::parse(&params).unwrap();
+    let grid = limit_rules();
+    // 受控时钟，步长 0.01。买单在途先后跨档与首档成交后再跨档，累计卖量都向下取到 0.05。
+    for early in [false, true] {
+        let mut entries = crate::entry::EntryClock::default();
+        let mut guard = DrawdownPosition::default();
+        for (i, nav, held, opening) in [
+            (1, "100", "0.03", true),
+            (2, "97", "0.07", true),
+            (3, if early { "95" } else { "97" }, "0.08", true),
+            (4, "99", "0.10", false),
+            (5, "95", "0.05", false),
+            (6, "94", "0.05", false),
+        ] {
+            let state = entries.advance(rules, i, &q(nav), true, opening).unwrap();
+            guard
+                .observe(
+                    rules.drawdown.unwrap(),
+                    state,
+                    Some(&q(held)),
+                    opening,
+                    Some(&grid),
+                )
+                .unwrap();
+            if opening {
+                assert!(guard.before.is_none());
+                assert!(
+                    DrawdownStage::ALL
+                        .iter()
+                        .all(|&stage| guard.step(stage).is_none_or(|s| s.target.is_none()))
+                );
+            } else if i == 4 {
+                assert_eq!(guard.before, Some(q("0.10")));
+                assert_eq!(
+                    guard
+                        .split(&q(held), &q("100"), &grid)
+                        .unwrap()
+                        .unwrap()
+                        .sell,
+                    q("0.05")
+                );
+            } else {
+                assert!(!guard.needs_reduction());
+                for stage in DrawdownStage::ALL {
+                    let step = guard.step(stage).unwrap();
+                    assert_eq!(step.target, Some(q("0.05")));
+                    assert_eq!(step.reached_ns, Some(5));
+                }
+                assert!(!guard.jumped());
+                assert_eq!(
+                    guard.step(DrawdownStage::Second).unwrap().trigger_ns,
+                    if early { 3 } else { 5 }
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -913,6 +1039,168 @@ fn untradable_drawdown_reduction_allows_independent_profit_taking() {
                 };
                 assert_eq!(quantity, Some(&q("1.5")));
             }
+        }
+    });
+}
+
+#[test]
+fn drawdown_ladder_uses_the_same_basis_through_pending_sales_and_jumps() {
+    with_pending_partial(|ctx, _| {
+        let grid = limit_rules();
+        let q = |v: &str| v.parse::<OnlyDecimal>().unwrap();
+        let mut params = ctx.params.clone();
+        for (key, n) in [
+            ("drawdown_trigger_bps", 100),
+            ("drawdown_size_bps", 7500),
+            ("drawdown_reduce_bps", 300),
+            ("drawdown_reduce_close_bps", 3000),
+            ("second_drawdown_reduce_bps", 500),
+            ("second_drawdown_reduce_close_bps", 6000),
+            ("drawdown_exit_bps", 800),
+            ("stop_loss_bps", 500),
+            ("breakeven_after_partial", 1),
+            ("max_pending_bars", 2),
+        ] {
+            params.insert(key.into(), StrategyParameter::Integer(n));
+        }
+        let rules = Management::parse(&params).unwrap();
+        for mode in [ExitMode::SpotTarget, ExitMode::ContractOrder] {
+            // 模拟分钟收盘跨 UTC 日界。回报延迟期间只观察，不预扣挂单量。
+            let mut minute = 1437_i64;
+            let mut tick = |clock: &mut OrderClock,
+                            held: &str,
+                            price: &str,
+                            nav: &str,
+                            orders: &[OpenOrder]| {
+                minute += 1;
+                let now = OnlyTimestamp::from_unix_nanos((minute * 60_000_000_000).into());
+                let position =
+                    ReadonlyPosition::new(ctx.instrument.clone(), q(held), Some(q("100"))).unwrap();
+                let view = InstrumentContext {
+                    params: &params,
+                    open_orders: orders,
+                    position: Some(&position),
+                    time: DecisionTime {
+                        as_of: &now,
+                        visible_until: &now,
+                        calendar_version: "test",
+                    },
+                    account: AccountSummary {
+                        timestamp: &now,
+                        total_equity: &q(nav),
+                        ..ctx.account
+                    },
+                    limit_basis: Some(LimitBasis {
+                        close: &q(price),
+                        tick: grid.price_tick(),
+                        rules: Some(&grid),
+                    }),
+                    ..ctx
+                };
+                clock
+                    .apply(rules, &view, InstrumentDecision::hold("idle").unwrap())
+                    .unwrap()
+            };
+            let check = |d: InstrumentDecision, reason: &str, rest: &str, sell: &str| {
+                assert_eq!(d.reason(), reason);
+                match mode {
+                    ExitMode::SpotTarget => assert_eq!(d.quantity(), Some(&q(rest))),
+                    ExitMode::ContractOrder => {
+                        let intent = d.order_intent().unwrap();
+                        assert_eq!(intent.contract_quantity(), Some(&q(sell)));
+                        assert!(intent.execution_intent().unwrap().reduces_exposure());
+                    }
+                }
+            };
+            let mut c = OrderClock::new(mode);
+            tick(&mut c, "10", "100", "100", &[]);
+            check(
+                tick(&mut c, "10", "100", "97", &[]),
+                "drawdown-reduce",
+                "7",
+                "3",
+            );
+            let mut order = ctx.open_orders[0].clone();
+            order.remaining_quantity = Some(q("3"));
+            order.status = OpenOrderStatus::Unknown;
+            assert_eq!(
+                tick(&mut c, "10", "100", "95", &[order.clone()]).reason(),
+                "order-unconfirmed"
+            );
+            order.status = OpenOrderStatus::Known(OnlyOrderStatus::PartiallyFilled);
+            order.filled_quantity = q("1");
+            order.remaining_quantity = Some(q("2"));
+            assert_eq!(
+                tick(&mut c, "9", "100", "99", &[order.clone()]).reason(),
+                "partial-pending"
+            );
+            assert_eq!(
+                tick(&mut c, "9", "100", "99", &[order]).cancel_reason(),
+                Some("pending-timeout")
+            );
+            // 撤单后实仓为 9。权益反弹不撤销已触发的二档，也不覆盖累计目标。
+            check(
+                tick(&mut c, "9", "100", "99", &[]),
+                "drawdown-reduce-2",
+                "4",
+                "5",
+            );
+            assert_eq!(tick(&mut c, "4", "99", "95", &[]).reason(), "idle");
+            check(
+                tick(&mut c, "4", "99", "92", &[]),
+                "drawdown-exit",
+                "0",
+                "4",
+            );
+
+            let mut c = OrderClock::new(mode);
+            tick(&mut c, "10", "100", "100", &[]);
+            check(
+                tick(&mut c, "10", "101", "95", &[]),
+                "drawdown-reduce-2",
+                "4",
+                "6",
+            );
+            assert_eq!(tick(&mut c, "4", "100", "97", &[]).reason(), "idle");
+            let mut c = OrderClock::new(mode);
+            tick(&mut c, "10", "100", "100", &[]);
+            check(
+                tick(&mut c, "10", "100", "92", &[]),
+                "drawdown-exit",
+                "0",
+                "10",
+            );
+            let mut c = OrderClock::new(mode);
+            tick(&mut c, "10", "100", "100", &[]);
+            check(tick(&mut c, "10", "95", "95", &[]), "stop-loss", "0", "10");
+
+            // 首档卖 3 后独立止盈补卖 2，二档只再卖 1。回撤卖出不代替止盈激活保本。
+            let mut c = OrderClock::new(mode);
+            tick(&mut c, "10", "100", "100", &[]);
+            check(
+                tick(&mut c, "10", "100", "97", &[]),
+                "drawdown-reduce",
+                "7",
+                "3",
+            );
+            check(
+                tick(&mut c, "7", "101", "99", &[]),
+                "partial-take-profit",
+                "5",
+                "2",
+            );
+            check(
+                tick(&mut c, "5", "101", "95", &[]),
+                "drawdown-reduce-2",
+                "4",
+                "1",
+            );
+            check(
+                tick(&mut c, "4", "100", "95", &[]),
+                "breakeven-stop",
+                "0",
+                "4",
+            );
         }
     });
 }
