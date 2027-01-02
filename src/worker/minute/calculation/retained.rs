@@ -357,6 +357,27 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
         protected.observe(&input, spot).unwrap();
         assert_eq!(protected.filled_stage, Some(PartialStage::First));
         assert_eq!(protected.remaining, matched.remaining);
+        // 同轮第二张受理单只能卖余仓。由两次整单回报确认减仓与最终归零。
+        let exit = json!({"order":"exit","request":{"side":"SELL","quantity":{"value":"0.9"}}});
+        let sale = json!({"payload":{"fill":{"quantity":{"value":"0.9"},"price":{"value":"98"}}}});
+        let mut closing = json!({"op":"FILL","payload":{"order":"exit"}});
+        if spot {
+            closing["broker_record"] = sale;
+        } else {
+            closing["payload"]["broker"] = json!({"record":sale});
+        }
+        assert!(protected.long.is_some() && protected.closing_fill.is_none());
+        protected.pending = Some(&exit);
+        protected.pending_reason = Some("drawdown-exit");
+        protected.observe(&closing, spot).unwrap();
+        assert!(
+            protected.long.is_none()
+                && protected.remaining.is_none()
+                && protected.filled_stage.is_none()
+        );
+        let closed = protected.closing_fill.unwrap();
+        assert_eq!(closed.reason, "drawdown-exit");
+        assert_eq!(closed.price, "98".parse().unwrap());
         let mut wrong = CallbackBook {
             pending_stage: None,
             pending_reason: Some("drawdown-exit"),

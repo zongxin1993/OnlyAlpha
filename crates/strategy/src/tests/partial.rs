@@ -1023,6 +1023,22 @@ fn equity_reduction_keeps_one_target_and_exit_waits_for_verified_remainder() {
             );
             let mut c = OrderClock::new(mode);
             apply(&mut c, "3", "100", "100", &[]);
+            // 同一轮实仓先因回撤卖出 1.2，成交可见后触及清仓线，只平余下的 1.8。
+            check(
+                apply(&mut c, "3", "100", "97", &[]),
+                "drawdown-reduce",
+                "1.8",
+                "1.2",
+            );
+            check(
+                apply(&mut c, "1.8", "99", "94", &[]),
+                "drawdown-exit",
+                "0",
+                "1.8",
+            );
+            assert_eq!(c.managed_exit(), Some("drawdown-exit"));
+            let mut c = OrderClock::new(mode);
+            apply(&mut c, "3", "100", "100", &[]);
             let mut order = ctx.open_orders[0].clone();
             order.status = OpenOrderStatus::Unknown;
             assert_eq!(
