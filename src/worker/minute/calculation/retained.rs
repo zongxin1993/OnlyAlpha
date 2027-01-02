@@ -194,7 +194,7 @@ struct CallbackBook<'a> {
     // 档位随受理单记录，只有同一张委托的实际成交才能推进持仓。
     pending_stage: Option<PartialStage>,
     filled_stage: Option<PartialStage>,
-    filled_drawdown: Option<DrawdownStage>,
+    filled_drawdown: [usize; 3],
     remaining: Option<OnlyDecimal>,
 }
 
@@ -247,16 +247,17 @@ impl<'a> CallbackBook<'a> {
                                 price: decimal(&fill["price"], "value")?,
                             });
                             self.filled_stage = None;
-                            self.filled_drawdown = None;
+                            self.filled_drawdown = [0; 3];
                             None
                         } else {
                             self.pending_reason = None;
-                            if drawdown.is_some() {
+                            if let Some(sale) = drawdown {
+                                let last = &mut self.filled_drawdown[sale.source() as usize];
                                 require(
-                                    stage.is_none() && drawdown > self.filled_drawdown,
+                                    stage.is_none() && sale.number() > *last,
                                     "MINUTE_PARTIAL_STAGE",
                                 )?;
-                                self.filled_drawdown = drawdown;
+                                *last = sale.number();
                             } else {
                                 require(stage > self.filled_stage, "MINUTE_PARTIAL_STAGE")?;
                                 self.filled_stage = stage;
@@ -368,25 +369,24 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
         protected.observe(&input, spot).unwrap();
         assert_eq!(protected.filled_stage, Some(PartialStage::First));
         assert_eq!(protected.remaining, matched.remaining);
-        assert_eq!(protected.filled_drawdown, Some(DrawdownStage::First));
-        for last in [
-            None,
-            Some(DrawdownStage::First),
-            Some(DrawdownStage::Second),
-        ] {
-            let mut staged = CallbackBook {
-                pending_stage: None,
-                pending_reason: Some("drawdown-reduce-2"),
-                filled_drawdown: last,
-                ..book()
-            };
-            let result = staged.observe(&input, spot);
-            if last == Some(DrawdownStage::Second) {
-                assert_eq!(result.unwrap_err(), "MINUTE_PARTIAL_STAGE");
-            } else {
-                result.unwrap();
-                assert_eq!(staged.filled_drawdown, Some(DrawdownStage::Second));
-                assert!(staged.filled_stage.is_none());
+        assert_eq!(protected.filled_drawdown, [1, 0, 0]);
+        for source in onlyalpha_strategy::partial::ReductionSource::ALL {
+            for last in [0, 1, 2] {
+                let mut staged = CallbackBook {
+                    pending_stage: None,
+                    pending_reason: Some(source.stages()[1].reason()),
+                    filled_drawdown: [2; 3],
+                    ..book()
+                };
+                staged.filled_drawdown[source as usize] = last;
+                let result = staged.observe(&input, spot);
+                if last == 2 {
+                    assert_eq!(result.unwrap_err(), "MINUTE_PARTIAL_STAGE");
+                } else {
+                    result.unwrap();
+                    assert_eq!(staged.filled_drawdown, [2; 3]);
+                    assert!(staged.filled_stage.is_none());
+                }
             }
         }
         // 同轮第二张受理单只能卖余仓。由两次整单回报确认减仓与最终归零。
@@ -406,7 +406,7 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
             protected.long.is_none()
                 && protected.remaining.is_none()
                 && protected.filled_stage.is_none()
-                && protected.filled_drawdown.is_none()
+                && protected.filled_drawdown == [0; 3]
         );
         let closed = protected.closing_fill.unwrap();
         assert_eq!(closed.reason, "drawdown-exit");
@@ -531,6 +531,7 @@ fn mean_target(
                 if run.model["quantity"].is_object()
                     || management.partial.is_some()
                     || management.controls_size()
+                    || management.has_daily_reduction()
                 {
                     return Ok(("买单在途", None));
                 }
@@ -640,6 +641,7 @@ fn check_observations(
         .filter(|input| input.get("op").is_some_and(|op| op == "FUNDING"))
         .peekable();
     let relative_rules = if !spot
+        || management.has_daily_reduction()
         || management.controls_size()
         || management.partial.is_some()
         || run.model.get("offsets_bps").is_some()
@@ -663,7 +665,7 @@ fn check_observations(
     let mut previous = None;
     let mut clock = onlyalpha_strategy::conditions::ConditionClock::default();
     let mut entries = onlyalpha_strategy::entry::EntryClock::default();
-    let protection = management.drawdown.filter(|p| p.protects_position());
+    let protection = management.protects_position();
     let mut guard = onlyalpha_strategy::partial::DrawdownPosition::default();
     let conditions = if crate::admission::is_conditional(text(run.model, "entry_point")?) {
         Some(checked(
@@ -754,13 +756,13 @@ fn check_observations(
                 book.long.is_some(),
                 book.pending.is_some_and(|p| p["request"]["side"] == "BUY"),
             ))?;
-            if let Some(plan) = protection {
+            if protection {
                 let held = book
                     .long
                     .map(|f| decimal(&f["quantity"], "value"))
                     .transpose()?;
                 checked(guard.observe(
-                    plan,
+                    management,
                     status,
                     book.remaining.as_ref().or(held.as_ref()),
                     book.pending.is_some_and(|p| p["request"]["side"] == "BUY"),
@@ -917,7 +919,7 @@ fn check_observations(
             let held_quantity = book.remaining.as_ref().unwrap_or(&original);
             if let Some(pending) = book.pending {
                 pending_partial = (management.partial.is_some()
-                    || protection.is_some()
+                    || protection
                     || management.exit_on_daily_loss
                     || management.exit_on_daily_drawdown)
                     && pending["request"]["side"] == "SELL"
@@ -948,15 +950,14 @@ fn check_observations(
                 let rules = relative_rules.as_ref().ok_or("MINUTE_LIMIT_RULES")?;
                 let mut reduction = None;
                 let mut minimum = None;
-                if guard.needs_reduction() {
-                    let stage = guard.deepest().ok_or("MINUTE_PARTIAL_STAGE")?;
+                if let Some(stage) = guard.selected() {
                     reduction = checked(guard.split(
                         held_quantity,
                         &expected_limit(run, row, false)?,
                         rules,
                     ))?
                     .map(|s| (s, stage.reason()));
-                    minimum = Some("drawdown-below-minimum");
+                    minimum = Some(stage.minimum_reason());
                 }
                 if reduction.is_none()
                     && let Some((stage, partial)) = checked(management.partial_target(

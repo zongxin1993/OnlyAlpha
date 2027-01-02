@@ -9,7 +9,7 @@ use onlyalpha_domain::{base::OnlyDomainModel, numeric::OnlyDecimal};
 use onlyalpha_json::{Value, json, record_fields};
 use onlyalpha_strategy::{
     management::LockActivation,
-    partial::{DrawdownStage, PartialStage},
+    partial::{DrawdownStage, PartialStage, ReductionSource},
     timing::{HoldingClock, TimeExits},
 };
 use std::{collections::BTreeMap, ops::Range};
@@ -218,7 +218,22 @@ impl Totals {
             "DRAWDOWN_PROBE" => now("probe_opened_ns"),
             "DRAWDOWN_REPAUSED" => now("repaused_ns"),
             "DRAWDOWN_RESUMED" => now("resumed_ns"),
-            "DRAWDOWN_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?).is_some(),
+            "DRAWDOWN_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?)
+                .is_some_and(|s| s.source() == ReductionSource::Account),
+            "DAILY_LOSS_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?)
+                .is_some_and(|s| s.source() == ReductionSource::DailyLoss),
+            "DAILY_DRAWDOWN_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?)
+                .is_some_and(|s| s.source() == ReductionSource::DailyDrawdown),
+            "SECOND_DAILY_REDUCE" => DrawdownStage::from_reason(text(&row["reason"])?)
+                .is_some_and(|s| s.source() != ReductionSource::Account && s.number() == 2),
+            "DAILY_REDUCE_JUMP" => row["management"]["entry_control"]["daily_reduction"]["stages"]
+                .as_array()
+                .is_some_and(|stages| {
+                    stages
+                        .iter()
+                        .any(|s| s["jumped"] == true && s["trigger_ns"] == row["timestamp_ns"])
+                }),
+            "DAILY_REDUCE_BELOW_MINIMUM" => row["reason"] == "daily-reduce-below-minimum",
             "SECOND_DRAWDOWN_REDUCE" => row["reason"] == DrawdownStage::Second.reason(),
             "DRAWDOWN_REDUCE_JUMP" => {
                 let position = &row["management"]["drawdown_control"]["position"];
@@ -253,12 +268,11 @@ impl Totals {
                 (row["action"] == "SELL"
                     || (row["target_quantity"] == "0"
                         && row["unfilled_reason"] == "SPOT_LIMIT_RULES"))
+                    && DrawdownStage::from_reason(text(&row["reason"])?).is_none()
                     && !matches!(
                         row["reason"].as_str(),
                         Some(
                             "take-profit"
-                                | "drawdown-reduce"
-                                | "drawdown-reduce-2"
                                 | "drawdown-exit"
                                 | "daily-loss-exit"
                                 | "daily-drawdown-exit"
@@ -537,7 +551,7 @@ struct HoldingTrace {
     pending_reduction: Option<(PartialStage, OnlyDecimal)>,
     guard: onlyalpha_strategy::partial::DrawdownPosition,
     pending_drawdown: Option<PendingDrawdown>,
-    drawdown_fills: [Option<(i64, OnlyDecimal)>; 2],
+    drawdown_fills: [Option<(i64, OnlyDecimal)>; 6],
     entries: onlyalpha_strategy::entry::EntryClock,
     entry_atr: Option<OnlyDecimal>,
     holding: HoldingClock,
@@ -627,9 +641,9 @@ impl HoldingTrace {
         if let Some(stage) = reduce {
             ensure(
                 self.pending_drawdown.is_none()
-                    && self.drawdown_fills[stage as usize..]
-                        .iter()
-                        .all(Option::is_none)
+                    && stage.source().stages().into_iter().all(|s| {
+                        s.number() < stage.number() || self.drawdown_fills[s as usize].is_none()
+                    })
                     && sell < before
                     && !sell.is_negative()
                     && !sell.is_zero(),
@@ -681,6 +695,7 @@ impl HoldingTrace {
         rules: onlyalpha_strategy::management::Management,
         spot: bool,
         grid: Option<&onlyalpha_domain::market_rules::OnlyStaticLimitRules>,
+        compare_precision: bool,
     ) -> Result<Value> {
         let equity = decimal(&row["account"]["total_equity"])?;
         let close = decimal(&row["close"])?;
@@ -877,7 +892,8 @@ impl HoldingTrace {
         let mut bps = 10000;
         let entry_control = if rules.manages_entries() {
             let at = row["timestamp_ns"].as_i64().ok_or(Error::Integrity)?;
-            let pending_buy = if rules.exit_on_daily_loss
+            let pending_buy = if rules.has_daily_reduction()
+                || rules.exit_on_daily_loss
                 || rules.exit_on_daily_drawdown
                 || rules
                     .drawdown
@@ -897,6 +913,40 @@ impl HoldingTrace {
                 .advance(rules, at, &equity, cost.is_some(), pending_buy)
                 .map_err(|_| Error::Integrity)?;
             let reason = text(&row["decision"]["reason"])?;
+            if rules.protects_position() {
+                let held = positions
+                    .first()
+                    .map(|p| decimal(&p["quantity"]))
+                    .transpose()?;
+                self.guard
+                    .observe(rules, state, held.as_ref(), pending_buy, grid)
+                    .map_err(|_| Error::Integrity)?;
+            }
+            let mut daily_reduction = Value::Null;
+            if rules.has_daily_reduction() {
+                let g = &self.guard;
+                let stages:Vec<_> = [ReductionSource::DailyLoss,ReductionSource::DailyDrawdown]
+                    .into_iter().flat_map(ReductionSource::stages).filter_map(|stage|{
+                        let step=g.step(stage)?;
+                        let d=step.daily.as_ref()?;
+                        let fill=self.drawdown_fills[stage as usize].as_ref();
+                        const DAY:i64=86_400_000_000_000;
+                        Some(json!({
+                            "reason":stage.reason(),"stage":stage.number(),
+                            "trigger_ns":step.trigger_ns.to_string(),"basis_equity":show(&d.basis),
+                            "trigger_equity":show(&d.equity),"threshold_bps":d.threshold_bps,
+                            "cumulative_close_bps":d.close_bps,"target_quantity":step.target.as_ref().map(show),
+                            "jumped":stage.number()==2 && g.jumped(stage.source()),
+                            "carried":step.trigger_ns.div_euclid(DAY)!=at.div_euclid(DAY),
+                            "reached_ns":step.reached_ns.map(|ns|ns.to_string()),
+                            "filled_ns":fill.map(|(n,_)|n.to_string()),"filled_quantity":fill.map(|(_,q)|show(q))
+                        }))
+                    }).collect();
+                if !stages.is_empty() {
+                    daily_reduction = json!({"basis_quantity":g.daily_before.as_ref().map(show),
+                        "pending_buy":pending_buy,"stages":stages});
+                }
+            }
             if rules.controls_size() {
                 let control = state.size_control(rules, &self.reentry);
                 bps = control.effective_bps();
@@ -929,16 +979,10 @@ impl HoldingTrace {
                     });
                     let mut position = Value::Null;
                     if plan.protects_position() {
-                        let held = positions
-                            .first()
-                            .map(|p| decimal(&p["quantity"]))
-                            .transpose()?;
-                        self.guard
-                            .observe(plan, state, held.as_ref(), pending_buy, grid)
-                            .map_err(|_| Error::Integrity)?;
                         let g = &self.guard;
-                        if g.deepest().is_some() || g.exit_ns.is_some() {
-                            let stages: Vec<_> = DrawdownStage::ALL
+                        if g.step(DrawdownStage::First).is_some() || g.exit_ns.is_some() {
+                            let stages: Vec<_> = ReductionSource::Account
+                                .stages()
                                 .into_iter()
                                 .filter_map(|stage| {
                                     let step = g.step(stage)?;
@@ -958,7 +1002,7 @@ impl HoldingTrace {
                                 "reduce_trigger_ns":g.step(DrawdownStage::First).map(|s| s.trigger_ns.to_string()),
                                 "exit_trigger_ns":g.exit_ns.map(|n| n.to_string()),
                                 "basis_quantity":g.before.as_ref().map(show),
-                                "stage":current["stage"],"jumped":g.jumped(),
+                                "stage":current["stage"],"jumped":g.jumped(ReductionSource::Account),
                                 "target_quantity":current["target_quantity"],
                                 "reached_ns":current["reached_ns"],
                                 "filled_ns":current["filled_ns"],
@@ -1009,6 +1053,7 @@ impl HoldingTrace {
             }
             json!({
                 "daily_entries":state.daily_entries.to_string(),
+                "daily_reduction":daily_reduction,
                 "daily_exit":state.daily_exit.as_ref().map(|d|json!({
                     "reason":d.reason,"trigger_ns":d.trigger_ns.to_string(),
                     "trigger_equity":show(&d.equity),"basis_equity":show(&d.basis),
@@ -1125,7 +1170,9 @@ impl HoldingTrace {
         };
         let below = row["decision"]["reason"] == "size-reduced-below-minimum";
         let out_of_range = row["decision"]["reason"] == "size-out-of-range";
+        // 日内减仓也需要数量网格，但独立启用时不产生开仓规模记录。
         if let Some(grid) = grid
+            && (rules.controls_size() || compare_precision)
             && (buy
                 || below
                 || out_of_range
@@ -1254,7 +1301,9 @@ fn minute(
         onlyalpha_domain::market_rules::OnlyStaticLimitRules::from_record(&model["limit_rules"])
             .map_err(|_| Error::Integrity)
     };
-    let mut grid = management.controls_size().then(read_grid).transpose()?;
+    let mut grid = (management.controls_size() || management.has_daily_reduction())
+        .then(read_grid)
+        .transpose()?;
     let mut history = HoldingTrace::default();
     let plan = definition
         .as_ref()
@@ -1325,11 +1374,8 @@ fn minute(
                 if compare_precision && grid.is_none() {
                     grid = Some(read_grid()?);
                 }
-                let sizing_grid = grid
-                    .as_ref()
-                    .filter(|_| management.controls_size() || compare_precision);
                 signal.row["management"] =
-                    history.observe(&row, d, management, spot, sizing_grid)?;
+                    history.observe(&row, d, management, spot, grid.as_ref(), compare_precision)?;
             }
             if detail && let Some(rules) = plan {
                 let values = condition_values(&signal.row["factors"])?;
@@ -1353,6 +1399,7 @@ fn minute(
                     }
                     Some("risk-entry-cancel") => json!("RISK_ENTRY_CANCEL"),
                     Some("partial-below-minimum") => json!("PARTIAL_BELOW_MINIMUM"),
+                    Some("daily-reduce-below-minimum") => json!("DAILY_REDUCE_BELOW_MINIMUM"),
                     Some("drawdown-below-minimum") => json!("DRAWDOWN_BELOW_MINIMUM"),
                     Some("partial-pending") => json!("PENDING_ORDER"),
                     Some("partial-exit-cancel") => json!("PARTIAL_EXIT_CANCEL"),
@@ -1461,7 +1508,9 @@ fn minute(
                 signal.row["order_id"] = json!(text(id)?);
             }
             if detail
-                && (management.reentry.enabled() || management.controls_size())
+                && (management.reentry.enabled()
+                    || management.controls_size()
+                    || management.has_daily_reduction())
                 && intent["side"] == "SELL"
             {
                 history.bind_sale(at, &signal.row, order, trades)?;
@@ -1471,7 +1520,7 @@ fn minute(
                             .map_err(|_| Error::Integrity)?;
                     ensure(
                         history.guard.exit_ns.is_none()
-                            && history.guard.deepest() == Some(pending.stage)
+                            && history.guard.selected() == Some(pending.stage)
                             && history
                                 .guard
                                 .step(pending.stage)
@@ -1723,7 +1772,7 @@ mod tests {
         assert!(history.drawdown_fills[0].is_none());
         history.observe_reduction(3, "6", &[]).unwrap();
         assert_eq!(
-            history.drawdown_fills,
+            history.drawdown_fills[..2],
             [Some((3, "4".parse().unwrap())), None]
         );
         assert!(history.bind_sale(1, &signal, &order, &trades).is_err());
@@ -1739,7 +1788,7 @@ mod tests {
         history.bind_sale(3, &second, &order2, &trades2).unwrap();
         history.observe_reduction(4, "4", &[]).unwrap();
         assert_eq!(
-            history.drawdown_fills,
+            history.drawdown_fills[..2],
             [
                 Some((3, "4".parse().unwrap())),
                 Some((4, "2".parse().unwrap()))
@@ -1816,7 +1865,7 @@ mod tests {
             "account":{"total_equity":"99","positions":[]},"intent":null,
             "decision":{"reason":"size-out-of-range"}});
         let management = trace
-            .observe(&row, &definition, rules, true, Some(&grid))
+            .observe(&row, &definition, rules, true, Some(&grid), true)
             .unwrap();
         let size = &management["size_control"];
         assert_eq!(size["original_quantity"], original);

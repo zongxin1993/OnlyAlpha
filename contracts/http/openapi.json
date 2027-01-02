@@ -693,6 +693,12 @@
               "null"
             ]
           },
+          "daily_reduction_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drawdown_control_ns": {
             "type": [
               "string",
@@ -833,6 +839,7 @@
           "condition_ns",
           "cycle",
           "daily_exit_ns",
+          "daily_reduction_ns",
           "drawdown_control_ns",
           "drawdown_pause_ns",
           "drawdown_position_ns",
@@ -2782,6 +2789,108 @@
         ],
         "type": "object"
       },
+      "DailyReduction": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_buy": {
+            "type": "boolean"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/components/schemas/DailyReductionStep"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "basis_quantity",
+          "pending_buy",
+          "stages"
+        ],
+        "type": "object"
+      },
+      "DailyReductionStep": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_equity": {
+            "type": "string"
+          },
+          "carried": {
+            "type": "boolean"
+          },
+          "cumulative_close_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "filled_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "filled_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "jumped": {
+            "type": "boolean"
+          },
+          "reached_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_quantity": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threshold_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "trigger_equity": {
+            "type": "string"
+          },
+          "trigger_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "basis_equity",
+          "carried",
+          "cumulative_close_bps",
+          "filled_ns",
+          "filled_quantity",
+          "jumped",
+          "reached_ns",
+          "reason",
+          "stage",
+          "target_quantity",
+          "threshold_bps",
+          "trigger_equity",
+          "trigger_ns"
+        ],
+        "type": "object"
+      },
       "DirectoryQuery": {
         "additionalProperties": false,
         "properties": {
@@ -3149,6 +3258,16 @@
               }
             ]
           },
+          "daily_reduction": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailyReduction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "day_high_equity": {
             "type": "string"
           },
@@ -3187,6 +3306,7 @@
           "consecutive_losses",
           "daily_entries",
           "daily_exit",
+          "daily_reduction",
           "day_high_equity",
           "day_open_equity",
           "ended_rules",
@@ -6734,6 +6854,11 @@
           "SECOND_DRAWDOWN_REDUCE",
           "DRAWDOWN_REDUCE_JUMP",
           "DRAWDOWN_EXIT",
+          "DAILY_LOSS_REDUCE",
+          "DAILY_DRAWDOWN_REDUCE",
+          "SECOND_DAILY_REDUCE",
+          "DAILY_REDUCE_JUMP",
+          "DAILY_REDUCE_BELOW_MINIMUM",
           "DAILY_LOSS_EXIT",
           "DAILY_DRAWDOWN_EXIT",
           "DRAWDOWN_BELOW_MINIMUM",

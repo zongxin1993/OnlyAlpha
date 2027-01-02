@@ -343,6 +343,8 @@ fn build(
         [
             "partial_close_bps",
             "drawdown_reduce_bps",
+            "daily_loss_reduce_bps",
+            "daily_drawdown_reduce_bps",
             "drawdown_exit_bps",
         ]
         .iter()

@@ -567,6 +567,59 @@ fn realised_losses_survive_midnight_and_pause_once_per_losing_exit() {
 }
 
 #[test]
+fn daily_ladders_require_increasing_pairs_before_enabled_exit() {
+    use crate::callback::StrategyParameter::Integer;
+    for kind in ["daily_loss", "daily_drawdown"] {
+        let parse = |values: [Option<i64>; 6]| {
+            let names = [
+                format!("{kind}_reduce_bps"),
+                format!("{kind}_reduce_close_bps"),
+                format!("second_{kind}_reduce_bps"),
+                format!("second_{kind}_reduce_close_bps"),
+                format!("max_{kind}_bps"),
+                format!("exit_on_{kind}"),
+            ];
+            Management::parse(
+                &names
+                    .into_iter()
+                    .zip(values)
+                    .filter_map(|(k, v)| Some((k, Integer(v?))))
+                    .collect(),
+            )
+        };
+        let valid = [
+            Some(100),
+            Some(2500),
+            Some(200),
+            Some(5000),
+            Some(201),
+            Some(1),
+        ];
+        assert!(parse(valid).unwrap().has_daily_reduction());
+        for (i, v) in [
+            (0, None),
+            (1, None),
+            (2, None),
+            (3, None),
+            (0, Some(0)),
+            (1, Some(0)),
+            (2, Some(100)),
+            (3, Some(2500)),
+            (3, Some(10000)),
+            (4, Some(200)),
+        ] {
+            let mut bad = valid;
+            bad[i] = v;
+            assert!(parse(bad).is_err());
+        }
+        assert!(parse([None, None, Some(100), Some(5000), None, None]).is_err());
+        assert!(parse([Some(10000), Some(9999), None, None, None, None]).is_ok());
+        assert!(parse([Some(10001), Some(9999), None, None, None, None]).is_err());
+        assert!(parse([Some(200), Some(1), None, None, Some(100), Some(0)]).is_ok());
+    }
+}
+
+#[test]
 fn daily_exit_needs_its_own_limit_and_keeps_the_first_basis_until_flat() {
     use crate::callback::StrategyParameter::Integer;
     for (key, other) in [

@@ -1202,7 +1202,16 @@ record!(DailyExit {
     pending_buy: bool,
     carried: bool,
 });
+record!(DailyReductionStep {
+    reason:String, stage:u64, trigger_ns:String, basis_equity:String, trigger_equity:String,
+    threshold_bps:i64, cumulative_close_bps:i64, target_quantity:Option<String>,
+    jumped:bool, carried:bool, reached_ns:Option<String>, filled_ns:Option<String>, filled_quantity:Option<String>,
+});
+record!(DailyReduction {
+    basis_quantity:Option<String>,pending_buy:bool,stages:Vec<DailyReductionStep>,
+});
 record!(EntryControl{
+    daily_reduction:Option<DailyReduction>,
     daily_exit:Option<DailyExit>,
     daily_entries:String,day_open_equity:String,day_high_equity:String,
     consecutive_losses:String,loss_cooldown_remaining:String,
@@ -1357,6 +1366,11 @@ pub(super) enum SignalFilter {
     SecondDrawdownReduce,
     DrawdownReduceJump,
     DrawdownExit,
+    DailyLossReduce,
+    DailyDrawdownReduce,
+    SecondDailyReduce,
+    DailyReduceJump,
+    DailyReduceBelowMinimum,
     DailyLossExit,
     DailyDrawdownExit,
     DrawdownBelowMinimum,
@@ -1430,7 +1444,7 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
-    entry_control_ns:Option<String>,daily_exit_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
+    entry_control_ns:Option<String>,daily_exit_ns:Option<String>,daily_reduction_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,time_exit_ns:Option<String>,
     reentry_ns:Option<String>,
     size_control_ns:Option<String>,

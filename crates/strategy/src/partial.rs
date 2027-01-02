@@ -1,7 +1,7 @@
 //! 单标的净多仓的分档止盈。委托数量和剩余目标量使用同一份冻结网格。
 use crate::{
     callback::{InstrumentContext, InstrumentDecision, StrategyError, StrategyResult},
-    entry::{DrawdownPlan, EntryStatus},
+    entry::{EntryStatus, daily_reached},
     management::{ExitMode, Management, ProfitTrigger},
     weighted::LongAction,
 };
@@ -71,41 +71,105 @@ pub struct Reduction {
     pub remaining: OnlyDecimal,
 }
 
-/// 回撤档位按触线推进，独立于止盈的成交档位。
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// 每种保护独立记档。相同余仓目标按账户回撤、日亏损、日内回撤的顺序归因。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReductionSource {
+    Account,
+    DailyLoss,
+    DailyDrawdown,
+}
+
+impl ReductionSource {
+    pub const ALL: [Self; 3] = [Self::Account, Self::DailyLoss, Self::DailyDrawdown];
+
+    pub fn stages(self) -> [DrawdownStage; 2] {
+        use DrawdownStage::*;
+        match self {
+            Self::Account => [First, Second],
+            Self::DailyLoss => [Loss, SecondLoss],
+            Self::DailyDrawdown => [Intraday, SecondIntraday],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DrawdownStage {
     First,
     Second,
+    Loss,
+    SecondLoss,
+    Intraday,
+    SecondIntraday,
 }
 
 impl DrawdownStage {
-    pub const ALL: [Self; 2] = [Self::First, Self::Second];
+    pub fn source(self) -> ReductionSource {
+        match self {
+            Self::First | Self::Second => ReductionSource::Account,
+            Self::Loss | Self::SecondLoss => ReductionSource::DailyLoss,
+            Self::Intraday | Self::SecondIntraday => ReductionSource::DailyDrawdown,
+        }
+    }
+
+    pub fn number(self) -> usize {
+        if self.source().stages()[0] == self {
+            1
+        } else {
+            2
+        }
+    }
+
+    pub fn minimum_reason(self) -> &'static str {
+        if self.source() == ReductionSource::Account {
+            "drawdown-below-minimum"
+        } else {
+            "daily-reduce-below-minimum"
+        }
+    }
 
     pub fn reason(self) -> &'static str {
         match self {
             Self::First => "drawdown-reduce",
             Self::Second => "drawdown-reduce-2",
+            Self::Loss => "daily-loss-reduce",
+            Self::SecondLoss => "daily-loss-reduce-2",
+            Self::Intraday => "daily-drawdown-reduce",
+            Self::SecondIntraday => "daily-drawdown-reduce-2",
         }
     }
 
     pub fn from_reason(reason: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|s| s.reason() == reason)
+        ReductionSource::ALL
+            .into_iter()
+            .flat_map(ReductionSource::stages)
+            .find(|s| s.reason() == reason)
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct DailyTrigger {
+    pub equity: OnlyDecimal,
+    pub basis: OnlyDecimal,
+    pub threshold_bps: i64,
+    pub close_bps: i64,
 }
 
 #[derive(Debug)]
 pub struct DrawdownStep {
     pub trigger_ns: i64,
+    pub daily: Option<DailyTrigger>,
     pub target: Option<OnlyDecimal>,
     pub reached_ns: Option<i64>,
 }
 
-/// 每轮持仓只固定一次基准。每档记录首次触线和实际达标时刻，不能据此推断成交归属。
+/// 每轮持仓分别固定账户回撤和日内减仓的实仓。日内两种基准共用一个累计卖量基数。
 #[derive(Default, Debug)]
 pub struct DrawdownPosition {
     pub exit_ns: Option<i64>,
     pub before: Option<OnlyDecimal>,
-    steps: [Option<DrawdownStep>; 2],
+    pub daily_before: Option<OnlyDecimal>,
+    daily_exiting: bool,
+    steps: [Option<DrawdownStep>; 6],
     lowest: Option<OnlyDecimal>,
 }
 
@@ -114,50 +178,87 @@ impl DrawdownPosition {
         self.steps[stage as usize].as_ref()
     }
 
-    pub fn deepest(&self) -> Option<DrawdownStage> {
-        DrawdownStage::ALL
-            .into_iter()
-            .rev()
-            .find(|&s| self.step(s).is_some())
-    }
-
-    pub fn jumped(&self) -> bool {
-        self.step(DrawdownStage::First)
-            .zip(self.step(DrawdownStage::Second))
+    pub fn jumped(&self, source: ReductionSource) -> bool {
+        let [first, second] = source.stages();
+        self.step(first)
+            .zip(self.step(second))
             .is_some_and(|(a, b)| a.trigger_ns == b.trigger_ns)
     }
 
     pub fn observe(
         &mut self,
-        plan: DrawdownPlan,
+        rules: Management,
         status: &EntryStatus,
         held: Option<&OnlyDecimal>,
         opening: bool,
         grid: Option<&OnlyStaticLimitRules>,
     ) -> StrategyResult<()> {
-        let Some(held) = held else {
+        if held.is_none() && !opening {
             *self = Self::default();
             return Ok(());
-        };
-        // 只有原买单在途时允许分次增加。终结后，矛盾的快照不能重新扩大应卖量。
-        if self.lowest.as_ref().is_some_and(|q| held > q || opening) {
+        }
+        if self
+            .lowest
+            .as_ref()
+            .is_some_and(|q| opening || held.is_some_and(|h| h > q))
+        {
             return Err(StrategyError::InvalidInput("increased drawdown position"));
         }
-        let d = status
+        let account = rules
             .drawdown
-            .as_ref()
-            .ok_or(StrategyError::InvalidInput("missing drawdown"))?;
-        let exiting = self.exit_ns.is_some() || plan.exit_bps.is_some_and(|line| d.reached(line));
-        // 两档都算完才推进持仓状态。缺少网格或计算失败时，允许用完整输入复核同一收盘。
-        let mut updates = [None, None];
-        if !exiting {
-            for (i, rule) in [plan.reduce, plan.second_reduce].into_iter().enumerate() {
+            .filter(|p| p.protects_position() && held.is_some());
+        let d = status.drawdown.as_ref();
+        if account.is_some() && d.is_none() {
+            return Err(StrategyError::InvalidInput("missing drawdown"));
+        }
+        let exiting = self.exit_ns.is_some()
+            || account
+                .and_then(|p| p.exit_bps)
+                .is_some_and(|line| d.is_some_and(|v| v.reached(line)));
+        // 先算完所有目标再提交，网格缺失时仍能用原收盘复核。原买单终结前只记首次触线。
+        let mut updates = [const { None }; 6];
+        for source in ReductionSource::ALL {
+            let (ladder, base) = match source {
+                ReductionSource::Account => {
+                    let Some(plan) = account else { continue };
+                    ([plan.reduce, plan.second_reduce], None)
+                }
+                ReductionSource::DailyLoss => (rules.daily_loss, Some(&status.day_open)),
+                ReductionSource::DailyDrawdown => (rules.daily_drawdown, Some(&status.day_high)),
+            };
+            let before = if base.is_some() {
+                &self.daily_before
+            } else {
+                &self.before
+            };
+            for (stage, rule) in source.stages().into_iter().zip(ladder) {
                 let Some(rule) = rule else { continue };
-                let trigger_ns = match &self.steps[i] {
-                    None if d.reached(rule.trigger_bps) => status.at_ns,
-                    // 买单在途时先记触线，等原单终结后再按确认实仓固定两档共同的基准。
-                    Some(level) if !opening && self.before.is_none() => level.trigger_ns,
-                    _ => continue,
+                let (trigger_ns, daily) = match self.step(stage) {
+                    Some(level) if !opening && before.is_none() => {
+                        (level.trigger_ns, level.daily.clone())
+                    }
+                    Some(_) => continue,
+                    // 清仓覆盖新档位，但原买单此时终结仍须补齐此前已触发档的实仓证据。
+                    None if exiting || status.daily_exit.is_some() => continue,
+                    None => {
+                        let daily = if let Some(basis) = base {
+                            if !daily_reached(&status.equity, basis, rule.trigger_bps) {
+                                continue;
+                            }
+                            Some(DailyTrigger {
+                                equity: status.equity.clone(),
+                                basis: basis.clone(),
+                                threshold_bps: rule.trigger_bps,
+                                close_bps: rule.close_bps,
+                            })
+                        } else {
+                            if !d.is_some_and(|d| d.reached(rule.trigger_bps)) {
+                                continue;
+                            }
+                            None
+                        };
+                        (status.at_ns, daily)
+                    }
                 };
                 let target = if opening {
                     None
@@ -165,45 +266,70 @@ impl DrawdownPosition {
                     let step = grid
                         .ok_or(StrategyError::InvalidInput("missing drawdown grid"))?
                         .quantity_step();
-                    let basis = self.before.as_ref().unwrap_or(held);
+                    let basis = before
+                        .as_ref()
+                        .or(held)
+                        .ok_or(StrategyError::InvalidInput("missing holding"))?;
                     split_lots(basis, rule.close_bps, step)?.map(|s| s.remaining)
                 };
-                updates[i] = Some(DrawdownStep {
+                updates[stage as usize] = Some(DrawdownStep {
                     trigger_ns,
+                    daily,
                     target,
                     reached_ns: None,
                 });
             }
         }
-        if !opening && self.lowest.as_ref() != Some(held) {
-            self.lowest = Some(held.clone());
+        self.daily_exiting = status.daily_exit.is_some();
+        if !opening && self.lowest.as_ref() != held {
+            self.lowest = held.cloned();
         }
         if exiting {
             self.exit_ns.get_or_insert(status.at_ns);
         }
         for (slot, update) in self.steps.iter_mut().zip(updates) {
-            if update.is_some() {
-                if !opening {
-                    self.before.get_or_insert_with(|| held.clone());
+            if let Some(step) = update {
+                if !opening && let Some(held) = held {
+                    let before = if step.daily.is_some() {
+                        &mut self.daily_before
+                    } else {
+                        &mut self.before
+                    };
+                    before.get_or_insert_with(|| held.clone());
                 }
-                *slot = update;
+                *slot = Some(step);
             }
             let Some(level) = slot else { continue };
-            // 跳档、步长取整为相同目标、其他卖单先成交，均只按实际余仓判断。
-            if level.target.as_ref().is_some_and(|t| held <= t) {
+            if held.zip(level.target.as_ref()).is_some_and(|(h, t)| h <= t) {
                 level.reached_ns.get_or_insert(status.at_ns);
             }
         }
         Ok(())
     }
 
-    /// 已触发且尚未达标。原买单在途时据此撤单，等待实仓基准固定后再调用 split。
+    /// 每种来源取最深档，以最低余仓为准。未固定基准或卖量不足一步的档位排在有效目标之后。
+    pub fn selected(&self) -> Option<DrawdownStage> {
+        if self.exit_ns.is_some() || self.daily_exiting {
+            return None;
+        }
+        ReductionSource::ALL
+            .into_iter()
+            .filter_map(|source| {
+                let (stage, step) = source
+                    .stages()
+                    .into_iter()
+                    .rev()
+                    .find_map(|stage| Some((stage, self.step(stage)?)))?;
+                step.reached_ns
+                    .is_none()
+                    .then_some((stage, step.target.as_ref()))
+            })
+            .min_by_key(|(_, t)| (t.is_none(), t.map(OnlyDecimal::as_big_decimal)))
+            .map(|(stage, _)| stage)
+    }
+
     pub fn needs_reduction(&self) -> bool {
-        self.exit_ns.is_none()
-            && self
-                .deepest()
-                .and_then(|s| self.step(s))
-                .is_some_and(|s| s.reached_ns.is_none())
+        self.selected().is_some()
     }
 
     pub fn split(
@@ -212,12 +338,11 @@ impl DrawdownPosition {
         sell_limit: &OnlyDecimal,
         rules: &OnlyStaticLimitRules,
     ) -> StrategyResult<Option<Reduction>> {
-        if self.before.is_none() || self.lowest.as_ref() != Some(held) {
+        if self.lowest.as_ref() != Some(held) {
             return Err(StrategyError::InvalidInput("unverified drawdown quantity"));
         }
         let Some(target) = self
-            .deepest()
-            .filter(|_| self.exit_ns.is_none())
+            .selected()
             .and_then(|s| self.step(s))
             .and_then(|s| s.target.as_ref())
         else {
@@ -326,6 +451,8 @@ impl InstrumentContext<'_> {
     pub fn should_observe_exit(&self) -> bool {
         (self.params.contains_key("partial_close_bps")
             || self.params.contains_key("drawdown_reduce_bps")
+            || self.params.contains_key("daily_loss_reduce_bps")
+            || self.params.contains_key("daily_drawdown_reduce_bps")
             || self.params.contains_key("drawdown_exit_bps")
             || ["exit_on_daily_loss", "exit_on_daily_drawdown"]
                 .iter()

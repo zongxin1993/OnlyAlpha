@@ -101,6 +101,12 @@ pub struct DrawdownState {
     equity: OnlyDecimal,
 }
 
+pub(crate) fn daily_reached(equity: &OnlyDecimal, base: &OnlyDecimal, bps: i64) -> bool {
+    base.is_negative()
+        || base.is_zero()
+        || equity.as_big_decimal() * 10000_i64 <= base.as_big_decimal() * (10000 - bps)
+}
+
 impl DrawdownState {
     pub(crate) fn reached(&self, bps: i64) -> bool {
         self.equity.as_big_decimal() * 10000_i64 <= self.high.as_big_decimal() * (10000 - bps)
@@ -278,8 +284,17 @@ impl Management {
         self.drawdown.is_some() || self.loss_sizes[0].is_some() || self.reentry.controls_size()
     }
 
+    pub fn has_daily_reduction(self) -> bool {
+        self.daily_loss[0].is_some() || self.daily_drawdown[0].is_some()
+    }
+
+    pub fn protects_position(self) -> bool {
+        self.has_daily_reduction() || self.drawdown.is_some_and(|p| p.protects_position())
+    }
+
     pub fn manages_entries(self) -> bool {
-        self.max_daily_entries.is_some()
+        self.has_daily_reduction()
+            || self.max_daily_entries.is_some()
             || self.max_daily_loss_bps.is_some()
             || self.max_daily_drawdown_bps.is_some()
             || self.max_consecutive_losses.is_some()
@@ -303,6 +318,7 @@ pub struct DailyExit {
 pub struct EntryStatus {
     pub at_ns: i64,
     pub daily_entries: i64,
+    pub(crate) equity: OnlyDecimal,
     pub day_open: OnlyDecimal,
     pub day_high: OnlyDecimal,
     pub daily_exit: Option<DailyExit>,
@@ -417,9 +433,7 @@ impl EntryClock {
         ] {
             if let Some(bps) = limit
                 && (today.is_some_and(|s| s.active.contains(&reason))
-                    || base.is_negative()
-                    || base.is_zero()
-                    || equity.as_big_decimal() * 10000_i64 <= base.as_big_decimal() * (10000 - bps))
+                    || daily_reached(equity, base, bps))
             {
                 active.push(reason);
                 if enabled && exposed && daily_exit.is_none() {
@@ -522,6 +536,7 @@ impl EntryClock {
         Ok(self.last.insert(EntryStatus {
             at_ns,
             daily_entries,
+            equity: equity.clone(),
             day_open: day_open.clone(),
             day_high: day_high.clone(),
             daily_exit,

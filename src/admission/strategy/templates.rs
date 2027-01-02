@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 58] = [
+const CATALOG: [(&str, &str); 64] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -57,6 +57,12 @@ const CATALOG: [(&str, &str); 58] = [
     ("drawdown_reduce_jump", "权益回撤跳档减仓"),
     ("drawdown_reduce_ladder_exit", "权益回撤两档减仓后清仓"),
     ("drawdown_reduce_mixed", "分批止盈后按权益回撤逐档减仓"),
+    ("daily_loss_reduce", "日亏损触线减仓"),
+    ("daily_drawdown_reduce", "日内权益回撤减仓"),
+    ("daily_loss_reduce_ladder", "日亏损两档累计减仓"),
+    ("daily_drawdown_reduce_ladder", "日内权益回撤两档累计减仓"),
+    ("daily_reduce_exit", "日亏损先减仓再清仓"),
+    ("daily_reduce_mixed", "分批止盈与日内和账户回撤联合减仓"),
     ("daily_loss_exit", "日亏损触线清仓"),
     ("daily_drawdown_exit", "日内权益回撤清仓"),
     ("daily_risk_exit", "日亏损与日内回撤联合清仓"),
@@ -126,6 +132,12 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_reduce_ladder_exit"
         | "drawdown_reduce_mixed"
         | "drawdown_exit_recovery"
+        | "daily_loss_reduce"
+        | "daily_drawdown_reduce"
+        | "daily_loss_reduce_ladder"
+        | "daily_drawdown_reduce_ladder"
+        | "daily_reduce_exit"
+        | "daily_reduce_mixed"
         | "daily_loss_exit"
         | "daily_drawdown_exit"
         | "daily_risk_exit"
@@ -299,7 +311,13 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             }
         }
         match variant {
-            "daily_loss_exit"
+            "daily_loss_reduce"
+            | "daily_drawdown_reduce"
+            | "daily_loss_reduce_ladder"
+            | "daily_drawdown_reduce_ladder"
+            | "daily_reduce_exit"
+            | "daily_reduce_mixed"
+            | "daily_loss_exit"
             | "daily_drawdown_exit"
             | "daily_risk_exit"
             | "daily_exit_recovery" => {
@@ -307,14 +325,68 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
                 params["buy_offset_bps"] = integer(1);
                 params["sell_offset_bps"] = integer(-2);
                 params["conditions"]["exit"]["confirm_bars"] = json!(10);
-                params["max_daily_entries"] = integer(2);
-                if matches!(variant, "daily_loss_exit" | "daily_risk_exit") {
+                let spot = market == "BINANCE_SPOT";
+                let loss = matches!(
+                    variant,
+                    "daily_loss_reduce" | "daily_loss_reduce_ladder" | "daily_reduce_exit"
+                );
+                let mixed = variant == "daily_reduce_mixed";
+                let intraday = mixed
+                    || matches!(
+                        variant,
+                        "daily_drawdown_reduce" | "daily_drawdown_reduce_ladder"
+                    );
+                if !loss && !intraday {
+                    params["max_daily_entries"] = integer(2);
+                }
+                if loss || matches!(variant, "daily_loss_exit" | "daily_risk_exit") {
                     params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
                     params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
-                    params["max_daily_loss_bps"] = integer(1);
+                }
+                if loss {
+                    params["daily_loss_reduce_bps"] = integer(1);
+                    params["daily_loss_reduce_close_bps"] = integer(3000);
+                    if variant == "daily_loss_reduce_ladder" {
+                        params["second_daily_loss_reduce_bps"] = integer(if spot { 2 } else { 3 });
+                        params["second_daily_loss_reduce_close_bps"] = integer(6000);
+                    }
+                }
+                if matches!(
+                    variant,
+                    "daily_loss_exit" | "daily_risk_exit" | "daily_reduce_exit"
+                ) {
+                    params["max_daily_loss_bps"] =
+                        integer(if loss { if spot { 2 } else { 4 } } else { 1 });
                     params["exit_on_daily_loss"] = integer(1);
                 }
-                if variant != "daily_loss_exit" {
+                if intraday {
+                    if spot {
+                        params[key] = json!({"decimal":"0.02"});
+                    }
+                    // 永续先计入入场手续费，混合模板留出止盈后跨两档的空间。
+                    let (first, second) = match (spot, mixed) {
+                        (true, true) => (1, 2),
+                        (false, true) => (3, 4),
+                        (true, false) => (2, 4),
+                        (false, false) => (3, 5),
+                    };
+                    params["daily_drawdown_reduce_bps"] = integer(first);
+                    params["daily_drawdown_reduce_close_bps"] = integer(3000);
+                    if variant == "daily_drawdown_reduce_ladder" || mixed {
+                        params["second_daily_drawdown_reduce_bps"] = integer(second);
+                        params["second_daily_drawdown_reduce_close_bps"] = integer(6000);
+                    }
+                    if mixed {
+                        params["partial_take_profit_bps"] = integer(8);
+                        params["partial_close_bps"] = integer(if spot { 2000 } else { 1000 });
+                        params["drawdown_trigger_bps"] = integer(1);
+                        params["drawdown_size_bps"] = integer(8000);
+                        params["drawdown_reduce_bps"] = integer(second);
+                        params["drawdown_reduce_close_bps"] = integer(4000);
+                        params["daily_loss_reduce_bps"] = integer(first);
+                        params["daily_loss_reduce_close_bps"] = integer(3000);
+                    }
+                } else if !loss && variant != "daily_loss_exit" {
                     let threshold = if market == "BINANCE_USDM" && variant != "daily_risk_exit" {
                         3
                     } else {

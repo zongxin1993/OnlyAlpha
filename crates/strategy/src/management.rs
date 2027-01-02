@@ -17,7 +17,7 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 98] = [
+pub const PARAMETERS: [&str; 106] = [
     "drawdown_reduce_bps",
     "drawdown_reduce_close_bps",
     "second_drawdown_reduce_bps",
@@ -94,6 +94,14 @@ pub const PARAMETERS: [&str; 98] = [
     "second_partial_close_bps",
     "breakeven_after_partial",
     "trailing_after_partial",
+    "daily_loss_reduce_bps",
+    "daily_loss_reduce_close_bps",
+    "second_daily_loss_reduce_bps",
+    "second_daily_loss_reduce_close_bps",
+    "daily_drawdown_reduce_bps",
+    "daily_drawdown_reduce_close_bps",
+    "second_daily_drawdown_reduce_bps",
+    "second_daily_drawdown_reduce_close_bps",
     "max_daily_entries",
     "max_daily_loss_bps",
     "max_daily_drawdown_bps",
@@ -187,6 +195,8 @@ pub struct Management {
     pub second_partial: Option<PartialExit>,
     pub breakeven_after_partial: Option<PartialStage>,
     pub trailing_after_partial: Option<PartialStage>,
+    pub daily_loss: [Option<crate::entry::DrawdownReduction>; 2],
+    pub daily_drawdown: [Option<crate::entry::DrawdownReduction>; 2],
     pub max_daily_entries: Option<i64>,
     pub max_daily_loss_bps: Option<i64>,
     pub max_daily_drawdown_bps: Option<i64>,
@@ -257,6 +267,10 @@ impl Management {
                     | "second_drawdown_restore_bps"
                     | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
+                    | "daily_loss_reduce_bps"
+                    | "second_daily_loss_reduce_bps"
+                    | "daily_drawdown_reduce_bps"
+                    | "second_daily_drawdown_reduce_bps"
                     | "drawdown_reduce_bps"
                     | "second_drawdown_reduce_bps"
                     | "drawdown_exit_bps"
@@ -279,6 +293,10 @@ impl Management {
                     | "second_loss_size_bps"
                     | "drawdown_size_bps"
                     | "drawdown_probe_size_bps"
+                    | "daily_loss_reduce_close_bps"
+                    | "second_daily_loss_reduce_close_bps"
+                    | "daily_drawdown_reduce_close_bps"
+                    | "second_daily_drawdown_reduce_close_bps"
                     | "drawdown_reduce_close_bps"
                     | "second_drawdown_reduce_close_bps"
                     | "second_drawdown_size_bps"
@@ -473,6 +491,51 @@ impl Management {
                 "daily exit requires its daily limit",
             ));
         }
+        let reduction = |line, size| -> StrategyResult<_> {
+            match (read(line)?, read(size)?) {
+                (None, None) => Ok(None),
+                (Some(trigger_bps), Some(close_bps)) => Ok(Some(crate::entry::DrawdownReduction {
+                    trigger_bps,
+                    close_bps,
+                })),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "incomplete drawdown reduction",
+                )),
+            }
+        };
+        let ladder = |(first, size), (second, more), exit| -> StrategyResult<_> {
+            let a = reduction(first, size)?;
+            let b = reduction(second, more)?;
+            if b.is_some_and(|s| {
+                a.is_none_or(|r| s.trigger_bps <= r.trigger_bps || s.close_bps <= r.close_bps)
+            }) || b
+                .or(a)
+                .zip(exit)
+                .is_some_and(|(r, limit)| r.trigger_bps >= limit)
+            {
+                return Err(StrategyError::InvalidDefinition("invalid reduction ladder"));
+            }
+            Ok([a, b])
+        };
+        let daily_loss = ladder(
+            ("daily_loss_reduce_bps", "daily_loss_reduce_close_bps"),
+            (
+                "second_daily_loss_reduce_bps",
+                "second_daily_loss_reduce_close_bps",
+            ),
+            max_daily_loss_bps.filter(|_| exit_on_daily_loss),
+        )?;
+        let daily_drawdown = ladder(
+            (
+                "daily_drawdown_reduce_bps",
+                "daily_drawdown_reduce_close_bps",
+            ),
+            (
+                "second_daily_drawdown_reduce_bps",
+                "second_daily_drawdown_reduce_close_bps",
+            ),
+            max_daily_drawdown_bps.filter(|_| exit_on_daily_drawdown),
+        )?;
         let drawdown = {
             let tier = |trigger, size, restore, default| -> StrategyResult<_> {
                 match (read(trigger)?, read(size)?, read(restore)?) {
@@ -502,33 +565,16 @@ impl Management {
                 first.map_or(0, |v| v.trigger_bps),
             )?;
             let confirm = read("drawdown_restore_confirm_bars")?;
-            let reduction = |line, size| -> StrategyResult<_> {
-                match (read(line)?, read(size)?) {
-                    (None, None) => Ok(None),
-                    (Some(trigger_bps), Some(close_bps)) => {
-                        Ok(Some(crate::entry::DrawdownReduction {
-                            trigger_bps,
-                            close_bps,
-                        }))
-                    }
-                    _ => Err(StrategyError::InvalidDefinition(
-                        "incomplete drawdown reduction",
-                    )),
-                }
-            };
-            let reduce = reduction("drawdown_reduce_bps", "drawdown_reduce_close_bps")?;
-            let second_reduce = reduction(
-                "second_drawdown_reduce_bps",
-                "second_drawdown_reduce_close_bps",
-            )?;
             let exit_bps = read("drawdown_exit_bps")?;
-            if second_reduce.is_some_and(|s| {
-                reduce.is_none_or(|r| s.trigger_bps <= r.trigger_bps || s.close_bps <= r.close_bps)
-            }) || second_reduce
-                .or(reduce)
-                .zip(exit_bps)
-                .is_some_and(|(r, exit)| r.trigger_bps >= exit)
-                || (first.is_none() && (reduce.is_some() || exit_bps.is_some()))
+            let [reduce, second_reduce] = ladder(
+                ("drawdown_reduce_bps", "drawdown_reduce_close_bps"),
+                (
+                    "second_drawdown_reduce_bps",
+                    "second_drawdown_reduce_close_bps",
+                ),
+                exit_bps,
+            )?;
+            if (first.is_none() && (reduce.is_some() || exit_bps.is_some()))
                 || (exit_bps.is_none()
                     && !exit_on_daily_loss
                     && !exit_on_daily_drawdown
@@ -663,6 +709,8 @@ impl Management {
                 (Some(start), Some(end)) if start != end => Some((start, end)),
                 _ => return Err(StrategyError::InvalidDefinition("invalid UTC entry window")),
             },
+            daily_loss,
+            daily_drawdown,
             max_daily_entries: read("max_daily_entries")?,
             max_daily_loss_bps,
             max_daily_drawdown_bps,
@@ -841,6 +889,7 @@ impl Management {
     pub fn needs_price(self) -> bool {
         self.reentry.enabled()
             || self.controls_size()
+            || self.has_daily_reduction()
             || self.partial.is_some()
             || self.take_profit.is_some()
             || self.stop_loss_bps.is_some()
@@ -1201,7 +1250,10 @@ impl OrderClock {
         });
         // 从首次见单开始核对。原买单分次成交时，等原单结束后再固定初仓。
         let uses_r = rules.uses_r();
-        let single_entry = rules.partial.is_some() || uses_r || rules.controls_size();
+        let single_entry = rules.partial.is_some()
+            || uses_r
+            || rules.controls_size()
+            || rules.has_daily_reduction();
         if single_entry && let Some(buy) = opening {
             let matches_position = match long {
                 Some(p) => &buy.filled_quantity == p.quantity(),
@@ -1245,7 +1297,8 @@ impl OrderClock {
         if rules.reentry.tracks_exit() && !self.reentry.prepared(minute_time()?) {
             return Err(StrategyError::InvalidInput("missing reentry observation"));
         }
-        let guarded = rules.exit_on_daily_loss
+        let guarded = rules.has_daily_reduction()
+            || rules.exit_on_daily_loss
             || rules.exit_on_daily_drawdown
             || rules
                 .drawdown
@@ -1260,9 +1313,9 @@ impl OrderClock {
                 }),
                 ctx.open_orders.iter().any(|o| !o.reduces_exposure),
             )?;
-            if let Some(plan) = rules.drawdown.filter(|p| p.protects_position()) {
+            if rules.protects_position() {
                 self.drawdown_position.observe(
-                    plan,
+                    rules,
                     status,
                     long.map(|p| p.quantity()),
                     opening.is_some(),
@@ -1462,12 +1515,16 @@ impl OrderClock {
                 pending.cancelling = true;
                 return Ok(InstrumentDecision::cancel_entry());
             }
-            // 现货目标量会扣除在途量。合约直接返回订单，日内清仓等待原卖单时不能再发一单。
-            if daily_exit.is_some()
+            // 现货目标量会扣除在途量。合约直接返回订单，即使其他保护接管或减仓已达标，也须等原整仓单终结。
+            if (daily_exit.is_some() || rules.has_daily_reduction())
                 && order.reduces_exposure
                 && execution.is_some_and(|e| e.reduces_exposure())
             {
-                return InstrumentDecision::hold("daily-exit-pending");
+                return InstrumentDecision::hold(if daily_exit.is_some() {
+                    "daily-exit-pending"
+                } else {
+                    "sell-pending"
+                });
             }
             return match blocked {
                 Some(reason) => InstrumentDecision::hold(reason),
@@ -1518,7 +1575,7 @@ impl OrderClock {
         }
         let mut minimum = None;
         if let Some(p) = long
-            && self.drawdown_position.needs_reduction()
+            && let Some(stage) = self.drawdown_position.selected()
             && !exiting
         {
             let grid = ctx
@@ -1528,17 +1585,13 @@ impl OrderClock {
                 .ok_or(BAD_PRICE)?;
             let limit = ctx.limit_price(OnlyOrderSide::Sell)?;
             if let Some(change) = self.drawdown_position.split(p.quantity(), &limit, grid)? {
-                let stage = self
-                    .drawdown_position
-                    .deepest()
-                    .ok_or(StrategyError::InvalidInput("missing drawdown stage"))?;
                 return change.decision(stage.reason(), self.mode, ctx);
             }
             // 回撤卖量不足下限时仍保留原生减仓，或继续检查独立止盈。
             if reducing {
                 return Ok(decision);
             }
-            minimum = Some("drawdown-below-minimum");
+            minimum = Some(stage.minimum_reason());
         }
         if let (Some(p), Some(state)) = (long, self.partial.as_mut())
             // 数量异常回升时不能按回升后的持仓重复卖出。

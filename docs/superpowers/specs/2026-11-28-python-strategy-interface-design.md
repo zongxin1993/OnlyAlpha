@@ -78,6 +78,8 @@
 
 [账户回撤减仓与清仓](../../manual-backtest-strategy-validation.md#账户回撤减仓与清仓)同样由宿主处理。两种语言都可在首档配置上追加 `second_drawdown_reduce_bps` 和 `second_drawdown_reduce_close_bps`。后者指定相对首次触线实仓基准的累计卖出比例。宿主只按最深档目标卖出差额，两种语言的回调均无需自行统计回撤或重复下单。减仓单在途时继续通过 `should_observe_exit` 传递全平信号。
 
+[日内减仓](../../manual-backtest-strategy-validation.md#日内减仓)由宿主按冻结参数执行。`daily_loss_reduce_bps` 与 `daily_loss_reduce_close_bps` 控制日亏损首档，换用 `daily_drawdown` 前缀按当日最高权益判断。两类参数均可加 `second_` 前缀配置累计卖量更大的二档。Python 和 Rust 回调均由宿主管理原单等待、目标余仓、量步和清仓优先级。
+
 [日内清仓与恢复](../../manual-backtest-strategy-validation.md#日内清仓与恢复)由宿主使用账户总权益执行。`exit_on_daily_loss`、`exit_on_daily_drawdown` 复用对应开仓限制的基点，开启后按实际持仓清仓。作者无需在回调中自行计算日初权益、跨日撤单或补单。
 
 条件策略的 Python 与 Rust 示例都只返回当前意图。使用 `ema_daily` 或 `macd_session` 时，作者无需在回调中累计盈亏或重建跨日状态。Runtime 在同一订单管理步骤按冻结的[开仓限制](../../strategy.md#分钟回测策略)决定是否保留买入意图或发起撤单。平仓意图不受这些限制影响。

@@ -920,7 +920,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
             assert_eq!(schemas["SignalFilter"]["enum"], json!([
                     "ALL", "OPEN", "CLOSE", "FILLED", "UNFILLED", "NO_ORDER",
                     "CANCELLED", "EXPIRED", "REJECTED", "PENDING_TIMEOUT", "REVERSE_ENTRY",
-                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","PROFIT_LOCK","PROFIT_GIVEBACK","PROGRESS_TIMEOUT","PROFIT_STAGNATION","PARTIAL_TIMEOUT","REENTRY_BLOCKED","REENTRY_RELEASED","SIZE_REDUCED","SIZE_RESTORED","SIZE_BELOW_MINIMUM","DRAWDOWN_REDUCED","DRAWDOWN_RESTORED","DRAWDOWN_ACTIVE","EQUITY_NEW_HIGH","DRAWDOWN_PAUSED","DRAWDOWN_PROBE","DRAWDOWN_REPAUSED","DRAWDOWN_RESUMED","DRAWDOWN_REDUCE","SECOND_DRAWDOWN_REDUCE","DRAWDOWN_REDUCE_JUMP","DRAWDOWN_EXIT","DAILY_LOSS_EXIT","DAILY_DRAWDOWN_EXIT","DRAWDOWN_BELOW_MINIMUM","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
+                    "TAKE_PROFIT", "STOP_LOSS", "TRAILING_STOP","BREAKEVEN_STOP","PROFIT_LOCK","PROFIT_GIVEBACK","PROGRESS_TIMEOUT","PROFIT_STAGNATION","PARTIAL_TIMEOUT","REENTRY_BLOCKED","REENTRY_RELEASED","SIZE_REDUCED","SIZE_RESTORED","SIZE_BELOW_MINIMUM","DRAWDOWN_REDUCED","DRAWDOWN_RESTORED","DRAWDOWN_ACTIVE","EQUITY_NEW_HIGH","DRAWDOWN_PAUSED","DRAWDOWN_PROBE","DRAWDOWN_REPAUSED","DRAWDOWN_RESUMED","DRAWDOWN_REDUCE","SECOND_DRAWDOWN_REDUCE","DRAWDOWN_REDUCE_JUMP","DRAWDOWN_EXIT","DAILY_LOSS_REDUCE","DAILY_DRAWDOWN_REDUCE","SECOND_DAILY_REDUCE","DAILY_REDUCE_JUMP","DAILY_REDUCE_BELOW_MINIMUM","DAILY_LOSS_EXIT","DAILY_DRAWDOWN_EXIT","DRAWDOWN_BELOW_MINIMUM","COOLDOWN","MAX_HOLDING", "SIGNAL_EXIT",
                     "ENTRY_RISK","ENTRY_BLOCKED","ENTRY_RESUMED","PARTIAL_TAKE_PROFIT","SECOND_PARTIAL_TAKE_PROFIT","PARTIAL_EXIT_CANCEL"
                 ]));
             fields("SignalSummary", &[
@@ -1278,7 +1278,9 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     fields("DrawdownPause",&["phase","paused_ns","pause_equity","remaining_bars","probe_count","probe_size_bps","probe_binding","probe_opened_ns","probe_closed_ns","probe_pnl","repaused_ns","resumed_ns"]);
     fields("PositionManagement",&["size_control","drawdown_control","reentry","time_exit","profit_lock","risk_progress","partial_exit","entry_control","equity","close","position_quantity","average_cost","held_bars","peak_close","stop_loss","take_profit","trailing_stop","cooldown_remaining","target_notional","entry_atr","breakeven_stop","effective_stop","risk_budget","max_position_bps","planned_stop","planned_risk"]);
     fields("DailyExit",&["reason","trigger_ns","trigger_equity","basis_equity","threshold_bps","pending_buy","carried"]);
-    fields("EntryControl", &["daily_exit","daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
+    fields("DailyReductionStep",&["reason","stage","trigger_ns","basis_equity","trigger_equity","threshold_bps","cumulative_close_bps","target_quantity","jumped","carried","reached_ns","filled_ns","filled_quantity"]);
+    fields("DailyReduction",&["basis_quantity","pending_buy","stages"]);
+    fields("EntryControl", &["daily_reduction","daily_exit","daily_entries","day_open_equity","day_high_equity","consecutive_losses","loss_cooldown_remaining",
         "active_rules","started_rules","ended_rules","paused_since_ns","resumed","blocked","cancel_requested"]);
     fields("EntryControlTotals", &["pauses","paused_bars","resumptions","blocked_entries","cancel_requests"]);
     fields("StrategyRisk", &["overall","max_consecutive_losses","by_exit","entry_control","partial_exit_count"]);
@@ -1288,7 +1290,7 @@ fn exported_contract_is_canonical_and_contains_only_public_operations() {
     assert_eq!(schemas["ConditionOp"]["enum"],json!(["GT","GE","LT","LE","CROSS_ABOVE","CROSS_BELOW"]));
     assert_eq!(schemas["ConditionMode"]["enum"],json!(["ALL","ANY"]));
     fields("BacktestDivergence", &[
-        "entry_control_ns","daily_exit_ns","partial_exit_ns","risk_progress_ns","time_exit_ns","reentry_ns","size_control_ns","drawdown_control_ns","drawdown_pause_ns","drawdown_probe_ns","drawdown_position_ns","sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
+        "entry_control_ns","daily_exit_ns","daily_reduction_ns","partial_exit_ns","risk_progress_ns","time_exit_ns","reentry_ns","size_control_ns","drawdown_control_ns","drawdown_pause_ns","drawdown_probe_ns","drawdown_position_ns","sizing_ns","protection_ns","condition_ns","condition","position","cycle","signal","signal_ns", "order_ns", "terminal_ns", "trade_ns", "position_ns", "fee_ns", "nav_ns",
     ]);
     fields(
         "BacktestSignalRow",&["conditions","management","lifecycle","timestamp_ns","factors","reason","target_quantity","action","order_id","order_status","order_quantity","limit_price","wait_ns","unfilled_reason","trades"]);
