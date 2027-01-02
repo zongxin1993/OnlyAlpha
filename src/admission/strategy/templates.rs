@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 64] = [
+const CATALOG: [(&str, &str); 70] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -57,6 +57,15 @@ const CATALOG: [(&str, &str); 64] = [
     ("drawdown_reduce_jump", "权益回撤跳档减仓"),
     ("drawdown_reduce_ladder_exit", "权益回撤两档减仓后清仓"),
     ("drawdown_reduce_mixed", "分批止盈后按权益回撤逐档减仓"),
+    ("daily_loss_size", "日亏损后减半开仓"),
+    ("daily_drawdown_size", "日内回撤后减半开仓"),
+    ("daily_loss_size_ladder", "日亏损两档缩减开仓金额"),
+    ("daily_drawdown_size_ladder", "日内回撤两档缩减开仓数量"),
+    ("daily_size_restore", "日亏损缩量后换日恢复权益比例"),
+    (
+        "daily_size_mixed",
+        "日内缩量与连亏和账户回撤共同限制风险预算",
+    ),
     ("daily_loss_reduce", "日亏损触线减仓"),
     ("daily_drawdown_reduce", "日内权益回撤减仓"),
     ("daily_loss_reduce_ladder", "日亏损两档累计减仓"),
@@ -132,6 +141,12 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_reduce_ladder_exit"
         | "drawdown_reduce_mixed"
         | "drawdown_exit_recovery"
+        | "daily_loss_size"
+        | "daily_drawdown_size"
+        | "daily_loss_size_ladder"
+        | "daily_drawdown_size_ladder"
+        | "daily_size_restore"
+        | "daily_size_mixed"
         | "daily_loss_reduce"
         | "daily_drawdown_reduce"
         | "daily_loss_reduce_ladder"
@@ -311,6 +326,61 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             }
         }
         match variant {
+            "daily_loss_size"
+            | "daily_drawdown_size"
+            | "daily_loss_size_ladder"
+            | "daily_drawdown_size_ladder"
+            | "daily_size_restore"
+            | "daily_size_mixed" => {
+                let spot = market == "BINANCE_SPOT";
+                let from_high = variant.starts_with("daily_drawdown_");
+                // 00:00 收盘只更新新日基准，避免三日窗口末端再挂一笔无下一开盘的买单。
+                params["entry_start_minute"] = integer(1);
+                params["entry_end_minute"] = integer(1440);
+                params["max_daily_entries"] = integer(2);
+                params["max_holding_bars"] = integer(if from_high { 10 } else { 2 });
+                params["buy_offset_bps"] = integer(1);
+                params["sell_offset_bps"] = integer(-2);
+                params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                if !from_high {
+                    params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                    params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                    params["daily_loss_trigger_bps"] = integer(1);
+                    params["daily_loss_size_bps"] = integer(5000);
+                } else {
+                    params["daily_drawdown_trigger_bps"] = integer(if spot { 2 } else { 3 });
+                    params["daily_drawdown_size_bps"] = integer(5000);
+                }
+                params[key] = match variant {
+                    "daily_loss_size_ladder" => {
+                        params["daily_loss_size_bps"] = integer(7500);
+                        params["second_daily_loss_trigger_bps"] = integer(if spot { 2 } else { 3 });
+                        params["second_daily_loss_size_bps"] = integer(4000);
+                        json!({"notional":"600"})
+                    }
+                    "daily_drawdown_size_ladder" => {
+                        params["daily_drawdown_size_bps"] = integer(7500);
+                        params["second_daily_drawdown_trigger_bps"] =
+                            integer(if spot { 3 } else { 4 });
+                        params["second_daily_drawdown_size_bps"] = integer(4000);
+                        json!({"decimal":if spot {"0.02"} else {"0.01"}})
+                    }
+                    "daily_size_restore" => json!({"equity_bps":"4000"}),
+                    "daily_size_mixed" => {
+                        params["daily_drawdown_trigger_bps"] = integer(1);
+                        params["daily_drawdown_size_bps"] = integer(5000);
+                        params["loss_size_after"] = integer(1);
+                        params["loss_size_bps"] = integer(7500);
+                        params["drawdown_trigger_bps"] = integer(1);
+                        params["drawdown_size_bps"] = integer(6000);
+                        params["stop_loss_bps"] = integer(5);
+                        params["max_position_bps"] = integer(4000);
+                        json!({"risk_bps":"2"})
+                    }
+                    _ if from_high && spot => json!({"decimal":"0.02"}),
+                    _ => json!({"decimal":"0.01"}),
+                };
+            }
             "daily_loss_reduce"
             | "daily_drawdown_reduce"
             | "daily_loss_reduce_ladder"

@@ -577,8 +577,17 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                 ("quantity".into(), size.clone()),
                 ("target_quantity".into(), size),
             ]);
-            for pause in [false, true] {
+            for (pause, daily) in [
+                (false, None),
+                (true, None),
+                (false, Some("daily_loss")),
+                (true, Some("daily_drawdown")),
+            ] {
                 let mut params = params.clone();
+                if let Some(source) = daily {
+                    params.insert(format!("{source}_trigger_bps"), Integer(1000));
+                    params.insert(format!("{source}_size_bps"), Integer(4000));
+                }
                 if pause {
                     params.extend([
                         ("drawdown_pause_bps".into(), Integer(1000)),
@@ -643,7 +652,11 @@ fn drawdown_sizes_only_an_eligible_flat_entry_in_both_markets() {
                                 actual
                                     .quantity()
                                     .or_else(|| actual.order_intent()?.contract_quantity()),
-                                Some(&q(if pause { probe } else { expected }))
+                                Some(&q(if pause || daily.is_some() {
+                                    probe
+                                } else {
+                                    expected
+                                }))
                             ),
                             _ => assert_eq!(actual.reason(), "wait"),
                         }

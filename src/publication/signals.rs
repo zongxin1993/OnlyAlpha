@@ -153,6 +153,10 @@ struct Totals {
 impl Totals {
     fn observe(&mut self, row: &Value, filter: &str) -> Result<bool> {
         self.bars += 1;
+        let daily = &row["management"]["size_control"]["daily"];
+        let raised = |name: &str| {
+            !row["timestamp_ns"].is_null() && daily[name]["trigger_ns"] == row["timestamp_ns"]
+        };
         let pause = &row["management"]["drawdown_control"]["pause"];
         let now = |key: &str| !row["timestamp_ns"].is_null() && pause[key] == row["timestamp_ns"];
         let filled = row["order_status"] == "FILLED";
@@ -205,6 +209,13 @@ impl Totals {
             "PROGRESS_TIMEOUT" => row["reason"] == "progress-timeout",
             "PROFIT_STAGNATION" => row["reason"] == "profit-stagnation",
             "PARTIAL_TIMEOUT" => row["reason"] == "partial-timeout",
+            "DAILY_LOSS_SIZE" => raised("loss"),
+            "DAILY_DRAWDOWN_SIZE" => raised("drawdown"),
+            "DAILY_SIZE_JUMP" => ["loss", "drawdown"]
+                .iter()
+                .any(|key| raised(key) && daily[key]["jumped"] == true),
+            "DAILY_SIZE_ACTIVE" => !daily["loss"].is_null() || !daily["drawdown"].is_null(),
+            "DAILY_SIZE_RESTORED" => daily["restored"] == true,
             "SIZE_REDUCED" => row["management"]["size_control"]["reduced"] == true,
             "SIZE_RESTORED" => row["management"]["size_control"]["restored"] == true,
             "SIZE_BELOW_MINIMUM" => row["management"]["size_control"]["below_minimum"] == true,
@@ -1025,12 +1036,24 @@ impl HoldingTrace {
                         "restored_ns":d.restored_ns.map(|v|v.to_string())
                     });
                 }
+                let loss = control.daily_loss_bps == Some(bps);
+                let drawdown = control.daily_drawdown_bps == Some(bps);
+                let shared = [
+                    control.exit_bps,
+                    control.loss_bps,
+                    control.drawdown_bps,
+                    control.probe_bps,
+                ]
+                .contains(&Some(bps));
                 let source = match (
                     control.exit_bps == Some(bps),
                     control.loss_bps == Some(bps),
                     control.drawdown_bps == Some(bps),
                 ) {
                     _ if bps == 10000 => None,
+                    _ if (loss && drawdown) || ((loss || drawdown) && shared) => Some("MULTIPLE"),
+                    _ if loss => Some("DAILY_LOSS"),
+                    _ if drawdown => Some("DAILY_DRAWDOWN"),
                     (true, false, false) => Some("EXIT"),
                     (false, true, false) => Some("LOSS"),
                     (true, true, false) => Some("BOTH"),
@@ -1041,7 +1064,21 @@ impl HoldingTrace {
                     (false, false, false) if control.probe_bps == Some(bps) => Some("PROBE"),
                     _ => return Err(Error::Integrity),
                 };
+                let daily = rules.has_daily_size().then(|| {
+                    let tier = |hit: &onlyalpha_strategy::entry::DailySizeHit| {
+                        json!({
+                            "stage":hit.stage,"trigger_ns":hit.trigger_ns.to_string(),
+                            "basis_equity":show(&hit.basis),"trigger_equity":show(&hit.equity),
+                            "threshold_bps":hit.tier.trigger_bps,"size_bps":hit.tier.size_bps,
+                            "jumped":hit.jumped,"binding":hit.tier.size_bps == bps,
+                        })
+                    };
+                    json!({"loss":state.daily_size.loss.as_ref().map(tier),
+                           "drawdown":state.daily_size.drawdown.as_ref().map(tier),
+                           "restored":state.daily_size.restored})
+                });
                 size_control = json!({
+                    "daily":daily,
                     "loss_stage":state.loss_stage,"consecutive_losses":state.consecutive_losses.to_string(),
                     "exit_reason":self.size_exit,
                     "exit_bps":control.exit_bps,"loss_bps":control.loss_bps,"effective_bps":bps,

@@ -699,6 +699,12 @@
               "null"
             ]
           },
+          "daily_size_ns": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drawdown_control_ns": {
             "type": [
               "string",
@@ -840,6 +846,7 @@
           "cycle",
           "daily_exit_ns",
           "daily_reduction_ns",
+          "daily_size_ns",
           "drawdown_control_ns",
           "drawdown_pause_ns",
           "drawdown_position_ns",
@@ -2885,6 +2892,84 @@
           "reason",
           "stage",
           "target_quantity",
+          "threshold_bps",
+          "trigger_equity",
+          "trigger_ns"
+        ],
+        "type": "object"
+      },
+      "DailySize": {
+        "additionalProperties": false,
+        "properties": {
+          "drawdown": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailySizeHit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "loss": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailySizeHit"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "restored": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "drawdown",
+          "loss",
+          "restored"
+        ],
+        "type": "object"
+      },
+      "DailySizeHit": {
+        "additionalProperties": false,
+        "properties": {
+          "basis_equity": {
+            "type": "string"
+          },
+          "binding": {
+            "type": "boolean"
+          },
+          "jumped": {
+            "type": "boolean"
+          },
+          "size_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "stage": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "threshold_bps": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "trigger_equity": {
+            "type": "string"
+          },
+          "trigger_ns": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "basis_equity",
+          "binding",
+          "jumped",
+          "size_bps",
+          "stage",
           "threshold_bps",
           "trigger_equity",
           "trigger_ns"
@@ -6839,6 +6924,11 @@
           "PARTIAL_TIMEOUT",
           "REENTRY_BLOCKED",
           "REENTRY_RELEASED",
+          "DAILY_LOSS_SIZE",
+          "DAILY_DRAWDOWN_SIZE",
+          "DAILY_SIZE_JUMP",
+          "DAILY_SIZE_ACTIVE",
+          "DAILY_SIZE_RESTORED",
           "SIZE_REDUCED",
           "SIZE_RESTORED",
           "SIZE_BELOW_MINIMUM",
@@ -7032,6 +7122,16 @@
           "consecutive_losses": {
             "type": "string"
           },
+          "daily": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DailySize"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "effective_bps": {
             "format": "int64",
             "type": "integer"
@@ -7103,6 +7203,7 @@
           "adjusted_quantity",
           "below_minimum",
           "consecutive_losses",
+          "daily",
           "effective_bps",
           "exit_bps",
           "exit_reason",

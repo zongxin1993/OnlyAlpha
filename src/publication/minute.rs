@@ -175,7 +175,11 @@ pub(crate) fn check_signal_page(
         verified
     };
     let params = &input["definition"]["params"];
-    if params.get("daily_loss_reduce_bps").is_some()
+    if params.get("daily_loss_trigger_bps").is_some()
+        || params.get("daily_drawdown_trigger_bps").is_some()
+    {
+        check_daily_sizes(&rows, &members, &verified_stats(), params, perpetual);
+    } else if params.get("daily_loss_reduce_bps").is_some()
         || params.get("daily_drawdown_reduce_bps").is_some()
     {
         check_daily_reductions(&rows, &members, &verified_stats(), params, perpetual);
@@ -992,6 +996,226 @@ pub(crate) fn check_signal_page(
         );
     }
     (rows, members, stats)
+}
+
+#[cfg(test)]
+fn check_daily_sizes(
+    rows: &[Value],
+    members: &[Member],
+    stats: &Value,
+    params: &Value,
+    perpetual: bool,
+) {
+    // 从正式收盘曲线逐柱核算，独立选择两个来源的最深档，检查未发单时的状态和换日首单。
+    #[track_caller]
+    fn n(v: &Value) -> BigDecimal {
+        analysis::decimal(v).unwrap_or_else(|err| panic!("缺少有效的数值 {v:?} {err:?}"))
+    }
+    let q = |s: &str| s.parse::<BigDecimal>().unwrap();
+    let value = |key: &str| params[key]["integer"].as_i64();
+    let step = q(if perpetual { "0.001" } else { "0.00001" });
+    let mixed = value("loss_size_after").is_some();
+    let loss_ladder = value("second_daily_loss_trigger_bps").is_some();
+    let high_ladder = value("second_daily_drawdown_trigger_bps").is_some();
+    let restore = value("daily_loss_trigger_bps").is_some()
+        && !mixed
+        && !loss_ladder
+        && params[if perpetual {
+            "quantity"
+        } else {
+            "target_quantity"
+        }]
+        .get("equity_bps")
+        .is_some();
+    let mut open = q("0");
+    let mut high = q("0");
+    let mut peak = q("0");
+    let mut account_limit = false;
+    let mut before = None;
+    let mut loss = false;
+    let mut hits = [None, None];
+    let mut index = 0;
+    let mut filtered = std::collections::BTreeMap::<_, std::collections::BTreeSet<usize>>::new();
+    let mut buys = Vec::new();
+    let mut deepest = 0;
+    pages::visit_closes(
+        content(members, "close_curve").unwrap(),
+        true,
+        rows.len(),
+        0..rows.len(),
+        |at, point| {
+            let i = index;
+            index += 1;
+            let row = &rows[i];
+            assert_eq!(row["timestamp_ns"], at.to_string());
+            let equity = n(&point["nav"]);
+            let m = &row["management"];
+            let control = &m["entry_control"];
+            let size = &m["size_control"];
+            let daily = &size["daily"];
+            assert_eq!(equity, n(&m["equity"]));
+            let new_day = i == 0 || (i + 1) % 1440 == 0;
+            let restored = new_day && hits.iter().any(Option::is_some);
+            assert_eq!(daily["restored"], restored);
+            if restored {
+                filtered.entry("DAILY_SIZE_RESTORED").or_default().insert(i);
+            }
+            if new_day {
+                open = equity.clone();
+                high = equity.clone();
+                hits = [None, None];
+            }
+            if equity > high {
+                high = equity.clone();
+            }
+            if equity > peak {
+                peak = equity.clone();
+            }
+            assert_eq!(n(&control["day_open_equity"]), open);
+            assert_eq!(n(&control["day_high_equity"]), high);
+            if equity == peak {
+                account_limit = false;
+            } else if (&peak - &equity) * 10000_i64 >= peak {
+                account_limit = true;
+            }
+            if i > 0 && rows[i - 1]["action"] == "SELL" {
+                let start: BigDecimal = before.take().unwrap();
+                if equity != start {
+                    loss = equity < start;
+                }
+            }
+            let mut bps = if mixed && account_limit {
+                6000
+            } else if mixed && loss {
+                7500
+            } else {
+                10000
+            };
+            for (slot, (key, base, filter)) in hits.iter_mut().zip([
+                ("loss", &open, "DAILY_LOSS_SIZE"),
+                ("drawdown", &high, "DAILY_DRAWDOWN_SIZE"),
+            ]) {
+                let prior = slot.as_ref().map_or(0, |(stage, _, _, _, _, _)| *stage);
+                for (stage, prefix) in [(2, "second_"), (1, "")] {
+                    let stem = format!("{prefix}daily_{key}");
+                    if stage > prior
+                        && let Some(line) = value(&format!("{stem}_trigger_bps"))
+                        && (base - &equity) * 10000_i64 >= base * line
+                    {
+                        let jumped = stage - prior > 1;
+                        *slot = Some((
+                            stage,
+                            i,
+                            base.clone(),
+                            line,
+                            value(&format!("{stem}_size_bps")).unwrap(),
+                            jumped,
+                        ));
+                        filtered.entry(filter).or_default().insert(i);
+                        if jumped {
+                            filtered.entry("DAILY_SIZE_JUMP").or_default().insert(i);
+                        }
+                        break;
+                    }
+                }
+                let hit = &daily[key];
+                if let Some((stage, j, basis, line, ratio, jumped)) = slot.as_ref() {
+                    deepest = deepest.max(*stage);
+                    assert_eq!(hit["stage"], *stage);
+                    assert_eq!(hit["trigger_ns"], rows[*j]["timestamp_ns"]);
+                    assert_eq!(n(&hit["basis_equity"]), *basis);
+                    assert_eq!(
+                        n(&hit["trigger_equity"]),
+                        n(&rows[*j]["management"]["equity"])
+                    );
+                    assert_eq!(hit["threshold_bps"], *line);
+                    assert_eq!(hit["size_bps"], *ratio);
+                    assert_eq!(hit["jumped"], *jumped);
+                    bps = bps.min(*ratio);
+                } else {
+                    assert!(hit.is_null());
+                }
+            }
+            assert_eq!(size["effective_bps"], bps, "bar {i}");
+            if hits.iter().any(Option::is_some) {
+                filtered.entry("DAILY_SIZE_ACTIVE").or_default().insert(i);
+            }
+            let source = match hits.each_ref().map(Option::is_some) {
+                [true, true] => Some("MULTIPLE"),
+                [true, false] => Some("DAILY_LOSS"),
+                [false, true] => Some("DAILY_DRAWDOWN"),
+                _ if mixed && account_limit => Some("DRAWDOWN"),
+                _ if mixed && loss => Some("LOSS"),
+                _ => None,
+            };
+            assert_eq!(size["source"].as_str(), source, "bar {i}");
+            for key in ["loss", "drawdown"] {
+                let hit = &daily[key];
+                if !hit.is_null() {
+                    assert_eq!(hit["binding"], hit["size_bps"] == bps);
+                }
+            }
+            if row["action"] == "BUY" {
+                assert_eq!(
+                    row["order_status"], "FILLED",
+                    "bar {i} {:?}",
+                    row["unfilled_reason"]
+                );
+                assert!(before.replace(equity.clone()).is_none());
+                buys.push(bps);
+                let price = n(&row["limit_price"]);
+                let quantity = n(&row["order_quantity"]);
+                let ratio = BigDecimal::from(bps) * q("0.0001");
+                if mixed || loss_ladder || restore {
+                    let original = if mixed {
+                        &equity * q("0.0002")
+                    } else if restore {
+                        &equity * q("0.4")
+                    } else {
+                        q("600")
+                    };
+                    let budget = &original * ratio;
+                    assert_eq!(n(&size["original_budget"]), original);
+                    assert_eq!(n(&size["adjusted_budget"]), budget);
+                    let cost = if mixed { price * q("0.0005") } else { price };
+                    assert!(&quantity * &cost <= budget && (&quantity + &step) * cost > budget);
+                } else {
+                    let amount = if value("daily_drawdown_trigger_bps").is_some() && !perpetual {
+                        "0.02"
+                    } else {
+                        "0.01"
+                    };
+                    let raw = q(amount) * ratio;
+                    assert!(quantity <= raw && &quantity + &step > raw);
+                }
+                assert_eq!(quantity, n(&size["adjusted_quantity"]));
+                assert_eq!(quantity, n(&row["trades"][0]["quantity"]));
+                assert_eq!(row["trades"][0]["applied_ns"], rows[i + 1]["timestamp_ns"]);
+                assert_eq!(size["reduced"], quantity < n(&size["original_quantity"]));
+                crate::http::assert_signal_row(row);
+            }
+            Ok(())
+        },
+    )
+    .unwrap();
+    assert_eq!(index, 4320);
+    assert_eq!(deepest, if loss_ladder || high_ladder { 2 } else { 1 });
+    assert_eq!(buys.len(), 6);
+    assert_eq!(buys[0], 10000);
+    assert!(buys[1] < 10000 && before.is_none());
+    if !mixed {
+        assert_eq!((buys[2], buys[4]), (10000, 10000));
+    }
+    assert!(filtered.contains_key("DAILY_SIZE_RESTORED"));
+    for (filter, indices) in filtered {
+        let page = signals::report(test_projection(), members, stats, filter, 0, 10).unwrap();
+        assert_eq!(page["total"], indices.len().to_string(), "{filter}");
+        for (j, i) in indices.into_iter().take(10).enumerate() {
+            assert_eq!(page["items"][j], rows[i], "{filter}");
+        }
+    }
+    let trace = Trace::read(members, stats, &report_manager()).unwrap();
+    assert!(trace.compare(&trace).unwrap()["daily_size_ns"].is_null());
 }
 
 #[cfg(test)]

@@ -356,6 +356,118 @@ fn cross_day_pause_counts_only_filled_probes_and_settles_on_flat_equity() {
 }
 
 #[test]
+fn daily_size_requires_paired_increasing_lines_and_smaller_sizes() {
+    use crate::callback::StrategyParameter::Integer;
+    for prefix in ["daily_loss", "daily_drawdown"] {
+        let parse = |values: [Option<i64>; 4]| {
+            let keys = [
+                format!("{prefix}_trigger_bps"),
+                format!("{prefix}_size_bps"),
+                format!("second_{prefix}_trigger_bps"),
+                format!("second_{prefix}_size_bps"),
+            ];
+            Management::parse(
+                &keys
+                    .into_iter()
+                    .zip(values)
+                    .filter_map(|(k, v)| Some((k, Integer(v?))))
+                    .collect(),
+            )
+        };
+        let [a, b, c, d] = [1, 9999, 10000, 1].map(Some);
+        assert!(!parse([None; 4]).unwrap().controls_size());
+        for valid in [[a, b, None, None], [a, b, c, d]] {
+            let rules = parse(valid).unwrap();
+            assert!(rules.controls_size() && rules.manages_entries() && !rules.protects_position());
+        }
+        for bad in [
+            [a, None, None, None],
+            [None, b, None, None],
+            [None, None, c, d],
+            [a, b, c, None],
+            [a, b, None, d],
+            [Some(0), b, c, d],
+            [a, b, Some(10001), d],
+            [a, b, a, d],
+            [a, b, c, b],
+            [a, c, None, None],
+            [a, b, c, Some(0)],
+            [a, d, c, b],
+        ] {
+            assert!(parse(bad).is_err(), "{prefix} {bad:?}");
+        }
+    }
+}
+
+#[test]
+fn daily_size_latches_each_source_until_utc_rollover_even_while_blocked() {
+    use crate::callback::StrategyParameter::Integer;
+    let rules = Management::parse(
+        &[
+            ("daily_loss_trigger_bps", 100),
+            ("daily_loss_size_bps", 7000),
+            ("second_daily_loss_trigger_bps", 200),
+            ("second_daily_loss_size_bps", 3000),
+            ("daily_drawdown_trigger_bps", 100),
+            ("daily_drawdown_size_bps", 8000),
+            ("second_daily_drawdown_trigger_bps", 200),
+            ("second_daily_drawdown_size_bps", 4000),
+            ("max_daily_loss_bps", 100),
+            ("drawdown_trigger_bps", 200),
+            ("drawdown_size_bps", 6000),
+        ]
+        .map(|(k, v)| (k.into(), Integer(v)))
+        .into(),
+    )
+    .unwrap();
+    // 模拟收盘，1437 分钟回撤恰为 2%，日初仅亏 0.04%。收盘创新高不解除日内档位。
+    let mut clock = EntryClock::default();
+    for (at, nav, loss, drawdown, bps, blocked) in [
+        (1434, "100", 0, 0, 10000, false),
+        (1435, "102", 0, 0, 10000, false),
+        (1436, "100.98000001", 0, 0, 10000, false),
+        (1437, "99.96", 0, 2, 4000, false),
+        (1438, "99", 1, 2, 4000, true),
+        (1439, "98", 2, 2, 3000, true),
+        (1440, "98", 0, 0, 6000, false),
+        (1441, "96.04", 2, 2, 3000, true),
+        (1442, "110", 2, 2, 3000, true),
+    ] {
+        let s = clock
+            .advance(rules, at * MINUTE, &nav.parse().unwrap(), true, false)
+            .unwrap();
+        assert_eq!(s.block().is_some(), blocked);
+        assert_eq!(s.daily_size.restored, at == 1440);
+        assert_eq!(s.daily_size.loss.as_ref().map_or(0, |v| v.stage), loss);
+        assert_eq!(
+            s.daily_size.drawdown.as_ref().map_or(0, |v| v.stage),
+            drawdown
+        );
+        assert_eq!(
+            s.size_control(rules, &Default::default()).effective_bps(),
+            bps
+        );
+        if at == 1439 || at == 1442 {
+            let hit = s.daily_size.drawdown.as_ref().unwrap();
+            assert!(hit.jumped);
+            assert_eq!(
+                hit.trigger_ns,
+                if at == 1439 { 1437 } else { 1441 } * MINUTE
+            );
+            assert_eq!(
+                hit.basis,
+                if at == 1439 { "102" } else { "98" }.parse().unwrap()
+            );
+            assert_eq!(
+                hit.equity,
+                if at == 1439 { "99.96" } else { "96.04" }.parse().unwrap()
+            );
+            assert_eq!(s.daily_size.loss.as_ref().unwrap().jumped, at == 1442);
+        }
+    }
+}
+
+#[test]
 fn drawdown_tiers_follow_visible_equity_across_midnight_and_confirm_recovery() {
     use crate::callback::StrategyParameter::Integer;
     let params = [

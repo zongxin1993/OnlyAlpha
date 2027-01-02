@@ -17,7 +17,7 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 106] = [
+pub const PARAMETERS: [&str; 114] = [
     "drawdown_reduce_bps",
     "drawdown_reduce_close_bps",
     "second_drawdown_reduce_bps",
@@ -94,6 +94,14 @@ pub const PARAMETERS: [&str; 106] = [
     "second_partial_close_bps",
     "breakeven_after_partial",
     "trailing_after_partial",
+    "daily_loss_trigger_bps",
+    "daily_loss_size_bps",
+    "second_daily_loss_trigger_bps",
+    "second_daily_loss_size_bps",
+    "daily_drawdown_trigger_bps",
+    "daily_drawdown_size_bps",
+    "second_daily_drawdown_trigger_bps",
+    "second_daily_drawdown_size_bps",
     "daily_loss_reduce_bps",
     "daily_loss_reduce_close_bps",
     "second_daily_loss_reduce_bps",
@@ -195,6 +203,8 @@ pub struct Management {
     pub second_partial: Option<PartialExit>,
     pub breakeven_after_partial: Option<PartialStage>,
     pub trailing_after_partial: Option<PartialStage>,
+    pub daily_loss_sizes: [Option<crate::entry::DailySizeTier>; 2],
+    pub daily_drawdown_sizes: [Option<crate::entry::DailySizeTier>; 2],
     pub daily_loss: [Option<crate::entry::DrawdownReduction>; 2],
     pub daily_drawdown: [Option<crate::entry::DrawdownReduction>; 2],
     pub max_daily_entries: Option<i64>,
@@ -267,6 +277,10 @@ impl Management {
                     | "second_drawdown_restore_bps"
                     | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
+                    | "daily_loss_trigger_bps"
+                    | "second_daily_loss_trigger_bps"
+                    | "daily_drawdown_trigger_bps"
+                    | "second_daily_drawdown_trigger_bps"
                     | "daily_loss_reduce_bps"
                     | "second_daily_loss_reduce_bps"
                     | "daily_drawdown_reduce_bps"
@@ -293,6 +307,10 @@ impl Management {
                     | "second_loss_size_bps"
                     | "drawdown_size_bps"
                     | "drawdown_probe_size_bps"
+                    | "daily_loss_size_bps"
+                    | "second_daily_loss_size_bps"
+                    | "daily_drawdown_size_bps"
+                    | "second_daily_drawdown_size_bps"
                     | "daily_loss_reduce_close_bps"
                     | "second_daily_loss_reduce_close_bps"
                     | "daily_drawdown_reduce_close_bps"
@@ -491,6 +509,44 @@ impl Management {
                 "daily exit requires its daily limit",
             ));
         }
+        let daily_tier = |line, size| -> StrategyResult<_> {
+            match (read(line)?, read(size)?) {
+                (None, None) => Ok(None),
+                (Some(trigger_bps), Some(size_bps)) => Ok(Some(crate::entry::DailySizeTier {
+                    trigger_bps,
+                    size_bps,
+                })),
+                _ => Err(StrategyError::InvalidDefinition(
+                    "incomplete daily size tier",
+                )),
+            }
+        };
+        let daily_sizes = |(line, size), (next, smaller)| -> StrategyResult<_> {
+            let first = daily_tier(line, size)?;
+            let second = daily_tier(next, smaller)?;
+            if second.is_some_and(|s| {
+                first.is_none_or(|f| s.trigger_bps <= f.trigger_bps || s.size_bps >= f.size_bps)
+            }) {
+                return Err(StrategyError::InvalidDefinition(
+                    "invalid daily size ladder",
+                ));
+            }
+            Ok([first, second])
+        };
+        let daily_loss_sizes = daily_sizes(
+            ("daily_loss_trigger_bps", "daily_loss_size_bps"),
+            (
+                "second_daily_loss_trigger_bps",
+                "second_daily_loss_size_bps",
+            ),
+        )?;
+        let daily_drawdown_sizes = daily_sizes(
+            ("daily_drawdown_trigger_bps", "daily_drawdown_size_bps"),
+            (
+                "second_daily_drawdown_trigger_bps",
+                "second_daily_drawdown_size_bps",
+            ),
+        )?;
         let reduction = |line, size| -> StrategyResult<_> {
             match (read(line)?, read(size)?) {
                 (None, None) => Ok(None),
@@ -709,6 +765,8 @@ impl Management {
                 (Some(start), Some(end)) if start != end => Some((start, end)),
                 _ => return Err(StrategyError::InvalidDefinition("invalid UTC entry window")),
             },
+            daily_loss_sizes,
+            daily_drawdown_sizes,
             daily_loss,
             daily_drawdown,
             max_daily_entries: read("max_daily_entries")?,
@@ -1297,7 +1355,8 @@ impl OrderClock {
         if rules.reentry.tracks_exit() && !self.reentry.prepared(minute_time()?) {
             return Err(StrategyError::InvalidInput("missing reentry observation"));
         }
-        let guarded = rules.has_daily_reduction()
+        let guarded = rules.has_daily_size()
+            || rules.has_daily_reduction()
             || rules.exit_on_daily_loss
             || rules.exit_on_daily_drawdown
             || rules

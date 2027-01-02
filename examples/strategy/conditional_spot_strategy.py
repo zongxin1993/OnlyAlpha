@@ -12,6 +12,8 @@ class ConditionalSpotStrategy(Strategy):
         # stop_size_bps=5000 时，宿主将止损后的下一轮开仓规模降至 50%，再与连亏、权益回撤和试探上限取最小比例。
         # 在回撤档位上配 drawdown_reduce_bps=300、drawdown_reduce_close_bps=3000。
         # 再配 second_drawdown_reduce_bps=500、second_drawdown_reduce_close_bps=6000 和 drawdown_exit_bps=800。
+        # daily_loss_trigger_bps=100、daily_loss_size_bps=7500 时，当日亏损 1% 后新开仓按 75% 计算。
+        # daily_drawdown_trigger_bps=200、daily_drawdown_size_bps=5000 时，日内回撤 2% 后上限为 50%。
         # daily_loss_reduce_bps=100、daily_loss_reduce_close_bps=3000 时日亏损 1% 减仓 30%。
         # second_daily_loss_reduce_bps=200、second_daily_loss_reduce_close_bps=6000 时累计减仓 60%。
         # 按当日最高权益计算时改用 daily_drawdown_reduce_bps 和 daily_drawdown_reduce_close_bps。

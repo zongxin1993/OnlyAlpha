@@ -130,6 +130,7 @@ pub(crate) struct Trace {
     managed_sale: Option<(ManagedSale, i64)>,
     entry_control: Vec<Point>,
     daily_exit: Vec<Point>,
+    daily_size: Vec<Point>,
     daily_reduction: Vec<Point>,
     partial_exit: Vec<Point>,
     pub(crate) risk: Value,
@@ -139,7 +140,7 @@ pub(crate) struct Trace {
 impl Trace {
     pub(super) fn reserve(manager: &MemoryManager, bars: usize, fills: usize) -> Result<Self> {
         let size = bars
-            .checked_mul(19)
+            .checked_mul(20)
             .and_then(|n| n.checked_add(fills.checked_mul(4)?))
             .and_then(|n| n.checked_mul(std::mem::size_of::<Point>()))
             .ok_or(Error::BudgetExceeded)?;
@@ -177,6 +178,7 @@ impl Trace {
             managed_sale: None,
             entry_control: Vec::with_capacity(bars),
             daily_exit: Vec::with_capacity(bars),
+            daily_size: Vec::with_capacity(bars),
             daily_reduction: Vec::with_capacity(bars),
             partial_exit: Vec::with_capacity(bars),
             risk: Value::Null,
@@ -292,6 +294,13 @@ impl Trace {
                     drawdown["restored"]
                 ]),
             ));
+        }
+        let daily_size = &size["daily"];
+        if !daily_size["loss"].is_null()
+            || !daily_size["drawdown"].is_null()
+            || daily_size["restored"] == true
+        {
+            self.daily_size.push(point(at, daily_size));
         }
         // 尚未命中任何缩放限制时，参数差异不应提前成为交易行为首差。
         if size["effective_bps"]
@@ -610,6 +619,7 @@ impl Trace {
         Ok(
             json!({"entry_control_ns":first(&self.entry_control,&other.entry_control),
             "daily_exit_ns":first(&self.daily_exit,&other.daily_exit),
+            "daily_size_ns":first(&self.daily_size,&other.daily_size),
             "daily_reduction_ns":first(&self.daily_reduction,&other.daily_reduction),
             "partial_exit_ns":first(&self.partial_exit,&other.partial_exit),
             "risk_progress_ns":first(&self.risk_progress,&other.risk_progress),
@@ -1090,6 +1100,45 @@ fn no_exit_reduction_and_explicit_full_size_have_the_same_behavior() {
         a.compare(&trace(Some(9000))).unwrap()["size_control_ns"],
         "4"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn daily_size_compares_only_active_evidence_or_rollover() {
+    let trace = |daily: Value| {
+        let mut t = Trace::sample();
+        t.decision(
+            json!({"timestamp_ns":"4","reason":"cooldown","management":{
+            "size_control":{"effective_bps":2000,"source":"LOSS","daily":daily}}}),
+            false,
+        )
+        .unwrap();
+        t
+    };
+    let off = trace(Value::Null);
+    assert!(
+        off.compare(&trace(
+            json!({"loss":null,"drawdown":null,"restored":false})
+        ))
+        .unwrap()["daily_size_ns"]
+            .is_null()
+    );
+    for daily in [
+        json!({"loss":{"size_bps":5000,"binding":false}}),
+        json!({"drawdown":{"size_bps":4000}}),
+        json!({"restored":true}),
+    ] {
+        let delta = off.compare(&trace(daily)).unwrap();
+        assert_eq!(delta["daily_size_ns"], "4");
+        for name in [
+            "size_control_ns",
+            "signal_ns",
+            "order_ns",
+            "daily_reduction_ns",
+        ] {
+            assert!(delta[name].is_null(), "{name}");
+        }
+    }
 }
 
 #[cfg(test)]
