@@ -567,6 +567,63 @@ fn realised_losses_survive_midnight_and_pause_once_per_losing_exit() {
 }
 
 #[test]
+fn daily_exit_needs_its_own_limit_and_keeps_the_first_basis_until_flat() {
+    use crate::callback::StrategyParameter::Integer;
+    for (key, other) in [
+        ("exit_on_daily_loss", "max_daily_drawdown_bps"),
+        ("exit_on_daily_drawdown", "max_daily_loss_bps"),
+    ] {
+        for flag in [-1, 0, 1, 2] {
+            let params = [(key.into(), Integer(flag)), (other.into(), Integer(300))].into();
+            assert_eq!(Management::parse(&params).is_ok(), flag == 0);
+        }
+    }
+    let mut clock = EntryClock::default();
+    let rules = Management {
+        max_daily_loss_bps: Some(300),
+        max_daily_drawdown_bps: Some(500),
+        exit_on_daily_loss: true,
+        exit_on_daily_drawdown: true,
+        ..Default::default()
+    };
+    // 模拟日界，日内高点先触线，之后日亏损也触线并反弹。新日只等实仓归零。
+    for (t, nav, holding, pending, reason) in [
+        (1435, "100", false, false, None),
+        (1436, "110", true, false, None),
+        (1437, "104.50000001", true, false, None),
+        (1438, "104.5", true, false, Some("daily-drawdown-exit")),
+        (1439, "97", true, false, Some("daily-drawdown-exit")),
+        (1440, "111", true, false, Some("daily-drawdown-exit")),
+        (1441, "111", false, false, None),
+        (2879, "103", false, true, Some("daily-loss-exit")),
+        (2880, "104", false, true, Some("daily-loss-exit")),
+        (2881, "106", true, false, Some("daily-loss-exit")),
+        (2882, "106", false, false, None),
+    ] {
+        let s = clock
+            .advance(rules, t * MINUTE, &nav.parse().unwrap(), holding, pending)
+            .unwrap();
+        assert_eq!(s.daily_exit.as_ref().map(|d| d.reason), reason);
+        if let Some(d) = &s.daily_exit {
+            let (time, basis, equity, bps) = if t < 2879 {
+                (1438, "110", "104.5", 500)
+            } else {
+                (2879, "111", "103", 300)
+            };
+            assert_eq!((d.trigger_ns, d.threshold_bps), (time * MINUTE, bps));
+            assert_eq!(d.basis, basis.parse().unwrap());
+            assert_eq!(d.equity, equity.parse().unwrap());
+            if t / 1440 != time / 1440 {
+                assert_eq!(s.block(), Some("daily-exit-pending"));
+            }
+        }
+        if matches!(t, 1441 | 2882) {
+            assert!(s.resumed && s.active.is_empty());
+        }
+    }
+}
+
+#[test]
 fn losses_use_open_and_high_separately_latch_until_midnight_and_reset() {
     let rules = Management {
         max_daily_loss_bps: Some(300),

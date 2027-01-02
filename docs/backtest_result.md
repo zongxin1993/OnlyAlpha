@@ -126,6 +126,10 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 对比中的 `left_risk`、`right_risk` 分别按全部已平轮次统计，`by_exit` 按最终清仓原因分组。`partial_exit_count` 单列窗口内实际减仓次数，含未闭仓轮次。`first_divergence.partial_exit_ns` 给出持仓中的各档状态或减仓动作首次不同的收盘时刻。没有分批止盈档位时仍比较回撤减仓动作，清仓及其等待不计为减仓。动作按目标余量、委托量和限价比较，现货准入拦截时仍核对原目标。最大连续亏损轮数和最大单轮亏损金额均按含资金费净盈亏计算，持平会中断连续亏损。平均风险倍数和累计超额损失只计有计划风险的轮次。输入一致时，`first_divergence.sizing_ns` 和 `protection_ns` 分别指出首个仓位计算差异和保护价格差异。
 
+当 `management.entry_control.daily_exit` 有值时，`reason` 表示本轮首次日内清仓原因。`trigger_ns`、`trigger_equity`、`basis_equity`、`threshold_bps` 保留触线收盘时刻、总权益、基准权益和门槛。`pending_buy` 表示增险单在途，`carried` 表示跨日继续处理。清仓单的成交时间和卖量以实际成交记录为准。原增险单结束且实仓归零后该字段为空。
+
+`DAILY_LOSS_EXIT` 和 `DAILY_DRAWDOWN_EXIT` 分别筛选两类清仓决策，均排除在 `SIGNAL_EXIT` 之外。`first_divergence.daily_exit_ns` 标出日内清仓依据、在途处理或清仓委托条件的首次差异。清仓归因按实际归零委托记录 `daily-loss-exit` 或 `daily-drawdown-exit`。
+
 两侧的 `entry_control` 按整个窗口的收盘回调独立统计暂停次数、暂停柱数、恢复次数、被拦截的开仓次数和风险撤单请求数。多条限制重叠时连续暂停只计一次，暂停期间发生的平仓照常计入交易。相同输入下，`first_divergence.entry_control_ns` 取有效开仓限制、拦截或风险撤单首次不同的时刻。未生效的阈值差异仅出现在配置对比中。
 
 [信号与对比查询](architecture/product-transport-contracts.md)按委托身份把分钟限价单的后续撤单和成交关联回原决策，等待柱数从下一根开始计。比较两次固定发布时，先核对相同输入，按收盘时刻、终态时刻和成交入账时刻分别定位差异。回调差异包括现货目标仓位或永续合约意图的方向、数量和限价。未获准入的意图没有对应委托。终态核对委托方向、委托数量、实际成交数量、终态及原因。作业自身生成的委托号或成交号不同不会单独造成业务差异。

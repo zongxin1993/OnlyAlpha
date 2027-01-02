@@ -337,9 +337,9 @@ fn build(
     )?;
     let calendar = calendar(profile)?;
     let start = checked(timestamp(start_ns).to_datetime_exact())?.to_string();
-    // 规则终点不含端点，精度为微秒。连续策略及首档撤单后的清仓可在末根收盘发单。
+    // 规则终点不含端点，精度为微秒。连续策略及撤单后仍生效的清仓可在末根收盘发单。
     // 只覆盖该决策时刻，不改变行情终点和券商按纳秒处理的到期时刻。
-    let partial = settings.is_some_and(|p| {
+    let may_replace_sale = settings.is_some_and(|p| {
         [
             "partial_close_bps",
             "drawdown_reduce_bps",
@@ -347,9 +347,11 @@ fn build(
         ]
         .iter()
         .any(|key| p["management"].get(*key).is_some())
+            || p["management"]["exit_on_daily_loss"] == 1
+            || p["management"]["exit_on_daily_drawdown"] == 1
     });
     let end = checked(
-        timestamp(if spot && !continuous && !partial {
+        timestamp(if spot && !continuous && !may_replace_sale {
             end_ns
         } else {
             end_ns + 1000

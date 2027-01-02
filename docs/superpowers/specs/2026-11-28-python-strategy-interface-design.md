@@ -78,6 +78,8 @@
 
 [账户回撤减仓与清仓](../../manual-backtest-strategy-validation.md#账户回撤减仓与清仓)同样由宿主处理。两种语言都可在首档配置上追加 `second_drawdown_reduce_bps` 和 `second_drawdown_reduce_close_bps`。后者指定相对首次触线实仓基准的累计卖出比例。宿主只按最深档目标卖出差额，两种语言的回调均无需自行统计回撤或重复下单。减仓单在途时继续通过 `should_observe_exit` 传递全平信号。
 
+[日内清仓与恢复](../../manual-backtest-strategy-validation.md#日内清仓与恢复)由宿主使用账户总权益执行。`exit_on_daily_loss`、`exit_on_daily_drawdown` 复用对应开仓限制的基点，开启后按实际持仓清仓。作者无需在回调中自行计算日初权益、跨日撤单或补单。
+
 条件策略的 Python 与 Rust 示例都只返回当前意图。使用 `ema_daily` 或 `macd_session` 时，作者无需在回调中累计盈亏或重建跨日状态。Runtime 在同一订单管理步骤按冻结的[开仓限制](../../strategy.md#分钟回测策略)决定是否保留买入意图或发起撤单。平仓意图不受这些限制影响。
 
 分钟作者回调通过 `ctx.opening_quantity(key)` 获取开仓量。现货传 `target_quantity`，永续传 `quantity`。固定数量直接返回，动态规模按冻结步长、乘数、买入限价与当时可见权益换算。`ctx.opening_hold_reason(quantity)` 在数量为零或超过目标精度时分别返回 `size-below-step` 或 `size-out-of-range`，策略维持原仓位。可表达的正数返回 `None`。现货均线示例用 `ctx.dynamic_size(key)` 识别动态规模，已持仓时保持原量。永续平仓按 `ctx.position.quantity` 只减仓。示例展示拟议的 Python 调用方式，正式执行走已核验的 Rust 原生回调。

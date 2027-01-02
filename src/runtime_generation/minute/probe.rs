@@ -1095,6 +1095,22 @@ mod tests {
         check_protected_usdm("drawdown_reduce_mixed")
     }
     #[test]
+    fn official_three_day_daily_loss_exit_usdm() {
+        check_protected_usdm("daily_loss_exit")
+    }
+    #[test]
+    fn official_three_day_daily_drawdown_exit_usdm() {
+        check_protected_usdm("daily_drawdown_exit")
+    }
+    #[test]
+    fn official_three_day_daily_risk_exit_usdm() {
+        check_protected_usdm("daily_risk_exit")
+    }
+    #[test]
+    fn official_three_day_daily_exit_recovery_usdm() {
+        check_protected_usdm("daily_exit_recovery")
+    }
+    #[test]
     fn official_three_day_drawdown_exit_recovery_usdm() {
         check_protected_usdm("drawdown_exit_recovery")
     }

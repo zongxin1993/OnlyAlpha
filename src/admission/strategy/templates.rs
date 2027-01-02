@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 54] = [
+const CATALOG: [(&str, &str); 58] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -57,6 +57,10 @@ const CATALOG: [(&str, &str); 54] = [
     ("drawdown_reduce_jump", "权益回撤跳档减仓"),
     ("drawdown_reduce_ladder_exit", "权益回撤两档减仓后清仓"),
     ("drawdown_reduce_mixed", "分批止盈后按权益回撤逐档减仓"),
+    ("daily_loss_exit", "日亏损触线清仓"),
+    ("daily_drawdown_exit", "日内权益回撤清仓"),
+    ("daily_risk_exit", "日亏损与日内回撤联合清仓"),
+    ("daily_exit_recovery", "日内清仓后跨日恢复与缩量开仓"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -121,7 +125,11 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_reduce_jump"
         | "drawdown_reduce_ladder_exit"
         | "drawdown_reduce_mixed"
-        | "drawdown_exit_recovery" => "partial_profit",
+        | "drawdown_exit_recovery"
+        | "daily_loss_exit"
+        | "daily_drawdown_exit"
+        | "daily_risk_exit"
+        | "daily_exit_recovery" => "partial_profit",
         other => other,
     };
     let target = target(market, instrument, id)?;
@@ -291,6 +299,37 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             }
         }
         match variant {
+            "daily_loss_exit"
+            | "daily_drawdown_exit"
+            | "daily_risk_exit"
+            | "daily_exit_recovery" => {
+                params[key] = json!({"decimal":"0.01"});
+                params["buy_offset_bps"] = integer(1);
+                params["sell_offset_bps"] = integer(-2);
+                params["conditions"]["exit"]["confirm_bars"] = json!(10);
+                params["max_daily_entries"] = integer(2);
+                if matches!(variant, "daily_loss_exit" | "daily_risk_exit") {
+                    params["conditions"]["entry"]["items"][0]["op"] = json!("LT");
+                    params["conditions"]["exit"]["items"][0]["op"] = json!("GT");
+                    params["max_daily_loss_bps"] = integer(1);
+                    params["exit_on_daily_loss"] = integer(1);
+                }
+                if variant != "daily_loss_exit" {
+                    let threshold = if market == "BINANCE_USDM" && variant != "daily_risk_exit" {
+                        3
+                    } else {
+                        1
+                    };
+                    params["max_daily_drawdown_bps"] = integer(threshold);
+                    params["exit_on_daily_drawdown"] = integer(1);
+                }
+                if variant == "daily_exit_recovery" {
+                    params["entry_start_minute"] = integer(1);
+                    params["entry_end_minute"] = integer(1440);
+                    params["drawdown_cooldown_bars"] = integer(3);
+                    params["drawdown_reentry_size_bps"] = integer(6000);
+                }
+            }
             "drawdown_reduce"
             | "drawdown_exit"
             | "drawdown_reduce_exit"

@@ -326,7 +326,15 @@ impl InstrumentContext<'_> {
     pub fn should_observe_exit(&self) -> bool {
         (self.params.contains_key("partial_close_bps")
             || self.params.contains_key("drawdown_reduce_bps")
-            || self.params.contains_key("drawdown_exit_bps"))
+            || self.params.contains_key("drawdown_exit_bps")
+            || ["exit_on_daily_loss", "exit_on_daily_drawdown"]
+                .iter()
+                .any(|name| {
+                    matches!(
+                        self.params.get(*name),
+                        Some(crate::callback::StrategyParameter::Integer(1))
+                    )
+                }))
             && matches!((self.position, self.open_orders), (Some(p), [order])
                 if p.instrument() == self.instrument && &order.instrument == self.instrument
                    && p.side() == onlyalpha_domain::trading::OnlyPositionSide::Long

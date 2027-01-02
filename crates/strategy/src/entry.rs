@@ -288,6 +288,16 @@ impl Management {
     }
 }
 
+/// 本轮日内清仓首次触线的收盘证据。撤单、反弹或跨日不改变基准与原因。
+#[derive(Debug, Clone)]
+pub struct DailyExit {
+    pub trigger_ns: i64,
+    pub equity: OnlyDecimal,
+    pub basis: OnlyDecimal,
+    pub threshold_bps: i64,
+    pub reason: &'static str,
+}
+
 /// 一个收盘回调可见的状态，按规则顺序保留全部同时生效的原因。
 #[derive(Debug)]
 pub struct EntryStatus {
@@ -295,6 +305,7 @@ pub struct EntryStatus {
     pub daily_entries: i64,
     pub day_open: OnlyDecimal,
     pub day_high: OnlyDecimal,
+    pub daily_exit: Option<DailyExit>,
     pub drawdown: Option<DrawdownState>,
     pub consecutive_losses: i64,
     pub loss_stage: usize,
@@ -381,13 +392,27 @@ impl EntryClock {
         if rules.max_daily_entries.is_some_and(|n| daily_entries >= n) {
             active.push("daily-entry-limit");
         }
-        // 以原始权益交叉相乘，触线即锁定到下一交易日，反弹不提前解除。
-        for (limit, base, reason) in [
-            (rules.max_daily_loss_bps, day_open, "daily-loss-limit"),
+        // 先核实原增险单已终结且实仓归零，再解除上轮清仓。日界只重置日内限制。
+        let exposed = holding || pending_increase;
+        let mut daily_exit = last
+            .and_then(|s| s.daily_exit.as_ref())
+            .filter(|_| exposed)
+            .cloned();
+        // 同一收盘两线同时命中时日亏损先行，所有开仓限制仍逐项记录。
+        for (limit, base, reason, enabled, exit_reason) in [
+            (
+                rules.max_daily_loss_bps,
+                day_open,
+                "daily-loss-limit",
+                rules.exit_on_daily_loss,
+                "daily-loss-exit",
+            ),
             (
                 rules.max_daily_drawdown_bps,
                 day_high,
                 "daily-drawdown-limit",
+                rules.exit_on_daily_drawdown,
+                "daily-drawdown-exit",
             ),
         ] {
             if let Some(bps) = limit
@@ -397,7 +422,22 @@ impl EntryClock {
                     || equity.as_big_decimal() * 10000_i64 <= base.as_big_decimal() * (10000 - bps))
             {
                 active.push(reason);
+                if enabled && exposed && daily_exit.is_none() {
+                    daily_exit = Some(DailyExit {
+                        trigger_ns: at_ns,
+                        equity: equity.clone(),
+                        basis: base.clone(),
+                        threshold_bps: bps,
+                        reason: exit_reason,
+                    });
+                }
             }
+        }
+        if daily_exit
+            .as_ref()
+            .is_some_and(|exit| exit.trigger_ns.div_euclid(DAY) != at_ns.div_euclid(DAY))
+        {
+            active.push("daily-exit-pending");
         }
         if drawdown
             .as_ref()
@@ -484,6 +524,7 @@ impl EntryClock {
             daily_entries,
             day_open: day_open.clone(),
             day_high: day_high.clone(),
+            daily_exit,
             drawdown,
             consecutive_losses,
             loss_stage,

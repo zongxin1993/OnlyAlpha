@@ -76,7 +76,7 @@ impl Reentry {
 
     fn select(self, reason: &str) -> (AfterExit, Option<PriceCheck>) {
         match reason {
-            "drawdown-exit" => (self.drawdown, None),
+            "drawdown-exit" | "daily-loss-exit" | "daily-drawdown-exit" => (self.drawdown, None),
             "stop-loss" => (self.stop, self.recovery),
             "take-profit" => (self.take_profit, self.pullback),
             "breakeven-stop" | "profit-lock" | "trailing-stop" | "profit-giveback" => {

@@ -1393,12 +1393,26 @@ mod tests {
 
     #[test]
     fn fixed_r_spot_mean_replays_pending_buy_without_another_target() {
+        check_pending_mean([("stop_loss_bps", 200), ("take_profit_r_milli", 3000)]);
+    }
+
+    #[test]
+    fn daily_exit_spot_mean_replays_pending_buy_without_another_target() {
+        check_pending_mean([("max_daily_loss_bps", 300), ("exit_on_daily_loss", 1)]);
+        check_pending_mean([
+            ("max_daily_drawdown_bps", 300),
+            ("exit_on_daily_drawdown", 1),
+        ]);
+    }
+
+    fn check_pending_mean(limits: [(&str, i64); 2]) {
         use crate::worker::minute::{calculation, pages};
         // 固定数量且不分档，第一笔买单跨段未成交。再次看多不能增加原委托。
         let (mut request, dataset) = mean_window(132, "58000", "59000");
         let params = &mut request["definition"]["params"];
-        params["stop_loss_bps"] = json!({"integer":200});
-        params["take_profit_r_milli"] = json!({"integer":3000});
+        for (key, value) in limits {
+            params[key] = json!({"integer":value});
+        }
         request["model"] = calculation::run_model(
             MINUTE_SPOT_PROFILE,
             &dataset["source_rules"],
@@ -1513,10 +1527,69 @@ mod tests {
         assert!(calculation::compute(&short).is_err());
     }
 
+    const CSV: &str =
+        include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
+
+    #[test]
+    fn daily_exit_can_replace_an_expired_sell_at_the_last_spot_close() {
+        use crate::worker::minute::{calculation, pages};
+        // 官方前四根成交柱。第二根触线，原卖单未成交，第三根撤单，末根只按实仓补单。
+        for (limit, switch, reason) in [
+            (
+                "max_daily_loss_bps",
+                "exit_on_daily_loss",
+                "daily-loss-exit",
+            ),
+            (
+                "max_daily_drawdown_bps",
+                "exit_on_daily_drawdown",
+                "daily-drawdown-exit",
+            ),
+        ] {
+            let (mut request, dataset) = window_request(4, SpotSample::Csv(CSV));
+            let params = &mut request["definition"]["params"];
+            params["target_quantity"] = json!({"decimal":"0.02"});
+            params["buy_limit"] = json!({"decimal":"59900"});
+            params["sell_limit"] = json!({"decimal":"62000"});
+            params[limit] = json!({"integer":1});
+            params[switch] = json!({"integer":1});
+            params["max_pending_bars"] = json!({"integer":1});
+            request["model"] = calculation::run_model(
+                MINUTE_SPOT_PROFILE,
+                &dataset["source_rules"],
+                &request["definition"],
+                Some(&json!("2500.25")),
+                START,
+                START + 4 * MINUTE,
+            )
+            .unwrap();
+            let result = calculation::compute(&request).unwrap();
+            let rows = pages::rows(
+                result["causal_evidence"]["observations"]
+                    .as_array()
+                    .unwrap(),
+                4,
+                None,
+            )
+            .unwrap()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .unwrap();
+            assert_eq!(rows[1]["decision"]["reason"], reason);
+            assert_eq!(rows[2]["decision"]["reason"], "pending-timeout");
+            assert_eq!(rows[3]["decision"]["reason"], reason);
+            assert!(
+                rows[3]["decision"]["blocked"].is_null(),
+                "{}",
+                rows[3]["decision"]["blocked"]
+            );
+            assert_eq!(rows[3]["intent"]["side"], "SELL");
+            assert_eq!(result["economic_result"]["execution"]["trade_count"], 1);
+            calculation::validate_result(&request, &result).unwrap();
+        }
+    }
+
     fn csv_golden(n: i64) -> (Value, Value) {
         use crate::worker::minute::calculation;
-        const CSV: &str =
-            include_str!("../../../test-data/crypto-backtest/binance-2026-12-01/spot/original.csv");
         let mut timer = calculation::Timing::start();
         assert_eq!(
             sha256_hex(CSV.as_bytes()),

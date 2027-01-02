@@ -1193,7 +1193,17 @@ pub(super) enum ItemEvidence {
 }
 record!(GroupEvidence {mode:ConditionMode,matched:Option<bool>,items:Vec<ItemEvidence>,confirmed_bars:u32,required_bars:u32,triggered:Option<bool>});
 record!(ConditionEvidence {entry:GroupEvidence,exit:GroupEvidence,waiting_for_reset:bool,no_signal_reason:Option<String>});
+record!(DailyExit {
+    reason: String,
+    trigger_ns: String,
+    trigger_equity: String,
+    basis_equity: String,
+    threshold_bps: i64,
+    pending_buy: bool,
+    carried: bool,
+});
 record!(EntryControl{
+    daily_exit:Option<DailyExit>,
     daily_entries:String,day_open_equity:String,day_high_equity:String,
     consecutive_losses:String,loss_cooldown_remaining:String,
     active_rules:Vec<String>,started_rules:Vec<String>,ended_rules:Vec<String>,
@@ -1347,6 +1357,8 @@ pub(super) enum SignalFilter {
     SecondDrawdownReduce,
     DrawdownReduceJump,
     DrawdownExit,
+    DailyLossExit,
+    DailyDrawdownExit,
     DrawdownBelowMinimum,
     Cooldown,
     MaxHolding,
@@ -1418,7 +1430,7 @@ record!(RoundSummary {
 });
 record!(RoundDifference{cycle:String,left:Option<RoundSummary>,right:Option<RoundSummary>});
 record!(BacktestDivergence{
-    entry_control_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
+    entry_control_ns:Option<String>,daily_exit_ns:Option<String>,partial_exit_ns:Option<String>,risk_progress_ns:Option<String>,
     sizing_ns:Option<String>,protection_ns:Option<String>,time_exit_ns:Option<String>,
     reentry_ns:Option<String>,
     size_control_ns:Option<String>,
