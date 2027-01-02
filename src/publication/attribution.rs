@@ -8,7 +8,7 @@ use onlyalpha_domain::{
     base::OnlyDomainModel, funding::funding_time_ns, market::OnlyFundingRateFact,
 };
 use onlyalpha_json::{Value, json};
-use onlyalpha_strategy::partial::PartialStage;
+use onlyalpha_strategy::partial::{DrawdownStage, PartialStage};
 use std::collections::BTreeMap;
 
 fn source(row: &Value) -> Value {
@@ -134,7 +134,10 @@ impl Round {
             self.trailing_ns = row["timestamp_ns"].clone();
         }
         // 按原减仓单的撤单时刻取线。超时和保护可同柱发生，确认时峰值可能已上移。
-        if row["reason"] == "drawdown-reduce"
+        if row["reason"]
+            .as_str()
+            .and_then(DrawdownStage::from_reason)
+            .is_some()
             || row["reason"]
                 .as_str()
                 .and_then(PartialStage::from_reason)
@@ -225,6 +228,7 @@ impl Round {
     fn fill(&mut self, row: &Value, fill: &Value) -> Result<()> {
         let value = decimal(&fill["price"])? * decimal(&fill["quantity"])?;
         let stage = row["reason"].as_str().and_then(PartialStage::from_reason);
+        let drawdown = row["reason"].as_str().and_then(DrawdownStage::from_reason);
         let state = &row["management"];
         let trigger = match stage {
             Some(PartialStage::First) => &state["partial_exit"]["stages"][0]["trigger_price"],
@@ -269,27 +273,26 @@ impl Round {
             "trigger_price":trigger,"trigger_r":multiple(trigger)?,"fill_r":multiple(&fill["price"])?});
         match text(&fill["side"])? {
             "BUY" => {
-                ensure(self.entry.is_null() && self.exit.is_null() && stage.is_none())?;
+                ensure(
+                    self.entry.is_null()
+                        && self.exit.is_null()
+                        && stage.is_none()
+                        && drawdown.is_none(),
+                )?;
                 self.plan = row["management"].clone();
                 self.entry = leg;
             }
             "SELL" => {
                 ensure(!self.entry.is_null() && self.exit.is_null())?;
-                if stage.is_some() || row["reason"] == "drawdown-reduce" {
-                    let last = self.partial_exits.iter().rev().find_map(|leg| {
-                        leg["signal"]["reason"]
-                            .as_str()
-                            .and_then(PartialStage::from_reason)
-                    });
-                    if stage.is_some() {
-                        ensure(stage > last)?;
-                    } else {
-                        ensure(
-                            !self
-                                .partial_exits
-                                .iter()
-                                .any(|leg| leg["signal"]["reason"] == "drawdown-reduce"),
-                        )?;
+                if stage.is_some() || drawdown.is_some() {
+                    // 两套档位分别按受理单的原因递增，成交可以交错出现。
+                    for prior in &self.partial_exits {
+                        let reason = text(&prior["signal"]["reason"])?;
+                        if stage.is_some() {
+                            ensure(stage > PartialStage::from_reason(reason))?;
+                        } else {
+                            ensure(drawdown > DrawdownStage::from_reason(reason))?;
+                        }
                     }
                     let sold = decimal(&fill["quantity"])?;
                     ensure(sold > 0 && sold < self.remaining()?)?;
@@ -412,7 +415,7 @@ impl RiskSummary {
                     self.entry = Some((at, row["management"]["planned_risk"].clone()));
                 }
                 "SELL" => {
-                    if row["reason"] == "drawdown-reduce"
+                    if DrawdownStage::from_reason(text(&row["reason"])?).is_some()
                         || PartialStage::from_reason(text(&row["reason"])?).is_some()
                     {
                         ensure(

@@ -42,6 +42,10 @@ fn drawdown_exit_has_its_own_reentry_and_rejects_incomplete_protection() {
     let reduce = ("drawdown_reduce_bps", 200);
     let fraction = ("drawdown_reduce_close_bps", 5000);
     let exit = ("drawdown_exit_bps", 300);
+    let second = ("second_drawdown_reduce_bps", 250);
+    let total = ("second_drawdown_reduce_close_bps", 7500);
+    let two = policy(&[base[0], base[1], reduce, fraction, second, total, exit]).unwrap();
+    assert_eq!(two.drawdown.unwrap().second_reduce.unwrap().close_bps, 7500);
     assert!(policy(&[exit]).is_err());
     for invalid in [
         vec![reduce],
@@ -49,6 +53,14 @@ fn drawdown_exit_has_its_own_reentry_and_rejects_incomplete_protection() {
         vec![("drawdown_reduce_bps", 0), fraction],
         vec![reduce, ("drawdown_reduce_close_bps", 10000)],
         vec![reduce, fraction, ("drawdown_exit_bps", 200)],
+        vec![second, total],
+        vec![reduce, fraction, second],
+        vec![reduce, fraction, total],
+        vec![reduce, fraction, (second.0, 200), total],
+        vec![reduce, fraction, (second.0, 10001), total],
+        vec![reduce, fraction, second, (total.0, 5000)],
+        vec![reduce, fraction, second, (total.0, 10000)],
+        vec![reduce, fraction, second, total, (exit.0, 250)],
         vec![("drawdown_exit_bps", 10001)],
         vec![("drawdown_cooldown_bars", 1)],
         vec![("rearm_after_drawdown", 0)],

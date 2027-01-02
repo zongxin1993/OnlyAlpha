@@ -29,12 +29,14 @@ pub struct DrawdownPlan {
     pub confirm_bars: i64,
     pub pause: Option<DrawdownPause>,
     pub reduce: Option<DrawdownReduction>,
+    pub second_reduce: Option<DrawdownReduction>,
     pub exit_bps: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DrawdownReduction {
     pub trigger_bps: i64,
+    /// 相对本轮首次触线后确认的实仓，累计应卖比例。
     pub close_bps: i64,
 }
 

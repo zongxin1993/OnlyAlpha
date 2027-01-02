@@ -14,7 +14,10 @@ use onlyalpha_domain::{
 };
 use onlyalpha_json::{Value, json};
 use onlyalpha_runtime::{Session, trading::backtest::PerpetualBacktestRequest};
-use onlyalpha_strategy::{callback::canonical_decimal, partial::PartialStage};
+use onlyalpha_strategy::{
+    callback::canonical_decimal,
+    partial::{DrawdownStage, PartialStage},
+};
 
 pub(crate) fn validate_verified<T>(
     mut input: Value,
@@ -191,6 +194,7 @@ struct CallbackBook<'a> {
     // 档位随受理单记录，只有同一张委托的实际成交才能推进持仓。
     pending_stage: Option<PartialStage>,
     filled_stage: Option<PartialStage>,
+    filled_drawdown: Option<DrawdownStage>,
     remaining: Option<OnlyDecimal>,
 }
 
@@ -228,9 +232,10 @@ impl<'a> CallbackBook<'a> {
                             "MINUTE_POSITION_QUANTITY",
                         )?;
                         let stage = self.pending_stage.take();
+                        let drawdown = self.pending_reason.and_then(DrawdownStage::from_reason);
                         if sold == before {
                             require(
-                                stage.is_none() && self.pending_reason != Some("drawdown-reduce"),
+                                stage.is_none() && drawdown.is_none(),
                                 "MINUTE_POSITION_QUANTITY",
                             )?;
                             self.closing_fill = Some(onlyalpha_strategy::reentry::ClosingFill {
@@ -242,10 +247,16 @@ impl<'a> CallbackBook<'a> {
                                 price: decimal(&fill["price"], "value")?,
                             });
                             self.filled_stage = None;
+                            self.filled_drawdown = None;
                             None
                         } else {
-                            if self.pending_reason.take() == Some("drawdown-reduce") {
-                                require(stage.is_none(), "MINUTE_PARTIAL_STAGE")?;
+                            self.pending_reason = None;
+                            if drawdown.is_some() {
+                                require(
+                                    stage.is_none() && drawdown > self.filled_drawdown,
+                                    "MINUTE_PARTIAL_STAGE",
+                                )?;
+                                self.filled_drawdown = drawdown;
                             } else {
                                 require(stage > self.filled_stage, "MINUTE_PARTIAL_STAGE")?;
                                 self.filled_stage = stage;
@@ -357,6 +368,27 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
         protected.observe(&input, spot).unwrap();
         assert_eq!(protected.filled_stage, Some(PartialStage::First));
         assert_eq!(protected.remaining, matched.remaining);
+        assert_eq!(protected.filled_drawdown, Some(DrawdownStage::First));
+        for last in [
+            None,
+            Some(DrawdownStage::First),
+            Some(DrawdownStage::Second),
+        ] {
+            let mut staged = CallbackBook {
+                pending_stage: None,
+                pending_reason: Some("drawdown-reduce-2"),
+                filled_drawdown: last,
+                ..book()
+            };
+            let result = staged.observe(&input, spot);
+            if last == Some(DrawdownStage::Second) {
+                assert_eq!(result.unwrap_err(), "MINUTE_PARTIAL_STAGE");
+            } else {
+                result.unwrap();
+                assert_eq!(staged.filled_drawdown, Some(DrawdownStage::Second));
+                assert!(staged.filled_stage.is_none());
+            }
+        }
         // 同轮第二张受理单只能卖余仓。由两次整单回报确认减仓与最终归零。
         let exit = json!({"order":"exit","request":{"side":"SELL","quantity":{"value":"0.9"}}});
         let sale = json!({"payload":{"fill":{"quantity":{"value":"0.9"},"price":{"value":"98"}}}});
@@ -374,6 +406,7 @@ fn only_the_admitted_reduction_can_advance_the_stage() {
             protected.long.is_none()
                 && protected.remaining.is_none()
                 && protected.filled_stage.is_none()
+                && protected.filled_drawdown.is_none()
         );
         let closed = protected.closing_fill.unwrap();
         assert_eq!(closed.reason, "drawdown-exit");
@@ -908,12 +941,13 @@ fn check_observations(
                 let mut reduction = None;
                 let mut minimum = None;
                 if guard.needs_reduction() {
+                    let stage = guard.deepest().ok_or("MINUTE_PARTIAL_STAGE")?;
                     reduction = checked(guard.split(
                         held_quantity,
                         &expected_limit(run, row, false)?,
                         rules,
                     ))?
-                    .map(|s| (s, "drawdown-reduce"));
+                    .map(|s| (s, stage.reason()));
                     minimum = Some("drawdown-below-minimum");
                 }
                 if reduction.is_none()

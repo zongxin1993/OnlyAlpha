@@ -393,6 +393,22 @@ fn official_three_day_drawdown_reduce_exit_spot() {
     check_compound_spot("drawdown_reduce_exit")
 }
 #[test]
+fn official_three_day_drawdown_reduce_ladder_spot() {
+    check_compound_spot("drawdown_reduce_ladder")
+}
+#[test]
+fn official_three_day_drawdown_reduce_jump_spot() {
+    check_compound_spot("drawdown_reduce_jump")
+}
+#[test]
+fn official_three_day_drawdown_reduce_ladder_exit_spot() {
+    check_compound_spot("drawdown_reduce_ladder_exit")
+}
+#[test]
+fn official_three_day_drawdown_reduce_mixed_spot() {
+    check_compound_spot("drawdown_reduce_mixed")
+}
+#[test]
 fn official_three_day_drawdown_exit_recovery_spot() {
     check_compound_spot("drawdown_exit_recovery")
 }

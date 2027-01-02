@@ -1079,6 +1079,22 @@ mod tests {
         check_protected_usdm("drawdown_reduce_exit")
     }
     #[test]
+    fn official_three_day_drawdown_reduce_ladder_usdm() {
+        check_protected_usdm("drawdown_reduce_ladder")
+    }
+    #[test]
+    fn official_three_day_drawdown_reduce_jump_usdm() {
+        check_protected_usdm("drawdown_reduce_jump")
+    }
+    #[test]
+    fn official_three_day_drawdown_reduce_ladder_exit_usdm() {
+        check_protected_usdm("drawdown_reduce_ladder_exit")
+    }
+    #[test]
+    fn official_three_day_drawdown_reduce_mixed_usdm() {
+        check_protected_usdm("drawdown_reduce_mixed")
+    }
+    #[test]
     fn official_three_day_drawdown_exit_recovery_usdm() {
         check_protected_usdm("drawdown_exit_recovery")
     }

@@ -17,9 +17,11 @@ use onlyalpha_domain::{
 };
 use std::collections::BTreeMap;
 
-pub const PARAMETERS: [&str; 94] = [
+pub const PARAMETERS: [&str; 96] = [
     "drawdown_reduce_bps",
     "drawdown_reduce_close_bps",
+    "second_drawdown_reduce_bps",
+    "second_drawdown_reduce_close_bps",
     "drawdown_exit_bps",
     "drawdown_cooldown_bars",
     "drawdown_reentry_size_bps",
@@ -250,6 +252,7 @@ impl Management {
                     | "drawdown_resume_bps" => (0..10000).contains(value),
                     "trailing_giveback_bps"
                     | "drawdown_reduce_bps"
+                    | "second_drawdown_reduce_bps"
                     | "drawdown_exit_bps"
                     | "drawdown_reentry_size_bps"
                     | "drawdown_pause_bps"
@@ -271,6 +274,7 @@ impl Management {
                     | "drawdown_size_bps"
                     | "drawdown_probe_size_bps"
                     | "drawdown_reduce_close_bps"
+                    | "second_drawdown_reduce_close_bps"
                     | "second_drawdown_size_bps"
                     | "partial_close_bps"
                     | "second_partial_close_bps" => (1..10000).contains(value),
@@ -481,23 +485,30 @@ impl Management {
                 first.map_or(0, |v| v.trigger_bps),
             )?;
             let confirm = read("drawdown_restore_confirm_bars")?;
-            let reduce = match (
-                read("drawdown_reduce_bps")?,
-                read("drawdown_reduce_close_bps")?,
-            ) {
-                (None, None) => None,
-                (Some(trigger_bps), Some(close_bps)) => Some(crate::entry::DrawdownReduction {
-                    trigger_bps,
-                    close_bps,
-                }),
-                _ => {
-                    return Err(StrategyError::InvalidDefinition(
+            let reduction = |line, size| -> StrategyResult<_> {
+                match (read(line)?, read(size)?) {
+                    (None, None) => Ok(None),
+                    (Some(trigger_bps), Some(close_bps)) => {
+                        Ok(Some(crate::entry::DrawdownReduction {
+                            trigger_bps,
+                            close_bps,
+                        }))
+                    }
+                    _ => Err(StrategyError::InvalidDefinition(
                         "incomplete drawdown reduction",
-                    ));
+                    )),
                 }
             };
+            let reduce = reduction("drawdown_reduce_bps", "drawdown_reduce_close_bps")?;
+            let second_reduce = reduction(
+                "second_drawdown_reduce_bps",
+                "second_drawdown_reduce_close_bps",
+            )?;
             let exit_bps = read("drawdown_exit_bps")?;
-            if reduce
+            if second_reduce.is_some_and(|s| {
+                reduce.is_none_or(|r| s.trigger_bps <= r.trigger_bps || s.close_bps <= r.close_bps)
+            }) || second_reduce
+                .or(reduce)
                 .zip(exit_bps)
                 .is_some_and(|(r, exit)| r.trigger_bps >= exit)
                 || (first.is_none() && (reduce.is_some() || exit_bps.is_some()))
@@ -560,6 +571,7 @@ impl Management {
                         confirm_bars: confirm.unwrap_or(1),
                         pause,
                         reduce,
+                        second_reduce,
                         exit_bps,
                     })
                 }
@@ -1484,7 +1496,11 @@ impl OrderClock {
                 .ok_or(BAD_PRICE)?;
             let limit = ctx.limit_price(OnlyOrderSide::Sell)?;
             if let Some(change) = self.drawdown_position.split(p.quantity(), &limit, grid)? {
-                return change.decision("drawdown-reduce", self.mode, ctx);
+                let stage = self
+                    .drawdown_position
+                    .deepest()
+                    .ok_or(StrategyError::InvalidInput("missing drawdown stage"))?;
+                return change.decision(stage.reason(), self.mode, ctx);
             }
             // 回撤卖量不足下限时仍保留原生减仓，或继续检查独立止盈。
             if reducing {

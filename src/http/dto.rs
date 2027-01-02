@@ -1252,7 +1252,12 @@ record!(DrawdownPause {
     probe_opened_ns:Option<String>, probe_closed_ns:Option<String>, probe_pnl:Option<String>,
     repaused_ns:Option<String>, resumed_ns:Option<String>,
 });
+record!(DrawdownReductionStep {
+    stage:u64, trigger_ns:String, target_quantity:Option<String>, reached_ns:Option<String>,
+    filled_ns:Option<String>, filled_quantity:Option<String>,
+});
 record!(DrawdownPosition {
+    stage:Option<u64>, jumped:bool, stages:Vec<DrawdownReductionStep>,
     reduce_trigger_ns:Option<String>, exit_trigger_ns:Option<String>,
     basis_quantity:Option<String>, target_quantity:Option<String>, reached_ns:Option<String>,
     filled_ns:Option<String>, filled_quantity:Option<String>,
@@ -1339,6 +1344,8 @@ pub(super) enum SignalFilter {
     DrawdownRepaused,
     DrawdownResumed,
     DrawdownReduce,
+    SecondDrawdownReduce,
+    DrawdownReduceJump,
     DrawdownExit,
     DrawdownBelowMinimum,
     Cooldown,

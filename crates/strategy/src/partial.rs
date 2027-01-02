@@ -71,19 +71,62 @@ pub struct Reduction {
     pub remaining: OnlyDecimal,
 }
 
-/// 每轮持仓只固定一次回撤减仓目标。委托在途期间仍可升级到清仓。
-/// 委托结果未知时只观察，实际余仓达到目标后才结束本轮减仓。
-#[derive(Default, Debug)]
-pub struct DrawdownPosition {
-    pub reduce_ns: Option<i64>,
-    pub exit_ns: Option<i64>,
-    pub before: Option<OnlyDecimal>,
+/// 回撤档位按触线推进，独立于止盈的成交档位。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DrawdownStage {
+    First,
+    Second,
+}
+
+impl DrawdownStage {
+    pub const ALL: [Self; 2] = [Self::First, Self::Second];
+
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::First => "drawdown-reduce",
+            Self::Second => "drawdown-reduce-2",
+        }
+    }
+
+    pub fn from_reason(reason: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.reason() == reason)
+    }
+}
+
+#[derive(Debug)]
+pub struct DrawdownStep {
+    pub trigger_ns: i64,
     pub target: Option<OnlyDecimal>,
     pub reached_ns: Option<i64>,
+}
+
+/// 每轮持仓只固定一次基准。每档记录首次触线和实际达标时刻，不能据此推断成交归属。
+#[derive(Default, Debug)]
+pub struct DrawdownPosition {
+    pub exit_ns: Option<i64>,
+    pub before: Option<OnlyDecimal>,
+    steps: [Option<DrawdownStep>; 2],
     lowest: Option<OnlyDecimal>,
 }
 
 impl DrawdownPosition {
+    pub fn step(&self, stage: DrawdownStage) -> Option<&DrawdownStep> {
+        self.steps[stage as usize].as_ref()
+    }
+
+    pub fn deepest(&self) -> Option<DrawdownStage> {
+        DrawdownStage::ALL
+            .into_iter()
+            .rev()
+            .find(|&s| self.step(s).is_some())
+    }
+
+    pub fn jumped(&self) -> bool {
+        self.step(DrawdownStage::First)
+            .zip(self.step(DrawdownStage::Second))
+            .is_some_and(|(a, b)| a.trigger_ns == b.trigger_ns)
+    }
+
     pub fn observe(
         &mut self,
         plan: DrawdownPlan,
@@ -100,34 +143,55 @@ impl DrawdownPosition {
         if self.lowest.as_ref().is_some_and(|q| held > q || opening) {
             return Err(StrategyError::InvalidInput("increased drawdown position"));
         }
-        if !opening && self.lowest.as_ref() != Some(held) {
-            self.lowest = Some(held.clone());
-        }
         let d = status
             .drawdown
             .as_ref()
             .ok_or(StrategyError::InvalidInput("missing drawdown"))?;
-        if let Some(target) = &self.target
-            && held <= target
-        {
-            self.reached_ns.get_or_insert(status.at_ns);
+        let exiting = self.exit_ns.is_some() || plan.exit_bps.is_some_and(|line| d.reached(line));
+        // 两档都算完才推进持仓状态。缺少网格或计算失败时，允许用完整输入复核同一收盘。
+        let mut updates = [None, None];
+        if !exiting {
+            for (i, rule) in [plan.reduce, plan.second_reduce].into_iter().enumerate() {
+                let Some(rule) = rule else { continue };
+                let trigger_ns = match &self.steps[i] {
+                    None if d.reached(rule.trigger_bps) => status.at_ns,
+                    // 买单在途时先记触线，等原单终结后再按确认实仓固定两档共同的基准。
+                    Some(level) if !opening && self.before.is_none() => level.trigger_ns,
+                    _ => continue,
+                };
+                let target = if opening {
+                    None
+                } else {
+                    let step = grid
+                        .ok_or(StrategyError::InvalidInput("missing drawdown grid"))?
+                        .quantity_step();
+                    let basis = self.before.as_ref().unwrap_or(held);
+                    split_lots(basis, rule.close_bps, step)?.map(|s| s.remaining)
+                };
+                updates[i] = Some(DrawdownStep {
+                    trigger_ns,
+                    target,
+                    reached_ns: None,
+                });
+            }
         }
-        if plan.exit_bps.is_some_and(|line| d.reached(line)) {
+        if !opening && self.lowest.as_ref() != Some(held) {
+            self.lowest = Some(held.clone());
+        }
+        if exiting {
             self.exit_ns.get_or_insert(status.at_ns);
         }
-        if self.exit_ns.is_none()
-            && let Some(rule) = plan.reduce
-        {
-            if d.reached(rule.trigger_bps) {
-                self.reduce_ns.get_or_insert(status.at_ns);
+        for (slot, update) in self.steps.iter_mut().zip(updates) {
+            if update.is_some() {
+                if !opening {
+                    self.before.get_or_insert_with(|| held.clone());
+                }
+                *slot = update;
             }
-            // 原买单可能分次成交，须等终结后再用确认过的实仓定量。
-            if self.reduce_ns.is_some() && self.before.is_none() && !opening {
-                let step = grid
-                    .ok_or(StrategyError::InvalidInput("missing drawdown grid"))?
-                    .quantity_step();
-                self.target = split_lots(held, rule.close_bps, step)?.map(|s| s.remaining);
-                self.before = Some(held.clone());
+            let Some(level) = slot else { continue };
+            // 跳档、步长取整为相同目标、其他卖单先成交，均只按实际余仓判断。
+            if level.target.as_ref().is_some_and(|t| held <= t) {
+                level.reached_ns.get_or_insert(status.at_ns);
             }
         }
         Ok(())
@@ -135,7 +199,11 @@ impl DrawdownPosition {
 
     /// 已触发且尚未达标。原买单在途时据此撤单，等待实仓基准固定后再调用 split。
     pub fn needs_reduction(&self) -> bool {
-        self.reduce_ns.is_some() && self.reached_ns.is_none() && self.exit_ns.is_none()
+        self.exit_ns.is_none()
+            && self
+                .deepest()
+                .and_then(|s| self.step(s))
+                .is_some_and(|s| s.reached_ns.is_none())
     }
 
     pub fn split(
@@ -147,7 +215,12 @@ impl DrawdownPosition {
         if self.before.is_none() || self.lowest.as_ref() != Some(held) {
             return Err(StrategyError::InvalidInput("unverified drawdown quantity"));
         }
-        let Some(target) = self.target.as_ref().filter(|_| self.needs_reduction()) else {
+        let Some(target) = self
+            .deepest()
+            .filter(|_| self.exit_ns.is_none())
+            .and_then(|s| self.step(s))
+            .and_then(|s| s.target.as_ref())
+        else {
             return Ok(None);
         };
         Reduction::to_target(held, target.clone(), sell_limit, rules)

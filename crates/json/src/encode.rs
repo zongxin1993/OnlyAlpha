@@ -26,6 +26,17 @@ impl Serialize for Ordered<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.value {
             Value::Object(fields) => {
+                // 规范顺序的原件直接借用，避免为每条估值命令的每个嵌套对象重建索引。
+                // 依赖启用 preserve_order 时仍逐层确认键序，无序对象继续显式排序。
+                if fields.keys().is_sorted() {
+                    let mut output = serializer.serialize_map(None)?;
+                    for (key, value) in fields {
+                        if Some(key.as_str()) != self.excluded_root_member {
+                            output.serialize_entry(key, &Ordered::new(value))?;
+                        }
+                    }
+                    return output.end();
+                }
                 let sorted: BTreeMap<_, _> = fields
                     .iter()
                     .filter(|(key, _)| Some(key.as_str()) != self.excluded_root_member)

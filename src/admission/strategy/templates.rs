@@ -2,7 +2,7 @@
 use super::*;
 use onlyalpha_calculation::factor_expr::FactorExpr;
 
-const CATALOG: [(&str, &str); 50] = [
+const CATALOG: [(&str, &str); 54] = [
     ("average", "双均线"),
     ("threshold", "单因子阈值"),
     ("dual", "独立开平"),
@@ -53,6 +53,10 @@ const CATALOG: [(&str, &str); 50] = [
     ("drawdown_exit", "权益深度回撤清仓"),
     ("drawdown_reduce_exit", "权益回撤先减仓再清仓"),
     ("drawdown_exit_recovery", "回撤清仓后暂停与试探恢复"),
+    ("drawdown_reduce_ladder", "权益回撤逐档减仓"),
+    ("drawdown_reduce_jump", "权益回撤跳档减仓"),
+    ("drawdown_reduce_ladder_exit", "权益回撤两档减仓后清仓"),
+    ("drawdown_reduce_mixed", "分批止盈后按权益回撤逐档减仓"),
 ];
 
 fn target(market: &str, instrument: &str, id: &str) -> Result<Value> {
@@ -113,6 +117,10 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
         | "drawdown_reduce"
         | "drawdown_exit"
         | "drawdown_reduce_exit"
+        | "drawdown_reduce_ladder"
+        | "drawdown_reduce_jump"
+        | "drawdown_reduce_ladder_exit"
+        | "drawdown_reduce_mixed"
         | "drawdown_exit_recovery" => "partial_profit",
         other => other,
     };
@@ -286,19 +294,43 @@ fn describe(market: &str, instrument: &str, id: &str, title: &str) -> Result<Val
             "drawdown_reduce"
             | "drawdown_exit"
             | "drawdown_reduce_exit"
-            | "drawdown_exit_recovery" => {
-                params[key] = json!({"decimal":"0.01"});
+            | "drawdown_exit_recovery"
+            | "drawdown_reduce_ladder"
+            | "drawdown_reduce_jump"
+            | "drawdown_reduce_ladder_exit"
+            | "drawdown_reduce_mixed" => {
+                let spot = market == "BINANCE_SPOT";
+                let ladder = match variant {
+                    "drawdown_reduce_jump" => Some((1, 2)),
+                    "drawdown_reduce_mixed" => Some(if spot { (2, 3) } else { (3, 5) }),
+                    "drawdown_reduce_ladder" | "drawdown_reduce_ladder_exit" => {
+                        Some((3, if spot { 4 } else { 6 }))
+                    }
+                    _ => None,
+                };
+                params[key] =
+                    json!({"decimal": if spot && ladder.is_some() {"0.02"} else {"0.01"}});
                 params["buy_offset_bps"] = integer(1);
                 params["conditions"]["exit"]["confirm_bars"] = json!(10);
                 params["drawdown_size_bps"] = integer(8000);
-                if matches!(variant, "drawdown_reduce" | "drawdown_reduce_exit") {
+                if let Some((first, second)) = ladder {
+                    params["drawdown_reduce_bps"] = integer(first);
+                    params["drawdown_reduce_close_bps"] = integer(3000);
+                    params["second_drawdown_reduce_bps"] = integer(second);
+                    params["second_drawdown_reduce_close_bps"] = integer(6000);
+                    if spot {
+                        params["sell_offset_bps"] = integer(-2);
+                    }
+                } else if matches!(variant, "drawdown_reduce" | "drawdown_reduce_exit") {
                     params["drawdown_reduce_bps"] = integer(2);
                     params["drawdown_reduce_close_bps"] = integer(5000);
                 }
-                if variant == "drawdown_reduce" {
+                if matches!(variant, "drawdown_reduce" | "drawdown_reduce_mixed") {
                     params["partial_take_profit_bps"] = integer(8);
                     params["partial_close_bps"] = integer(2000);
-                } else {
+                } else if variant == "drawdown_reduce_ladder_exit" {
+                    params["drawdown_exit_bps"] = integer(if spot { 5 } else { 8 });
+                } else if ladder.is_none() {
                     params["drawdown_exit_bps"] = integer(if variant == "drawdown_reduce_exit" {
                         5
                     } else {

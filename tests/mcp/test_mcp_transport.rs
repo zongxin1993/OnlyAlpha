@@ -462,6 +462,8 @@ async fn negotiates_and_filters_the_actual_catalog() {
                     "DRAWDOWN_REPAUSED",
                     "DRAWDOWN_RESUMED",
                     "DRAWDOWN_REDUCE",
+                    "SECOND_DRAWDOWN_REDUCE",
+                    "DRAWDOWN_REDUCE_JUMP",
                     "DRAWDOWN_EXIT",
                     "DRAWDOWN_BELOW_MINIMUM",
                     "COOLDOWN",

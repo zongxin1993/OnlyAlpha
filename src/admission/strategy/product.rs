@@ -1284,6 +1284,8 @@ pub(super) mod tests {
             ("drawdown_repause_bars", "60"),
             ("drawdown_reduce_bps", "700"),
             ("drawdown_reduce_close_bps", "5000"),
+            ("second_drawdown_reduce_bps", "800"),
+            ("second_drawdown_reduce_close_bps", "7500"),
             ("drawdown_exit_bps", "900"),
             ("drawdown_cooldown_bars", "5"),
             ("drawdown_reentry_size_bps", "6000"),

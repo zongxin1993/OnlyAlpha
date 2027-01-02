@@ -118,7 +118,9 @@ canonical编码使用既有规范化指纹算法、精确整数时间和十进�
 
 `probe_count` 为本轮实际试探建仓次数，进入下一轮试探时归零。`probe_opened_ns` 为最近一次建仓可见的收盘，`probe_closed_ns` 和 `probe_pnl` 对应最近一次已清仓试探及其净盈亏。可试探时 `probe_size_bps` 为额外开仓上限，`probe_binding` 表示它是否为当前最小值（含并列）。试探独自最严时 `size_control.source` 为 `PROBE`，并列时保留其他限制的来源。实际开仓的数量、预算及成交仍从对应买入信号读取。
 
-`management.drawdown_control.position` 在本轮实仓首次触发持仓保护前及归零后为空。`reduce_trigger_ns` 和 `exit_trigger_ns` 分别为首次减仓、清仓触线收盘，跨两线直接清仓时只记清仓。`basis_quantity` 是减仓基准，`target_quantity` 是按步长计算的目标余仓，不足一步时为空。`reached_ns` 表示实际余仓达到目标的首个可见收盘。只有回撤减仓单的成交才填写 `filled_ns`、`filled_quantity`。减仓腿按 `drawdown-reduce` 计入 `partial_exits`，不推进止盈档位。回撤清仓归因于 `drawdown-exit`。
+`management.drawdown_control.position` 在本轮实仓首次触发持仓保护前及归零后为空。`reduce_trigger_ns` 和 `exit_trigger_ns` 分别为首次减仓、清仓触线收盘，跨两线直接清仓时只记清仓。`basis_quantity` 是两档共用的减仓基准，`stage` 是最深已触发档，直接清仓时为空。`jumped` 表示两档在同一收盘首次触发。`stages` 仅列已触发档，每项用 `stage` 和 `trigger_ns` 标出档位和首次触线收盘。顶层目标、达标和成交字段取最深档。
+
+逐档记录中，`target_quantity` 是按步长计算的目标余仓，不足一步时为空。`reached_ns` 表示实际余仓达到目标的首个可见收盘。只有回撤减仓单的成交才填写 `filled_ns`、`filled_quantity`。减仓腿按 `drawdown-reduce` 或 `drawdown-reduce-2` 计入 `partial_exits`，不推进止盈档位。直接跳档时首档可达标，成交只计入二档。`first_divergence.drawdown_position_ns` 包含逐档目标、达标、成交与等待动作的首次差异。回撤清仓归因于 `drawdown-exit`。
 
 每笔卖出腿的 `trigger_price` 为对应退出线，`trigger_r` 与 `fill_r` 分别将触发价和成交价相对成本的变动折算为 R。没有价格触发线时前两项为空，没有初始风险时两个倍数为空。价格倍数最多保留十二位小数，按最接近值取整，中点取偶。比较两个相同输入的发布时，`risk_progress_ns` 单列上述持仓风险状态首次不同的时刻。
 

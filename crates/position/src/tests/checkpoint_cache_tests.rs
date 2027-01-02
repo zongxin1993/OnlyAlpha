@@ -73,8 +73,14 @@ fn valuation_replay_reuses_only_the_same_full_source_and_checks_each_mark() {
     let next = proof(&owner, "12.00", 3);
     let mut replay = crate::ValuationReplay::default();
     RESTORE_WORK.with(|work| work.set(RestoreWork::default()));
-    let a = replay.rederive(&first).unwrap().record();
-    let b = replay.rederive(&next).unwrap().record();
+    let first_effect = replay.rederive(&first).unwrap();
+    let a = first_effect.record();
+    let next_effect = replay.rederive(&next).unwrap();
+    let b = next_effect.record();
+    assert_eq!(first_effect.replay_input(), first);
+    assert_eq!(first_effect.replay_input_ref(), &first);
+    assert_eq!(next_effect.replay_input_ref(), &next);
+    assert_eq!(next_effect.replay_input(), next);
     assert_eq!(a["market_value"], "2.00");
     assert_eq!(b["market_value"], "4.00");
     assert_eq!(a["trades"], b["trades"]);

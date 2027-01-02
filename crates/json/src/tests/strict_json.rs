@@ -47,6 +47,19 @@ fn compact_record_reader_matches_strict_validation_and_original_bytes() {
 }
 
 #[test]
+fn compact_semantic_bytes_exclude_only_the_requested_root_key() {
+    let command = json!({"payload":[{"z":1,"command_id":"nested","a":[]}],"command_id":"original","account":"x"});
+    assert_eq!(
+        compact_without_root_member(&command, "command_id").unwrap(),
+        br#"{"account":"x","payload":[{"a":[],"command_id":"nested","z":1}]}"#
+    );
+    assert_eq!(
+        compact_without_root_member(&json!({"command_id":3}), "command_id").unwrap(),
+        b"{}"
+    );
+}
+
+#[test]
 fn compact_comparison_rejects_changed_prefix_and_suffix() {
     let value = json!({"example":["西",true,37]});
     let raw = r#"{"example":["西",true,37]}"#.as_bytes();
